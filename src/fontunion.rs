@@ -188,14 +188,7 @@ pub(crate) fn union_cid_truetype_subsets(
             let Some(Object::Stream(target)) = doc.objects.get_mut(&keep) else {
                 continue;
             };
-            target.dict.set("Length1", raw_len as i64);
-            target
-                .dict
-                .set("Filter", Object::Name(b"FlateDecode".to_vec()));
-            target.dict.remove(b"DecodeParms");
-            target.dict.set("Length", after as i64);
-            target.set_content(stream.content);
-            target.allows_compression = false;
+            store_program(target, stream, raw_len);
             let gone = &ids[1..];
             repoint_descriptors(doc, gone, keep);
             log.push(format!(
@@ -305,6 +298,25 @@ fn metric_compatible_subgroups(
         .collect()
 }
 
+/// Store a rebuilt program of `raw_len` bytes in `target`, from `packed`,
+/// the result of `Stream::compress` on it: Flate-compressed when that
+/// compressed it, and without a filter when it did not (lopdf leaves the
+/// bytes as they are when deflate saves too little).
+fn store_program(target: &mut lopdf::Stream, packed: lopdf::Stream, raw_len: usize) {
+    target.dict.set("Length1", raw_len as i64);
+    if packed.dict.get(b"Filter").is_ok() {
+        target
+            .dict
+            .set("Filter", Object::Name(b"FlateDecode".to_vec()));
+    } else {
+        target.dict.remove(b"Filter");
+    }
+    target.dict.remove(b"DecodeParms");
+    target.dict.set("Length", packed.content.len() as i64);
+    target.set_content(packed.content);
+    target.allows_compression = false;
+}
+
 /// Tables no PDF consumer reads from an embedded TrueType program: PDF
 /// content names glyphs by id (or by code through the cmap) and positions
 /// them by the PDF's own widths, so glyph positioning, justification,
@@ -407,14 +419,7 @@ pub(crate) fn strip_unused_font_tables(doc: &mut Document, log: &mut Vec<String>
             let Some(Object::Stream(target)) = doc.objects.get_mut(&id) else {
                 continue;
             };
-            target.dict.set("Length1", raw_len as i64);
-            target
-                .dict
-                .set("Filter", Object::Name(b"FlateDecode".to_vec()));
-            target.dict.remove(b"DecodeParms");
-            target.dict.set("Length", after as i64);
-            target.set_content(stream.content);
-            target.allows_compression = false;
+            store_program(target, stream, raw_len);
             rewritten += 1;
             saved += before as i64 - after as i64;
             let names: Vec<String> = dropped
@@ -1355,6 +1360,42 @@ mod tests {
         assert!(!t.contains(b"GPOS") && !t.contains(b"GSUB") && t.contains(b"fpgm"));
         assert_eq!(table(&out, b"glyf"), table(&f, b"glyf"));
         assert_eq!(dict_int_len1(&s.dict), Some(out.len() as i64));
+    }
+
+    /// Bytes deflate cannot shrink (xorshift).
+    fn noise(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn incompressible_rebuilt_programs_are_not_labelled_flate() {
+        // A program of noise, stored without a filter: dropping GPOS
+        // shrinks it, but deflate cannot (lopdf then leaves it as is), so
+        // it must be stored without a filter, not labelled FlateDecode.
+        let f = assemble_font(&[(*b"glyf", noise(3000, 1)), (*b"GPOS", noise(3000, 2))]);
+        let mut doc = Document::with_version("1.5");
+        let program = doc.add_object(lopdf::Stream::new(Dictionary::new(), f.clone()));
+        let mut desc = Dictionary::new();
+        desc.set("FontFile2", Object::Reference(program));
+        doc.add_object(desc);
+        let mut log = Vec::new();
+        assert_eq!(strip_unused_font_tables(&mut doc, &mut log).0, 1);
+        let Ok(Object::Stream(s)) = doc.get_object(program) else {
+            panic!()
+        };
+        assert!(s.dict.get(b"Filter").is_err());
+        let out = inflate(s, MAX_INFLATE).expect("stored program decodes");
+        assert_eq!(dict_int_len1(&s.dict), Some(out.len() as i64));
+        assert_eq!(tags(&out).unwrap(), vec![*b"glyf"]);
+        assert_eq!(table(&out, b"glyf"), table(&f, b"glyf"));
     }
 
     fn dict_int_len1(d: &Dictionary) -> Option<i64> {
