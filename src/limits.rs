@@ -131,8 +131,12 @@ impl Walk {
             .parsed
             .checked_add(cost)
             .filter(|&v| v <= MAX_WALK_COST)?;
+        // A parse that fails (at its last token, say) took as long as one
+        // that succeeds, so it is charged to the walk's total all the same;
+        // it holds nothing open.
+        self.parsed = parsed;
         let content = Content::decode_strict(data).ok()?;
-        (self.live, self.parsed) = (live, parsed);
+        self.live = live;
         Some((content, Opened(cost)))
     }
 
@@ -229,6 +233,24 @@ mod tests {
             assert!(n < 50_000);
         }
         assert_eq!(n, MAX_WALK_COST / 500_000);
+    }
+
+    #[test]
+    fn failed_parses_are_charged_to_the_walk_total() {
+        // A parse that fails at its last token takes as long as one that
+        // succeeds: the total bound stops a walk over such content too.
+        let mut bad = b"q\n".repeat(500_000);
+        bad.extend_from_slice(b")");
+        assert!(Content::decode_strict(&bad).is_err());
+        // Each failure costs a little over 500k, so after all but one of
+        // the parses the total allows, a good one of 500k no longer fits.
+        let good = b"q\n".repeat(500_000);
+        let mut walk = Walk::new(u32::MAX);
+        for _ in 1..MAX_WALK_COST / 500_000 {
+            assert!(walk.parse(&bad).is_none());
+        }
+        assert!(walk.parse(&good).is_none());
+        assert!(Walk::new(u32::MAX).parse(&good).is_some());
     }
 
     #[test]

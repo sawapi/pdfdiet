@@ -98,6 +98,44 @@ pub(crate) fn map_bounded<T: Send>(
     results.into_iter().map(|r| r.unwrap()).collect()
 }
 
+/// Bytes of built streams a pass may hold before compressing them together
+/// with `compress_streams`: enough for several streams per worker, so a
+/// pass holds little beyond what it held before it compressed on workers.
+const MAX_BATCH_BYTES: usize = 64 << 20;
+
+/// How many bytes of streams to gather for one `compress_streams` call
+/// (gathering stops once over this). Zero with one worker: nothing runs
+/// alongside, so each stream is compressed as soon as it is built and the
+/// pass holds no more than it would without the pool.
+pub(crate) fn batch_bytes() -> usize {
+    if workers() <= 1 { 0 } else { MAX_BATCH_BYTES }
+}
+
+/// `Stream::compress` on every stream, several at once, results in order
+/// with whether it succeeded. Each stream is compressed exactly as it
+/// would be alone, so the bytes do not depend on how many run together.
+/// The bytes being compressed at once are bounded like pixels are in
+/// `map_bounded` (a stream larger than that runs alone).
+pub(crate) fn compress_streams(streams: Vec<lopdf::Stream>) -> Vec<(lopdf::Stream, bool)> {
+    let weights: Vec<u64> = streams.iter().map(|s| s.content.len() as u64).collect();
+    let slots: Vec<Mutex<Option<lopdf::Stream>>> =
+        streams.into_iter().map(|s| Mutex::new(Some(s))).collect();
+    let items: Vec<usize> = (0..slots.len()).collect();
+    map_bounded(
+        &items,
+        |i| weights[i],
+        |i| {
+            let mut s = slots[i]
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+                .expect("each stream is taken once");
+            let ok = s.compress().is_ok();
+            (s, ok)
+        },
+    )
+}
+
 /// Returns an item's weight to the budget when dropped (also on unwind).
 struct Release<'a> {
     in_flight: &'a Mutex<u64>,
