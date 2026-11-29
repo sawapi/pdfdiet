@@ -30,7 +30,7 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 # checkout: every build (CI, the npm package, the site) uses the same
 # smallpeg. To try unreleased smallpeg work, add a [patch.crates-io] entry
 # locally and do not commit it.
-smallpeg = "0.16"
+smallpeg = "0.17"
 lopdf = { version = "0.44.0", default-features = false, features = ["jiff"] }
 
 [features]
