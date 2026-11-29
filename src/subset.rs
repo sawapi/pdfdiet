@@ -1214,6 +1214,17 @@ pub(crate) fn subset_truetype_fonts(
     log: &mut Vec<String>,
     drop_outlines: bool,
 ) -> (usize, i64) {
+    subset_truetype_fonts_in(doc, log, drop_outlines, crate::parallel::batch_bytes())
+}
+
+/// `subset_truetype_fonts`, compressing `batch` bytes of programs at a time
+/// (any batch gives the same result).
+fn subset_truetype_fonts_in(
+    doc: &mut Document,
+    log: &mut Vec<String>,
+    drop_outlines: bool,
+    batch: usize,
+) -> (usize, i64) {
     let Some(usage) = collect_font_usage(doc) else {
         log.push("font subsetting: skipped (document outside the walker's model)".into());
         return (0, 0);
@@ -1262,13 +1273,71 @@ pub(crate) fn subset_truetype_fonts(
         }
     }
 
+    // Truncated programs are compressed together (on several threads) and
+    // then applied in program order, as one after another would be: each
+    // program writes only its own stream, and one read through a reference
+    // (which may lead to a pending one) is read after the pending ones are
+    // applied.
+    struct Truncated {
+        program_id: ObjectId,
+        old_stored: usize,
+        old_slots: u16,
+        count: u32,
+        emptied: usize,
+        stream: lopdf::Stream,
+    }
     let mut shrunk = 0usize;
     let mut saved = 0i64;
+    let mut apply = |doc: &mut Document, pending: Vec<Truncated>| {
+        let (meta, streams): (Vec<_>, Vec<_>) = pending
+            .into_iter()
+            .map(|t| {
+                (
+                    (t.program_id, t.old_stored, t.old_slots, t.count, t.emptied),
+                    t.stream,
+                )
+            })
+            .unzip();
+        let compressed = crate::parallel::compress_streams(streams);
+        for ((program_id, old_stored, old_slots, count, emptied), (new_stream, _)) in
+            meta.into_iter().zip(compressed)
+        {
+            let new_stored = new_stream.content.len();
+            if new_stored >= old_stored {
+                continue;
+            }
+            doc.objects.insert(program_id, Object::Stream(new_stream));
+            log.push(format!(
+                "font program {} {}: {} -> {} glyph slots{}, {} -> {} bytes stored",
+                program_id.0,
+                program_id.1,
+                old_slots,
+                count,
+                if emptied > 0 {
+                    format!(", {emptied} unused outlines emptied")
+                } else {
+                    String::new()
+                },
+                old_stored,
+                new_stored
+            ));
+            saved += old_stored as i64 - new_stored as i64;
+            shrunk += 1;
+        }
+    };
+    let mut pending: Vec<Truncated> = Vec::new();
+    let mut held = 0usize;
     let mut ids: Vec<ObjectId> = programs.keys().copied().collect();
     ids.sort();
     for program_id in ids {
         if blocked.contains(&program_id) {
             continue;
+        }
+        // A program reached through a reference may be one still pending:
+        // apply those first, so it is read as it would be one at a time.
+        if !matches!(doc.objects.get(&program_id), Some(Object::Stream(_))) {
+            apply(doc, std::mem::take(&mut pending));
+            held = 0;
         }
         let Ok(Object::Stream(stream)) = doc.get_object(program_id) else {
             continue;
@@ -1349,29 +1418,22 @@ pub(crate) fn subset_truetype_fonts(
         new_stream.dict.set("Length", new_font.len() as i64);
         new_stream.set_content(new_font);
         new_stream.allows_compression = true;
-        let _ = new_stream.compress();
-        let new_stored = new_stream.content.len();
-        if new_stored >= old_stored {
-            continue;
-        }
-        doc.objects.insert(program_id, Object::Stream(new_stream));
-        log.push(format!(
-            "font program {} {}: {} -> {} glyph slots{}, {} -> {} bytes stored",
-            program_id.0,
-            program_id.1,
+        held += new_stream.content.len();
+        pending.push(Truncated {
+            program_id,
+            old_stored,
             old_slots,
             count,
-            if emptied > 0 {
-                format!(", {emptied} unused outlines emptied")
-            } else {
-                String::new()
-            },
-            old_stored,
-            new_stored
-        ));
-        saved += old_stored as i64 - new_stored as i64;
-        shrunk += 1;
+            emptied,
+            stream: new_stream,
+        });
+        // Compressed a batch at a time (see parallel::batch_bytes).
+        if held > batch {
+            apply(doc, std::mem::take(&mut pending));
+            held = 0;
+        }
     }
+    apply(doc, pending);
     (shrunk, saved)
 }
 
@@ -1540,6 +1602,50 @@ mod tests {
         }
         let usage = collect_font_usage(&doc).expect("a /DA annotation no longer stops the walk");
         assert!(usage.tainted.contains(&f2) && !usage.tainted.contains(&f1));
+    }
+
+    #[test]
+    fn subsetting_does_not_depend_on_the_batch() {
+        // Program 2 is a reference to program 1, so reading it reads what
+        // program 1 has become: applied one after another, the second user
+        // sees the truncated program. Batched, it must too.
+        let (mut doc, _, page, f1, f2) = doc_with_text_page();
+        // Both fonts show text.
+        let content = doc.add_object(lopdf::Stream::new(
+            Dictionary::new(),
+            b"BT /F1 12 Tf (A) Tj /F2 12 Tf (A) Tj ET".to_vec(),
+        ));
+        let mut fonts = Dictionary::new();
+        fonts.set("F1", Object::Reference(f1));
+        fonts.set("F2", Object::Reference(f2));
+        let mut res = Dictionary::new();
+        res.set("Font", Object::Dictionary(fonts));
+        if let Ok(Object::Dictionary(p)) = doc.get_object_mut(page) {
+            p.set("Contents", Object::Reference(content));
+            p.set("Resources", Object::Dictionary(res));
+        }
+        let p1 = doc.add_object(lopdf::Stream::new(Dictionary::new(), mini_font()));
+        let p2 = doc.add_object(Object::Reference(p1));
+        for (font, program) in [(f1, p1), (f2, p2)] {
+            let mut desc = Dictionary::new();
+            desc.set("Type", Object::Name(b"FontDescriptor".to_vec()));
+            desc.set("Flags", 32i64);
+            desc.set("FontFile2", Object::Reference(program));
+            let desc = doc.add_object(desc);
+            if let Ok(Object::Dictionary(f)) = doc.get_object_mut(font) {
+                f.set("FontDescriptor", Object::Reference(desc));
+                f.set("Encoding", Object::Name(b"WinAnsiEncoding".to_vec()));
+            }
+        }
+        let run = |batch: usize| {
+            let mut doc = doc.clone();
+            let mut log = Vec::new();
+            let stats = subset_truetype_fonts_in(&mut doc, &mut log, true, batch);
+            (stats, log, format!("{:?}", doc.objects))
+        };
+        let one_by_one = run(0);
+        assert!(one_by_one.0.0 >= 1, "{:?}", one_by_one.1);
+        assert_eq!(run(usize::MAX), one_by_one);
     }
 
     /// Synthetic 5-slot font: glyph 1 = simple outline, glyph 2 = composite

@@ -121,8 +121,97 @@ pub(crate) fn union_cid_truetype_subsets(
             .push((program, font, s.content.len()));
     }
 
+    // Union programs are compressed together (on several threads) and then
+    // applied in group order, with the log lines in between, as one after
+    // another would be: building a union reads only the programs loaded
+    // above, and applying one touches only its own group's objects.
+    enum Step {
+        Note(String),
+        Union {
+            name: Vec<u8>,
+            ids: Vec<ObjectId>,
+            before: usize,
+            raw_len: usize,
+            stream: lopdf::Stream,
+        },
+    }
     let mut merged = 0usize;
     let mut saved = 0i64;
+    let mut apply = |doc: &mut Document, steps: Vec<Step>| {
+        let mut streams = Vec::new();
+        let steps: Vec<Step> = steps
+            .into_iter()
+            .map(|s| match s {
+                Step::Union {
+                    name,
+                    ids,
+                    before,
+                    raw_len,
+                    stream,
+                } => {
+                    streams.push(stream);
+                    Step::Union {
+                        name,
+                        ids,
+                        before,
+                        raw_len,
+                        stream: lopdf::Stream::new(Dictionary::new(), Vec::new()),
+                    }
+                }
+                note => note,
+            })
+            .collect();
+        let mut compressed = crate::parallel::compress_streams(streams).into_iter();
+        for step in steps {
+            let (name, ids, before, raw_len) = match step {
+                Step::Note(line) => {
+                    log.push(line);
+                    continue;
+                }
+                Step::Union {
+                    name,
+                    ids,
+                    before,
+                    raw_len,
+                    ..
+                } => (name, ids, before, raw_len),
+            };
+            let (stream, ok) = compressed.next().expect("one stream per union");
+            if !ok {
+                continue;
+            }
+            let after = stream.content.len();
+            if after >= before {
+                continue;
+            }
+            let keep = ids[0];
+            let Some(Object::Stream(target)) = doc.objects.get_mut(&keep) else {
+                continue;
+            };
+            target.dict.set("Length1", raw_len as i64);
+            target
+                .dict
+                .set("Filter", Object::Name(b"FlateDecode".to_vec()));
+            target.dict.remove(b"DecodeParms");
+            target.dict.set("Length", after as i64);
+            target.set_content(stream.content);
+            target.allows_compression = false;
+            let gone = &ids[1..];
+            repoint_descriptors(doc, gone, keep);
+            log.push(format!(
+                "font {}: merged {} subsets into one union program, {} -> {} bytes stored",
+                String::from_utf8_lossy(&name),
+                ids.len(),
+                before,
+                after
+            ));
+            merged += gone.len();
+            saved += before as i64 - after as i64;
+        }
+    };
+    let mut steps: Vec<Step> = Vec::new();
+    let mut held = 0usize;
+    let batch = crate::parallel::batch_bytes();
     let mut keys: Vec<_> = groups.keys().cloned().collect();
     keys.sort();
     // Glyph-metric comparisons the whole pass may spend (real documents use
@@ -138,47 +227,29 @@ pub(crate) fn union_cid_truetype_subsets(
             let cmap_used = group.iter().any(|(id, _, _)| users[id].2);
             let mut why = "";
             let Some(union) = build_union_why(&fonts, cmap_used, &mut why) else {
-                log.push(format!(
+                steps.push(Step::Note(format!(
                     "font {}: {} subsets left as they are ({why})",
                     String::from_utf8_lossy(&key.0),
                     group.len()
-                ));
+                )));
                 continue;
             };
-            let before: usize = group.iter().map(|(_, _, stored)| stored).sum();
-            let mut stream = lopdf::Stream::new(Dictionary::new(), union.clone());
-            if stream.compress().is_err() {
-                continue;
+            held += union.len();
+            steps.push(Step::Union {
+                name: key.0.clone(),
+                ids: group.iter().map(|(id, _, _)| *id).collect(),
+                before: group.iter().map(|(_, _, stored)| stored).sum(),
+                raw_len: union.len(),
+                stream: lopdf::Stream::new(Dictionary::new(), union),
+            });
+            // Compressed a batch at a time (see parallel::batch_bytes).
+            if held > batch {
+                apply(doc, std::mem::take(&mut steps));
+                held = 0;
             }
-            let after = stream.content.len();
-            if after >= before {
-                continue;
-            }
-            let keep = group[0].0;
-            let Some(Object::Stream(target)) = doc.objects.get_mut(&keep) else {
-                continue;
-            };
-            target.dict.set("Length1", union.len() as i64);
-            target
-                .dict
-                .set("Filter", Object::Name(b"FlateDecode".to_vec()));
-            target.dict.remove(b"DecodeParms");
-            target.dict.set("Length", after as i64);
-            target.set_content(stream.content);
-            target.allows_compression = false;
-            let gone: Vec<ObjectId> = group[1..].iter().map(|(id, _, _)| *id).collect();
-            repoint_descriptors(doc, &gone, keep);
-            log.push(format!(
-                "font {}: merged {} subsets into one union program, {} -> {} bytes stored",
-                String::from_utf8_lossy(&key.0),
-                group.len(),
-                before,
-                after
-            ));
-            merged += gone.len();
-            saved += before as i64 - after as i64;
         }
     }
+    apply(doc, steps);
     (merged, saved)
 }
 
@@ -308,9 +379,68 @@ pub(crate) fn strip_unused_font_tables(doc: &mut Document, log: &mut Vec<String>
     programs.sort();
     programs.dedup();
 
+    // Rebuilt programs are compressed together (on several threads) and
+    // then applied in program order, as one after another would be: each
+    // program writes only its own stream, and one read through a reference
+    // (which may lead to a pending one) is read after the pending ones are
+    // applied.
+    struct Rebuilt {
+        id: ObjectId,
+        before: usize,
+        raw_len: usize,
+        dropped: Vec<[u8; 4]>,
+        stream: lopdf::Stream,
+    }
     let mut rewritten = 0usize;
     let mut saved = 0i64;
+    let mut apply = |doc: &mut Document, pending: Vec<Rebuilt>| {
+        let (meta, streams): (Vec<_>, Vec<_>) = pending
+            .into_iter()
+            .map(|r| ((r.id, r.before, r.raw_len, r.dropped), r.stream))
+            .unzip();
+        let compressed = crate::parallel::compress_streams(streams);
+        for ((id, before, raw_len, dropped), (stream, ok)) in meta.into_iter().zip(compressed) {
+            if !ok || stream.content.len() >= before {
+                continue;
+            }
+            let after = stream.content.len();
+            let Some(Object::Stream(target)) = doc.objects.get_mut(&id) else {
+                continue;
+            };
+            target.dict.set("Length1", raw_len as i64);
+            target
+                .dict
+                .set("Filter", Object::Name(b"FlateDecode".to_vec()));
+            target.dict.remove(b"DecodeParms");
+            target.dict.set("Length", after as i64);
+            target.set_content(stream.content);
+            target.allows_compression = false;
+            rewritten += 1;
+            saved += before as i64 - after as i64;
+            let names: Vec<String> = dropped
+                .iter()
+                .map(|t| String::from_utf8_lossy(t).trim().to_string())
+                .collect();
+            log.push(format!(
+                "font program {} {}: dropped unused tables {}, {} -> {} bytes stored",
+                id.0,
+                id.1,
+                names.join(","),
+                before,
+                after
+            ));
+        }
+    };
+    let mut pending: Vec<Rebuilt> = Vec::new();
+    let mut held = 0usize;
+    let batch = crate::parallel::batch_bytes();
     for id in programs {
+        // A program reached through a reference may be one still pending:
+        // apply those first, so it is read as it would be one at a time.
+        if !matches!(doc.objects.get(&id), Some(Object::Stream(_))) {
+            apply(doc, std::mem::take(&mut pending));
+            held = 0;
+        }
         let Ok(Object::Stream(s)) = doc.get_object(id) else {
             continue;
         };
@@ -367,37 +497,21 @@ pub(crate) fn strip_unused_font_tables(doc: &mut Document, log: &mut Vec<String>
             continue;
         }
         let rebuilt = assemble_font(&tables);
-        let mut stream = lopdf::Stream::new(Dictionary::new(), rebuilt.clone());
-        if stream.compress().is_err() || stream.content.len() >= before {
-            continue;
-        }
-        let after = stream.content.len();
-        let Some(Object::Stream(target)) = doc.objects.get_mut(&id) else {
-            continue;
-        };
-        target.dict.set("Length1", rebuilt.len() as i64);
-        target
-            .dict
-            .set("Filter", Object::Name(b"FlateDecode".to_vec()));
-        target.dict.remove(b"DecodeParms");
-        target.dict.set("Length", after as i64);
-        target.set_content(stream.content);
-        target.allows_compression = false;
-        rewritten += 1;
-        saved += before as i64 - after as i64;
-        let names: Vec<String> = dropped
-            .iter()
-            .map(|t| String::from_utf8_lossy(t).trim().to_string())
-            .collect();
-        log.push(format!(
-            "font program {} {}: dropped unused tables {}, {} -> {} bytes stored",
-            id.0,
-            id.1,
-            names.join(","),
+        held += rebuilt.len();
+        pending.push(Rebuilt {
+            id,
             before,
-            after
-        ));
+            raw_len: rebuilt.len(),
+            dropped,
+            stream: lopdf::Stream::new(Dictionary::new(), rebuilt),
+        });
+        // Compressed a batch at a time (see parallel::batch_bytes).
+        if held > batch {
+            apply(doc, std::mem::take(&mut pending));
+            held = 0;
+        }
     }
+    apply(doc, pending);
     (rewritten, saved)
 }
 
