@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.5.1
+
+### Rust
+
+- Embedded TrueType programs that are rebuilt (glyph slots dropped,
+  layout tables dropped, subsets merged) are compressed on several
+  threads (up to 8) in the native library and CLI, with the same output
+  as before: documents with many embedded TrueType fonts run up to 40%
+  faster. At most 64 MB of rebuilt programs wait to be compressed at a
+  time. The WebAssembly build is unchanged (one thread).
+
+### All builds
+
+- smallpeg 0.17. Output is unchanged.
+- A rebuilt TrueType program that deflate cannot shrink is now stored
+  without a filter. It was labelled FlateDecode although its bytes stayed
+  uncompressed, so no reader could decode it. Only a program made almost
+  entirely of incompressible bytes was affected.
+- Page and form content that fails to parse now counts toward the limit
+  on how much content one pass over the document may parse, as content
+  that parses does. A document with a great deal of such content reaches
+  the limit sooner and takes the existing fallbacks (its images are
+  downsampled less, its fonts are not subset).
+
 ## 0.5.0
 
 ### All builds
