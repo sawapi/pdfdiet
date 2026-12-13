@@ -30,9 +30,10 @@ use lopdf::{Document, Object, ObjectId};
 
 use crate::MAX_INFLATE;
 
-/// Tokens (numbers, names, strings, brackets) all object streams of one
-/// document may hold. lopdf's parse takes ~240 bytes per number or name and
-/// up to ~350 per empty array, so about 1 GB. The most of 2,303 real
+/// Tokens (numbers, names, strings, brackets, plus one per object, which
+/// lopdf keeps in several maps) all object streams of one document may
+/// hold. lopdf's parse peaks at ~240 bytes per number or name and up to
+/// ~380 per empty array, so about 1.1 GB at most. The most of 2,303 real
 /// documents held 1.04M (2.1 MB).
 pub(crate) const MAX_OBJSTM_TOKENS: usize = 3_000_000;
 /// Inflated bytes all object streams of one document may hold (they stay
@@ -118,7 +119,14 @@ fn admit(stream: &mut lopdf::Stream) -> Result<(), String> {
             Ok(MAX_OBJSTM_BYTES - b.bytes)
         }
     })?;
-    if stream.dict.get(b"Filter").is_ok() {
+    if !crate::limits::predictor_rows_bounded(&stream.dict) {
+        return Err("PNG predictor rows too large".into());
+    }
+    if stream.dict.get(b"Filter").is_err() {
+        if stream.content.len() > room {
+            return Err(over_bytes());
+        }
+    } else {
         match stream.decompress_with_limit(MAX_INFLATE.min(room)) {
             Ok(()) => {}
             Err(lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded {
@@ -158,7 +166,8 @@ fn over_bytes() -> String {
 
 /// Check an inflated object-stream body whose objects start at `first`:
 /// the offsets lopdf will parse from must be distinct starts of top-level
-/// objects, and the body must lex cleanly. Returns its token count.
+/// objects, and the body must lex cleanly. Returns its token count, plus one
+/// per object (lopdf keeps each in several maps).
 pub(crate) fn check_body(content: &[u8], first: usize) -> Result<usize, String> {
     // The offsets lopdf parses from, found as it finds them.
     let Some(index) = content.get(..first) else {
@@ -196,12 +205,14 @@ pub(crate) fn check_body(content: &[u8], first: usize) -> Result<usize, String> 
         while start < content.len() && content[start].is_ascii_whitespace() {
             start += 1;
         }
-        if start == content.len() {
-            break;
-        }
+        // Kept even at the end (where lopdf parses nothing), so that another
+        // offset into the same trailing whitespace, which lopdf would scan
+        // again, is refused too.
         starts.push(start);
     }
+    starts.retain(|&s| s < content.len());
     let (tokens, top_level) = lex(&content[first..])?;
+    let tokens = tokens + starts.len();
     // Every start must be the start of a top-level token.
     let mut tops = top_level.iter().map(|&p| p + first).peekable();
     for s in starts {
@@ -376,8 +387,9 @@ mod tests {
 
     #[test]
     fn ordinary_streams_pass() {
+        // 12 tokens and 4 objects.
         let (b, f) = stream_of(&["<< /A [1 2] >>", "42", "(a (b) c)", "3 0 R"]);
-        assert_eq!(check_body(&b, f), Ok(12));
+        assert_eq!(check_body(&b, f), Ok(16));
         // Objects need not be in offset order, and whitespace may lead.
         let (b, f) = body("1 3 2 0", "[1]  /N");
         assert!(check_body(&b, f).is_ok());
@@ -420,6 +432,12 @@ mod tests {
     /// A PDF whose cross-reference stream puts `k` objects in one object
     /// stream, all at the offset of an array of `m` numbers.
     fn aliasing_pdf(k: usize, m: usize) -> Vec<u8> {
+        aliasing_pdf_listed(k, m, true)
+    }
+
+    /// `aliasing_pdf`, with the objects in the object stream listed in the
+    /// cross-reference stream or not (lopdf loads them either way).
+    fn aliasing_pdf_listed(k: usize, m: usize, listed: bool) -> Vec<u8> {
         let index: Vec<String> = (0..k).map(|i| format!("{} 0", 6 + i)).collect();
         let index = index.join(" ") + " ";
         let content = index.clone() + "[" + &"0 ".repeat(m) + "]";
@@ -460,13 +478,13 @@ mod tests {
             rows.extend((o as u32).to_be_bytes());
             rows.extend([0, 0]);
         }
-        for i in 0..k {
+        for i in 0..if listed { k } else { 0 } {
             rows.extend([2, 0, 0, 0, 4]);
             rows.extend((i as u16).to_be_bytes());
         }
         let mut xref = format!(
             "<< /Type /XRef /Size {} /W [1 4 2] /Root 1 0 R /Length {} >>\nstream\n",
-            6 + k,
+            if listed { 6 + k } else { 6 },
             rows.len()
         )
         .into_bytes();
@@ -490,6 +508,13 @@ mod tests {
             err.contains("object stream 4") && err.contains("one offset"),
             "{err}"
         );
+        // Refused even when the cross-reference stream lists none of the
+        // objects that would be lost.
+        let unlisted = aliasing_pdf_listed(10, 10, false);
+        let err = crate::compress_bytes(&unlisted, &crate::CompressOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("one offset"), "{err}");
         // One object at that offset is an ordinary document.
         let (doc, refused) = load(&aliasing_pdf(1, 10)).unwrap();
         assert!(refused.is_none() && doc.objects.contains_key(&(6, 0)));
@@ -504,7 +529,8 @@ mod tests {
             }
         });
         let stream = |tokens: usize| {
-            let content = format!("1 0 [{}]", "0 ".repeat(tokens - 2));
+            // The brackets, the numbers, and one for the object.
+            let content = format!("1 0 [{}]", "0 ".repeat(tokens - 3));
             let mut dict = lopdf::Dictionary::new();
             dict.set("Type", Object::Name(b"ObjStm".to_vec()));
             dict.set("First", 4);
@@ -513,7 +539,7 @@ mod tests {
         let half = MAX_OBJSTM_TOKENS / 2;
         assert!(admit(&mut stream(half)).is_ok());
         assert!(admit(&mut stream(half)).is_ok());
-        assert!(admit(&mut stream(2)).is_err());
+        assert!(admit(&mut stream(3)).is_err());
     }
 
     #[test]
@@ -553,7 +579,7 @@ mod tests {
         assert!(check_body(&b, f).unwrap() >= 1000);
         // Ordinary numbers and keywords are one each.
         let (b, f) = stream_of(&["[-12.5 +3 .5 7. 1234567]", "null", "true", "9 0 R"]);
-        assert_eq!(check_body(&b, f), Ok(12));
+        assert_eq!(check_body(&b, f), Ok(12 + 4));
     }
 
     #[test]
@@ -565,9 +591,15 @@ mod tests {
         let t = std::time::Instant::now();
         assert!(check_body(&b, f).is_err());
         assert!(t.elapsed() < std::time::Duration::from_secs(1));
-        // Offsets past the end, or in trailing whitespace, are skipped.
-        let (b, f) = body("1 0 2 9 3 99", "1    ");
-        assert_eq!(check_body(&b, f), Ok(1));
+        // Offsets past the end are skipped, and so is one in trailing
+        // whitespace (lopdf scans it once and parses nothing).
+        let (b, f) = body("1 0 2 9 3 99 4 2", "1    ");
+        assert_eq!(check_body(&b, f), Ok(1 + 1));
+        // Several there would each scan it again.
+        let (b, f) = body("1 0 2 2 3 3", "1    ");
+        assert!(check_body(&b, f).is_err());
+        let (b, f) = body("1 0 2 2 3 2", "1    ");
+        assert!(check_body(&b, f).is_err());
     }
 
     #[test]
@@ -597,6 +629,50 @@ mod tests {
     #[test]
     fn strings_and_comments_hide_delimiters() {
         let (b, f) = body("1 0 2 20", "(a\\) ] [ <<) % ] >>\n[1]");
-        assert_eq!(check_body(&b, f), Ok(4));
+        assert_eq!(check_body(&b, f), Ok(4 + 2));
+    }
+
+    #[test]
+    fn huge_predictor_rows_are_refused_before_inflating() {
+        // lopdf would allocate two 400 MB rows from these parameters alone.
+        let mut params = lopdf::Dictionary::new();
+        params.set("Predictor", 12);
+        params.set("Columns", 400_000_000);
+        let mut dict = lopdf::Dictionary::new();
+        dict.set("Type", Object::Name(b"ObjStm".to_vec()));
+        dict.set("First", 4);
+        dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+        dict.set("DecodeParms", Object::Dictionary(params));
+        let mut s = lopdf::Stream::new(dict, vec![0x78, 0x9c, 0x03, 0x00, 0, 0, 0, 1]);
+        BUDGET.with(|b| {
+            *b.borrow_mut() = Budget {
+                active: true,
+                ..Budget::default()
+            }
+        });
+        assert!(admit(&mut s).unwrap_err().contains("predictor"));
+        assert!(crate::inflate(&s, MAX_INFLATE).is_err());
+        // An ordinary cross-reference-stream predictor is fine.
+        let mut params = lopdf::Dictionary::new();
+        params.set("Predictor", 12);
+        params.set("Columns", 5);
+        s.dict.set("DecodeParms", Object::Dictionary(params));
+        assert!(crate::limits::predictor_rows_bounded(&s.dict));
+    }
+
+    #[test]
+    fn an_uncompressed_stream_over_the_byte_budget_is_not_lexed() {
+        BUDGET.with(|b| {
+            *b.borrow_mut() = Budget {
+                active: true,
+                bytes: MAX_OBJSTM_BYTES - 10,
+                ..Budget::default()
+            }
+        });
+        let mut dict = lopdf::Dictionary::new();
+        dict.set("Type", Object::Name(b"ObjStm".to_vec()));
+        dict.set("First", 4);
+        let mut s = lopdf::Stream::new(dict, b"1 0 [0 0 0 0 0 0]".to_vec());
+        assert_eq!(admit(&mut s), Err(over_bytes()));
     }
 }

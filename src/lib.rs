@@ -902,7 +902,8 @@ fn check_document(doc: &Document, opts: &CompressOptions) -> Result<(), Refusal>
 /// the limit, or that `objstm` refuses, saying why in `refused`) together
 /// with every object inside it, without an error. The output would then
 /// lose those objects, and a signature stored there would go unnoticed, so
-/// such a document is not processed.
+/// such a document is not processed. A refused stream counts even when the
+/// cross-reference table lists none of its objects (lopdf loads those too).
 fn check_object_streams(doc: &Document, refused: Option<String>) -> Result<(), lopdf::Error> {
     let mut lost = std::collections::BTreeMap::<u32, usize>::new();
     for (&id, entry) in &doc.reference_table.entries {
@@ -913,7 +914,10 @@ fn check_object_streams(doc: &Document, refused: Option<String>) -> Result<(), l
         }
     }
     match lost.iter().next() {
-        None => Ok(()),
+        None => match refused {
+            None => Ok(()),
+            Some(why) => Err(lopdf::Error::InvalidObjectStream(why)),
+        },
         Some((container, count)) => Err(lopdf::Error::InvalidObjectStream(format!(
             "object stream {container} could not be read ({count} objects in it, {} in all, would be lost){}",
             lost.values().sum::<usize>(),

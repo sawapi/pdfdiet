@@ -153,8 +153,38 @@ impl Walk {
     }
 }
 
+/// Bytes one row of a PNG predictor may take. lopdf allocates two rows from
+/// /DecodeParms before reading any data and outside the output bound, so a
+/// few bytes of parameters could ask for gigabytes. Real rows are a few
+/// pixels (cross-reference streams) up to a wide image's scanline.
+const MAX_PREDICTOR_ROW: u64 = 16 << 20;
+
+/// Whether the PNG predictor rows lopdf would allocate for this stream stay
+/// within MAX_PREDICTOR_ROW (computed as lopdf does; only a direct
+/// /DecodeParms dictionary is read).
+pub(crate) fn predictor_rows_bounded(dict: &lopdf::Dictionary) -> bool {
+    let Ok(params) = dict.get(b"DecodeParms").and_then(Object::as_dict) else {
+        return true;
+    };
+    let get =
+        |key: &[u8], default: i64| params.get(key).and_then(Object::as_i64).unwrap_or(default);
+    if !(10..=15).contains(&get(b"Predictor", 1)) {
+        return true;
+    }
+    let columns = get(b"Columns", 1).max(1) as u64;
+    let colors = get(b"Colors", 1).max(1) as u64;
+    let bits = get(b"BitsPerComponent", 8).max(8) as u64;
+    columns
+        .checked_mul(colors)
+        .and_then(|n| n.checked_mul(bits))
+        .is_some_and(|n| n / 8 <= MAX_PREDICTOR_ROW)
+}
+
 /// Inflate a stream, refusing output beyond `limit` bytes.
 pub(crate) fn inflate(stream: &lopdf::Stream, limit: usize) -> lopdf::Result<Vec<u8>> {
+    if !predictor_rows_bounded(&stream.dict) {
+        return Err(lopdf::Error::Unimplemented("PNG predictor rows too large"));
+    }
     stream.decompressed_content_with_limit(limit)
 }
 
