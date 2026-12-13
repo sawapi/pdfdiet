@@ -491,7 +491,7 @@ pub(crate) fn compress_document(
     }
 
     // Drop objects orphaned by the merges above, then recompress streams.
-    doc.prune_objects();
+    prune_unreachable(doc);
     doc.compress();
     // Cross-reference streams require PDF 1.5.
     if doc.version.parse::<f32>().unwrap_or(1.5) < 1.5 {
@@ -924,6 +924,37 @@ fn check_object_streams(doc: &Document, refused: Option<String>) -> Result<(), l
             refused.map(|why| format!("; {why}")).unwrap_or_default()
         ))),
     }
+}
+
+/// Remove every object the trailer does not reach, as lopdf's
+/// `prune_objects` does (references inside streams' dictionaries count,
+/// inside their data do not), with sets instead of its list searches, which
+/// took a minute on half a million objects.
+fn prune_unreachable(doc: &mut Document) {
+    type Reached = std::collections::HashSet<ObjectId>;
+    fn visit(root: &Object, reached: &mut Reached, pending: &mut Vec<ObjectId>) {
+        let mut stack = vec![root];
+        while let Some(object) = stack.pop() {
+            match object {
+                Object::Array(items) => stack.extend(items.iter()),
+                Object::Dictionary(dict) => stack.extend(dict.iter().map(|(_, v)| v)),
+                Object::Stream(stream) => stack.extend(stream.dict.iter().map(|(_, v)| v)),
+                Object::Reference(id) if reached.insert(*id) => pending.push(*id),
+                _ => {}
+            }
+        }
+    }
+    let mut reached = Reached::new();
+    let mut pending = Vec::new();
+    for (_, value) in doc.trailer.iter() {
+        visit(value, &mut reached, &mut pending);
+    }
+    while let Some(id) = pending.pop() {
+        if let Some(object) = doc.objects.get(&id) {
+            visit(object, &mut reached, &mut pending);
+        }
+    }
+    doc.objects.retain(|id, _| reached.contains(id));
 }
 
 /// Whether the document carries digital signatures (which any rewrite would

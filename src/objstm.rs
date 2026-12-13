@@ -25,6 +25,7 @@
 //! another thread refuses the stream rather than go uncounted.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 
 use lopdf::{Document, Object, ObjectId};
 
@@ -36,8 +37,9 @@ use crate::MAX_INFLATE;
 /// ~380 per empty array, so about 1.1 GB at most. The most of 2,303 real
 /// documents held 1.04M (2.1 MB).
 pub(crate) const MAX_OBJSTM_TOKENS: usize = 3_000_000;
-/// Inflated bytes all object streams of one document may hold (they stay
-/// loaded). The most of 2,303 real documents held 2.1 MB.
+/// Bytes all object streams of one document may hold, stored plus inflated
+/// (the inflated ones stay loaded). The most of 2,303 real documents held
+/// 2.1 MB inflated.
 pub(crate) const MAX_OBJSTM_BYTES: usize = 64 << 20;
 
 /// lopdf's nesting limit for arrays, dictionaries and literal strings:
@@ -51,6 +53,17 @@ struct Budget {
     tokens: usize,
     bytes: usize,
     refused: Option<String>,
+    /// Top-level objects seen so far.
+    seen: HashSet<ObjectId>,
+    /// Object numbers the object stream admitted last lists: lopdf calls
+    /// the filter on those right after admitting it.
+    members: HashSet<u32>,
+}
+
+impl Budget {
+    fn refuse(&mut self, why: String) {
+        self.refused.get_or_insert(why);
+    }
 }
 
 thread_local! {
@@ -88,45 +101,72 @@ fn last_totals() -> (usize, usize) {
 /// it returns unless it is None (which drops the object), and on every
 /// object parsed from an object stream, keeping what it returns. Those are
 /// never streams, so streams return a placeholder and the rest a copy.
+///
+/// lopdf reads one top-level object per cross-reference entry and holds
+/// every one it read until all are read, so entries that all lead to one
+/// large object would hold as many copies of it. A repeated top-level
+/// object is dropped: lopdf keeps one copy anyway. Real files repeat
+/// objects harmlessly (an entry in use at offset 0, which lopdf reads as
+/// the first object in the file); where copies differ, the first is kept
+/// where lopdf kept the last.
 fn filter(id: ObjectId, object: &mut Object) -> Option<(ObjectId, Object)> {
+    let repeated = BUDGET.with(|b| {
+        let mut b = b.borrow_mut();
+        // Objects of the stream just admitted come first; anything else
+        // ends them. Taking a top-level object for one of those only skips
+        // its repeat check once.
+        if id.1 == 0 && b.members.remove(&id.0) {
+            return false;
+        }
+        b.members.clear();
+        !b.seen.insert(id)
+    });
+    if repeated {
+        return None;
+    }
     let Object::Stream(stream) = object else {
         return Some((id, object.clone()));
     };
-    if stream.dict.has_type(b"ObjStm")
-        && let Err(why) = admit(stream)
-    {
-        BUDGET.with(|b| {
-            b.borrow_mut()
-                .refused
-                .get_or_insert_with(|| format!("object stream {}: {why}", id.0));
-        });
-        return None;
+    if stream.dict.has_type(b"ObjStm") {
+        match admit(stream) {
+            Ok(members) => BUDGET.with(|b| b.borrow_mut().members = members),
+            Err(why) => {
+                BUDGET.with(|b| {
+                    b.borrow_mut()
+                        .refuse(format!("object stream {}: {why}", id.0))
+                });
+                return None;
+            }
+        }
     }
     Some((id, Object::Null))
 }
 
 /// Inflate an object stream in place (lopdf then parses it as it is) and
 /// charge it to the document's budget, or say why it may not be parsed.
-fn admit(stream: &mut lopdf::Stream) -> Result<(), String> {
+/// Returns the object numbers it lists.
+fn admit(stream: &mut lopdf::Stream) -> Result<HashSet<u32>, String> {
+    let stored = stream.content.len();
+    let compressed = stream.dict.get(b"Filter").is_ok();
     let room = BUDGET.with(|b| {
-        let b = b.borrow();
+        let mut b = b.borrow_mut();
         if !b.active {
             Err("loaded outside objstm::load's thread".to_string())
         } else if b.refused.is_some() {
             // The document is refused already: spend nothing more on it.
             Err("an earlier object stream was refused".to_string())
         } else {
-            Ok(MAX_OBJSTM_BYTES - b.bytes)
+            // The stored bytes count too, so that streams inflating to
+            // nothing are not free.
+            b.bytes += stored;
+            MAX_OBJSTM_BYTES.checked_sub(b.bytes).ok_or_else(over_bytes)
         }
     })?;
     if !crate::limits::predictor_rows_bounded(&stream.dict) {
         return Err("PNG predictor rows too large".into());
     }
-    if stream.dict.get(b"Filter").is_err() {
-        if stream.content.len() > room {
-            return Err(over_bytes());
-        }
-    } else {
+    // (Uncompressed, the stored bytes just charged are the content.)
+    if compressed {
         match stream.decompress_with_limit(MAX_INFLATE.min(room)) {
             Ok(()) => {}
             Err(lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded {
@@ -134,20 +174,22 @@ fn admit(stream: &mut lopdf::Stream) -> Result<(), String> {
             })) if room < MAX_INFLATE => return Err(over_bytes()),
             // lopdf's own inflation fails the same way and drops the
             // stream before parsing anything.
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(HashSet::new()),
         }
     }
     let Ok(first) = stream.dict.get(b"First").and_then(Object::as_i64) else {
-        return Ok(()); // lopdf refuses it too
+        return Ok(HashSet::new()); // lopdf refuses it too
     };
     let Ok(first) = usize::try_from(first) else {
-        return Ok(());
+        return Ok(HashSet::new());
     };
-    let tokens = check_body(&stream.content, first)?;
+    let (tokens, members) = check_body(&stream.content, first)?;
     BUDGET.with(|b| {
         let mut b = b.borrow_mut();
         b.tokens += tokens;
-        b.bytes += stream.content.len();
+        if compressed {
+            b.bytes += stream.content.len();
+        }
         if b.tokens > MAX_OBJSTM_TOKENS {
             Err(format!(
                 "object streams hold more than {MAX_OBJSTM_TOKENS} tokens"
@@ -155,7 +197,7 @@ fn admit(stream: &mut lopdf::Stream) -> Result<(), String> {
         } else if b.bytes > MAX_OBJSTM_BYTES {
             Err(over_bytes())
         } else {
-            Ok(())
+            Ok(members)
         }
     })
 }
@@ -166,36 +208,41 @@ fn over_bytes() -> String {
 
 /// Check an inflated object-stream body whose objects start at `first`:
 /// the offsets lopdf will parse from must be distinct starts of top-level
-/// objects, and the body must lex cleanly. Returns its token count, plus one
-/// per object (lopdf keeps each in several maps).
-pub(crate) fn check_body(content: &[u8], first: usize) -> Result<usize, String> {
+/// objects, and the body must lex cleanly. Returns its token count (plus
+/// one per object, which lopdf keeps in several maps, and one per eight
+/// index numbers, which lopdf collects) and the object numbers it lists.
+pub(crate) fn check_body(content: &[u8], first: usize) -> Result<(usize, HashSet<u32>), String> {
     // The offsets lopdf parses from, found as it finds them.
     let Some(index) = content.get(..first) else {
-        return Ok(0); // lopdf refuses it
+        return Ok((0, HashSet::new())); // lopdf refuses it
     };
     let Ok(index) = std::str::from_utf8(index) else {
-        return Ok(0);
+        return Ok((0, HashSet::new()));
     };
-    let numbers: Vec<Option<u32>> = index
-        .split_whitespace()
-        .map(|n| n.parse::<u32>().ok())
-        .collect();
+    let mut words = 0usize;
+    let mut numbers = index.split_whitespace().map(|n| {
+        words += 1;
+        n.parse::<u32>().ok()
+    });
     let mut offsets: Vec<usize> = Vec::new();
-    for &[id, offset] in numbers.as_chunks::<2>().0 {
-        if let (Some(_), Some(offset)) = (id, offset) {
+    let mut members = HashSet::new();
+    while let (Some(id), Some(offset)) = (numbers.next(), numbers.next()) {
+        if let (Some(id), Some(offset)) = (id, offset) {
+            members.insert(id);
             // As lopdf computes it (wrapping only on 32-bit targets).
-            offsets.push(first.wrapping_add(offset as usize));
+            let offset = first.wrapping_add(offset as usize);
+            if offset < content.len() {
+                offsets.push(offset);
+            }
         }
     }
+    drop(numbers);
     // Skip the whitespace lopdf skips, in offset order so each byte is
     // looked at once: an offset at or before the previous start (whitespace
     // in between) lands on the same object.
     offsets.sort_unstable();
     let mut starts: Vec<usize> = Vec::new();
     for offset in offsets {
-        if offset >= content.len() {
-            break;
-        }
         if let Some(&last) = starts.last()
             && offset <= last
         {
@@ -212,7 +259,7 @@ pub(crate) fn check_body(content: &[u8], first: usize) -> Result<usize, String> 
     }
     starts.retain(|&s| s < content.len());
     let (tokens, top_level) = lex(&content[first..])?;
-    let tokens = tokens + starts.len();
+    let tokens = tokens + starts.len() + words / 8;
     // Every start must be the start of a top-level token.
     let mut tops = top_level.iter().map(|&p| p + first).peekable();
     for s in starts {
@@ -221,7 +268,7 @@ pub(crate) fn check_body(content: &[u8], first: usize) -> Result<usize, String> 
             return Err("an object offset is not at the start of an object".into());
         }
     }
-    Ok(tokens)
+    Ok((tokens, members))
 }
 
 fn is_whitespace(c: u8) -> bool {
@@ -370,6 +417,11 @@ fn lex(body: &[u8]) -> Result<(usize, Vec<usize>), String> {
 mod tests {
     use super::*;
 
+    /// The tokens `check_body` charges.
+    fn tokens(content: &[u8], first: usize) -> Result<usize, String> {
+        check_body(content, first).map(|(t, _)| t)
+    }
+
     fn body(index: &str, objects: &str) -> (Vec<u8>, usize) {
         let index = format!("{index} ");
         ((index.clone() + objects).into_bytes(), index.len())
@@ -387,12 +439,13 @@ mod tests {
 
     #[test]
     fn ordinary_streams_pass() {
-        // 12 tokens and 4 objects.
+        // 12 tokens, 4 objects, 8 index numbers.
         let (b, f) = stream_of(&["<< /A [1 2] >>", "42", "(a (b) c)", "3 0 R"]);
-        assert_eq!(check_body(&b, f), Ok(16));
+        assert_eq!(tokens(&b, f), Ok(12 + 4 + 1));
+        assert_eq!(check_body(&b, f).unwrap().1, HashSet::from([1, 2, 3, 4]));
         // Objects need not be in offset order, and whitespace may lead.
         let (b, f) = body("1 3 2 0", "[1]  /N");
-        assert!(check_body(&b, f).is_ok());
+        assert!(tokens(&b, f).is_ok());
     }
 
     /// Object-stream totals of real documents, to set the budget:
@@ -520,6 +573,99 @@ mod tests {
         assert!(refused.is_none() && doc.objects.contains_key(&(6, 0)));
     }
 
+    /// A PDF with a classic cross-reference table: `objects` (number, body)
+    /// in that order, and table entries naming the offset of the object
+    /// with the given number (several entries may name one object).
+    fn classic_pdf(objects: &[(u32, String)], entries: &[(u32, u32)]) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut at = std::collections::HashMap::new();
+        for (n, body) in objects {
+            at.insert(*n, pdf.len());
+            pdf.extend(format!("{n} 0 obj\n{body}\nendobj\n").bytes());
+        }
+        let size = entries.iter().map(|e| e.0).max().unwrap() + 1;
+        let xref = pdf.len();
+        pdf.extend(format!("xref\n0 {size}\n").bytes());
+        for n in 0..size {
+            match entries.iter().find(|e| e.0 == n) {
+                Some((_, target)) => pdf.extend(format!("{:010} 00000 n \n", at[target]).bytes()),
+                None => pdf.extend(b"0000000000 65535 f \n"),
+            }
+        }
+        pdf.extend(
+            format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").bytes(),
+        );
+        pdf
+    }
+
+    fn catalog() -> Vec<(u32, String)> {
+        vec![
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (2, "<< /Type /Pages /Kids [] /Count 0 >>".into()),
+        ]
+    }
+
+    #[test]
+    fn entries_repeating_one_object_hold_one_copy() {
+        // Entries all leading to one large array: lopdf held every copy
+        // until all were read (2,000 entries to a 4 MB object: 8.5 GB).
+        let mut objects = catalog();
+        objects.push((3, format!("[{}]", "0 ".repeat(1000))));
+        let mut entries = vec![(1, 1), (2, 2)];
+        entries.extend((3..23).map(|n| (n, 3)));
+        let pdf = classic_pdf(&objects, &entries);
+        let (doc, refused) = load(&pdf).unwrap();
+        assert_eq!(refused, None);
+        assert!(doc.objects.contains_key(&(3, 0)));
+        assert!(BUDGET.with(|b| b.borrow().seen.len()) < 10);
+    }
+
+    #[test]
+    fn a_newer_object_replaces_its_copy_in_an_object_stream() {
+        // An incremental update rewrote object 6, which an object stream
+        // still lists: the table names the new one, which must win, and
+        // nothing is refused.
+        let mut objects = catalog();
+        let index = "6 0 ";
+        let content = format!("{index}(old)");
+        objects.push((
+            4,
+            format!(
+                "<< /Type /ObjStm /N 1 /First {} /Length {} >>\nstream\n{content}\nendstream",
+                index.len(),
+                content.len()
+            ),
+        ));
+        objects.push((6, "(new)".into()));
+        let pdf = classic_pdf(&objects, &[(1, 1), (2, 2), (4, 4), (6, 6)]);
+        let (doc, refused) = load(&pdf).unwrap();
+        assert_eq!(refused, None);
+        assert_eq!(doc.objects[&(6, 0)], Object::string_literal("new"));
+    }
+
+    #[test]
+    fn streams_inflating_to_nothing_still_spend_the_budget() {
+        BUDGET.with(|b| {
+            *b.borrow_mut() = Budget {
+                active: true,
+                ..Budget::default()
+            }
+        });
+        let mut dict = lopdf::Dictionary::new();
+        dict.set("Type", Object::Name(b"ObjStm".to_vec()));
+        dict.set("First", 0);
+        dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+        // An empty deflate stream padded out with bytes after its end.
+        let mut stored = vec![0x78, 0x9c, 0x03, 0x00, 0, 0, 0, 1];
+        stored.resize(MAX_OBJSTM_BYTES / 4, 0);
+        let mut spent = 0;
+        while admit(&mut lopdf::Stream::new(dict.clone(), stored.clone())).is_ok() {
+            spent += 1;
+            assert!(spent < 8);
+        }
+        assert!(spent <= 4);
+    }
+
     #[test]
     fn the_budget_spans_the_whole_document() {
         BUDGET.with(|b| {
@@ -545,7 +691,7 @@ mod tests {
     #[test]
     fn aliased_offsets_are_refused() {
         let (b, f) = body("1 0 2 0", "[0 0 0]");
-        assert!(check_body(&b, f).is_err());
+        assert!(tokens(&b, f).is_err());
     }
 
     #[test]
@@ -553,33 +699,33 @@ mod tests {
         // Nested arrays, one offset per level: each parse would hold the
         // rest of the array.
         let (b, f) = body("1 0 2 1 3 2", "[[[0 0 0]]]");
-        assert!(check_body(&b, f).is_err());
+        assert!(tokens(&b, f).is_err());
         // An offset inside a string or a dictionary value.
         let (b, f) = body("1 0 2 1", "(xy)");
-        assert!(check_body(&b, f).is_err());
+        assert!(tokens(&b, f).is_err());
         let (b, f) = body("1 0 2 6", "<< /A [1] >>");
-        assert!(check_body(&b, f).is_err());
+        assert!(tokens(&b, f).is_err());
     }
 
     #[test]
     fn malformed_bodies_are_refused() {
         for objects in ["[1 2", "1 ]", "(abc", "<< /A 1", "<1G>", ") 1", "{1}"] {
             let (b, f) = body("1 0", objects);
-            assert!(check_body(&b, f).is_err(), "{objects}");
+            assert!(tokens(&b, f).is_err(), "{objects}");
         }
         let deep = "[".repeat(MAX_DEPTH + 1) + &"]".repeat(MAX_DEPTH + 1);
         let (b, f) = body("1 0", &deep);
-        assert!(check_body(&b, f).is_err());
+        assert!(tokens(&b, f).is_err());
     }
 
     #[test]
     fn runs_without_delimiters_count_every_object_in_them() {
         let run = ".1".repeat(1000);
         let (b, f) = body("1 0", &format!("[{run}]"));
-        assert!(check_body(&b, f).unwrap() >= 1000);
+        assert!(tokens(&b, f).unwrap() >= 1000);
         // Ordinary numbers and keywords are one each.
         let (b, f) = stream_of(&["[-12.5 +3 .5 7. 1234567]", "null", "true", "9 0 R"]);
-        assert_eq!(check_body(&b, f), Ok(12 + 4));
+        assert_eq!(tokens(&b, f), Ok(12 + 4 + 1));
     }
 
     #[test]
@@ -589,17 +735,17 @@ mod tests {
         let index: Vec<String> = (0..10_000).map(|i| format!("{i} {i}")).collect();
         let (b, f) = body(&index.join(" "), &format!("{spaces}1"));
         let t = std::time::Instant::now();
-        assert!(check_body(&b, f).is_err());
+        assert!(tokens(&b, f).is_err());
         assert!(t.elapsed() < std::time::Duration::from_secs(1));
         // Offsets past the end are skipped, and so is one in trailing
         // whitespace (lopdf scans it once and parses nothing).
         let (b, f) = body("1 0 2 9 3 99 4 2", "1    ");
-        assert_eq!(check_body(&b, f), Ok(1 + 1));
+        assert_eq!(tokens(&b, f), Ok(1 + 1 + 1));
         // Several there would each scan it again.
         let (b, f) = body("1 0 2 2 3 3", "1    ");
-        assert!(check_body(&b, f).is_err());
+        assert!(tokens(&b, f).is_err());
         let (b, f) = body("1 0 2 2 3 2", "1    ");
-        assert!(check_body(&b, f).is_err());
+        assert!(tokens(&b, f).is_err());
     }
 
     #[test]
@@ -629,7 +775,7 @@ mod tests {
     #[test]
     fn strings_and_comments_hide_delimiters() {
         let (b, f) = body("1 0 2 20", "(a\\) ] [ <<) % ] >>\n[1]");
-        assert_eq!(check_body(&b, f), Ok(4 + 2));
+        assert_eq!(tokens(&b, f), Ok(4 + 2));
     }
 
     #[test]
