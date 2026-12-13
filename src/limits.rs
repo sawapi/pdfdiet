@@ -153,12 +153,6 @@ impl Walk {
     }
 }
 
-/// Load options for untrusted input: object and cross-reference streams
-/// are inflated with the shared bound.
-pub fn load_options() -> lopdf::LoadOptions {
-    lopdf::LoadOptions::with_max_decompressed_size(MAX_INFLATE)
-}
-
 /// Inflate a stream, refusing output beyond `limit` bytes.
 pub(crate) fn inflate(stream: &lopdf::Stream, limit: usize) -> lopdf::Result<Vec<u8>> {
     stream.decompressed_content_with_limit(limit)

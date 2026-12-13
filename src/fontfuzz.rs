@@ -32,7 +32,7 @@ impl Rng {
 /// Seed document with images emptied (the font passes never read them) and
 /// the ids of its font program streams.
 fn prepare(path: &str) -> Option<(Document, Vec<ObjectId>)> {
-    let mut doc = Document::load_with_options(path, crate::load_options()).ok()?;
+    let (mut doc, _) = crate::objstm::load(&std::fs::read(path).ok()?).ok()?;
     let mut fonts = Vec::new();
     for o in doc.objects.values() {
         if let Object::Dictionary(d) = o {
