@@ -51,6 +51,7 @@ mod fontunion;
 mod images;
 mod jpeg;
 mod limits;
+mod objstm;
 mod parallel;
 mod recompress;
 mod subset;
@@ -59,7 +60,6 @@ mod type1;
 pub use images::ImageInfo;
 
 use images::{collect_images, indexed_lookups};
-use limits::load_options;
 
 use decode::{decode_image, indexed_palette};
 use dedup::dedup_streams;
@@ -296,8 +296,8 @@ pub fn compress_bytes(
     input: &[u8],
     opts: &CompressOptions,
 ) -> Result<(Vec<u8>, CompressStats), Error> {
-    let mut doc = Document::load_mem_with_options(input, load_options()).map_err(pdf_error)?;
-    check_object_streams(&doc).map_err(pdf_error)?;
+    let (mut doc, refused) = objstm::load(input).map_err(pdf_error)?;
+    check_object_streams(&doc, refused).map_err(pdf_error)?;
     let stats = compress_document(&mut doc, opts)?;
     let mut out = Vec::new();
     doc.save_with_options(&mut out, compact_save_options())
@@ -319,7 +319,7 @@ fn compact_save_options() -> lopdf::SaveOptions {
 
 /// List the images embedded in a PDF byte buffer.
 pub fn inspect_bytes(input: &[u8]) -> Result<Vec<ImageInfo>, Error> {
-    let doc = Document::load_mem_with_options(input, load_options()).map_err(pdf_error)?;
+    let (doc, _) = objstm::load(input).map_err(pdf_error)?;
     Ok(collect_images(&doc))
 }
 
@@ -491,7 +491,7 @@ pub(crate) fn compress_document(
     }
 
     // Drop objects orphaned by the merges above, then recompress streams.
-    doc.prune_objects();
+    prune_unreachable(doc);
     doc.compress();
     // Cross-reference streams require PDF 1.5.
     if doc.version.parse::<f32>().unwrap_or(1.5) < 1.5 {
@@ -899,10 +899,12 @@ fn check_document(doc: &Document, opts: &CompressOptions) -> Result<(), Refusal>
 }
 
 /// The loader drops an object stream it cannot parse (or that inflates past
-/// the limit) together with every object inside it, without an error. The
-/// output would then lose those objects, and a signature stored there would
-/// go unnoticed, so such a document is not processed.
-fn check_object_streams(doc: &Document) -> Result<(), lopdf::Error> {
+/// the limit, or that `objstm` refuses, saying why in `refused`) together
+/// with every object inside it, without an error. The output would then
+/// lose those objects, and a signature stored there would go unnoticed, so
+/// such a document is not processed. A refused stream counts even when the
+/// cross-reference table lists none of its objects (lopdf loads those too).
+fn check_object_streams(doc: &Document, refused: Option<String>) -> Result<(), lopdf::Error> {
     let mut lost = std::collections::BTreeMap::<u32, usize>::new();
     for (&id, entry) in &doc.reference_table.entries {
         if let lopdf::xref::XrefEntry::Compressed { container, .. } = *entry
@@ -912,12 +914,47 @@ fn check_object_streams(doc: &Document) -> Result<(), lopdf::Error> {
         }
     }
     match lost.iter().next() {
-        None => Ok(()),
+        None => match refused {
+            None => Ok(()),
+            Some(why) => Err(lopdf::Error::InvalidObjectStream(why)),
+        },
         Some((container, count)) => Err(lopdf::Error::InvalidObjectStream(format!(
-            "object stream {container} could not be read ({count} objects in it, {} in all, would be lost)",
-            lost.values().sum::<usize>()
+            "object stream {container} could not be read ({count} objects in it, {} in all, would be lost){}",
+            lost.values().sum::<usize>(),
+            refused.map(|why| format!("; {why}")).unwrap_or_default()
         ))),
     }
+}
+
+/// Remove every object the trailer does not reach, as lopdf's
+/// `prune_objects` does (references inside streams' dictionaries count,
+/// inside their data do not), with sets instead of its list searches, which
+/// took a minute on half a million objects.
+fn prune_unreachable(doc: &mut Document) {
+    type Reached = std::collections::HashSet<ObjectId>;
+    fn visit(root: &Object, reached: &mut Reached, pending: &mut Vec<ObjectId>) {
+        let mut stack = vec![root];
+        while let Some(object) = stack.pop() {
+            match object {
+                Object::Array(items) => stack.extend(items.iter()),
+                Object::Dictionary(dict) => stack.extend(dict.iter().map(|(_, v)| v)),
+                Object::Stream(stream) => stack.extend(stream.dict.iter().map(|(_, v)| v)),
+                Object::Reference(id) if reached.insert(*id) => pending.push(*id),
+                _ => {}
+            }
+        }
+    }
+    let mut reached = Reached::new();
+    let mut pending = Vec::new();
+    for (_, value) in doc.trailer.iter() {
+        visit(value, &mut reached, &mut pending);
+    }
+    while let Some(id) = pending.pop() {
+        if let Some(object) = doc.objects.get(&id) {
+            visit(object, &mut reached, &mut pending);
+        }
+    }
+    doc.objects.retain(|id, _| reached.contains(id));
 }
 
 /// Whether the document carries digital signatures (which any rewrite would
@@ -1095,7 +1132,7 @@ mod signature_tests {
     #[test]
     fn unreadable_object_streams_are_refused() {
         let mut doc = doc_with_catalog(|_, _| {});
-        assert!(check_object_streams(&doc).is_ok());
+        assert!(check_object_streams(&doc, None).is_ok());
         // The xref says object 50 lives in object stream 40, but the loader
         // could not produce it.
         doc.reference_table.entries.insert(
@@ -1105,7 +1142,7 @@ mod signature_tests {
                 index: 0,
             },
         );
-        let err = check_object_streams(&doc).unwrap_err().to_string();
+        let err = check_object_streams(&doc, None).unwrap_err().to_string();
         assert!(err.contains("object stream 40"), "{err}");
     }
 
