@@ -69,6 +69,16 @@ pub(crate) fn union_cid_truetype_subsets(
     doc: &mut Document,
     log: &mut Vec<String>,
 ) -> (usize, i64) {
+    union_cid_truetype_subsets_in(doc, log, crate::parallel::batch_bytes())
+}
+
+/// `union_cid_truetype_subsets`, compressing `batch` bytes of union
+/// programs at a time (any batch gives the same result).
+fn union_cid_truetype_subsets_in(
+    doc: &mut Document,
+    log: &mut Vec<String>,
+    batch: usize,
+) -> (usize, i64) {
     let Some(users) = program_users(doc) else {
         return (0, 0);
     };
@@ -204,7 +214,6 @@ pub(crate) fn union_cid_truetype_subsets(
     };
     let mut steps: Vec<Step> = Vec::new();
     let mut held = 0usize;
-    let batch = crate::parallel::batch_bytes();
     let mut keys: Vec<_> = groups.keys().cloned().collect();
     keys.sort();
     // Glyph-metric comparisons the whole pass may spend (real documents use
@@ -337,6 +346,16 @@ const UNUSED_WITH_TOUNICODE: &[&[u8; 4]] = &[b"GSUB", b"GDEF", b"morx", b"mort",
 /// Remove the tables above from every embedded TrueType program (FontFile2)
 /// whose stored size goes down. Returns (programs rewritten, bytes saved).
 pub(crate) fn strip_unused_font_tables(doc: &mut Document, log: &mut Vec<String>) -> (usize, i64) {
+    strip_unused_font_tables_in(doc, log, crate::parallel::batch_bytes())
+}
+
+/// `strip_unused_font_tables`, compressing `batch` bytes of rebuilt
+/// programs at a time (any batch gives the same result).
+fn strip_unused_font_tables_in(
+    doc: &mut Document,
+    log: &mut Vec<String>,
+    batch: usize,
+) -> (usize, i64) {
     // Programs used by a Type0 font without ToUnicode keep GSUB and friends.
     let mut keep_substitution: HashMap<ObjectId, ()> = HashMap::new();
     let mut programs: Vec<ObjectId> = Vec::new();
@@ -438,7 +457,6 @@ pub(crate) fn strip_unused_font_tables(doc: &mut Document, log: &mut Vec<String>
     };
     let mut pending: Vec<Rebuilt> = Vec::new();
     let mut held = 0usize;
-    let batch = crate::parallel::batch_bytes();
     for id in programs {
         // A program reached through a reference may be one still pending:
         // apply those first, so it is read as it would be one at a time.
@@ -1415,5 +1433,117 @@ mod tests {
         let f1 = font(&[&[], &glyph(1)], &[(*b"name", vec![1])]);
         let f2 = font(&[&[], &glyph(1)], &[(*b"name", vec![2])]);
         assert!(build_union(&[&f1, &f2], false).is_some());
+    }
+
+    /// A descriptor naming `program` as its FontFile2.
+    fn descriptor(doc: &mut Document, name: &str, program: ObjectId) -> ObjectId {
+        let mut desc = Dictionary::new();
+        desc.set("Type", Object::Name(b"FontDescriptor".to_vec()));
+        desc.set("FontName", Object::Name(name.as_bytes().to_vec()));
+        desc.set("FontFile2", Object::Reference(program));
+        doc.add_object(desc)
+    }
+
+    fn compressed(content: Vec<u8>) -> lopdf::Stream {
+        let mut st = lopdf::Stream::new(Dictionary::new(), content);
+        st.compress().unwrap();
+        st
+    }
+
+    #[test]
+    fn stripping_does_not_depend_on_the_batch() {
+        let mut doc = Document::with_version("1.5");
+        // Program 2 is a reference to program 1: read one after another,
+        // it is read as program 1 has become.
+        let p1 = doc.add_object(compressed(font(
+            &[&[], &glyph(1)],
+            &[(*b"GPOS", vec![7; 400]), (*b"GSUB", vec![8; 400])],
+        )));
+        let p2 = doc.add_object(Object::Reference(p1));
+        // Incompressible: stored without a filter.
+        let p3 = doc.add_object(lopdf::Stream::new(
+            Dictionary::new(),
+            assemble_font(&[(*b"glyf", noise(3000, 1)), (*b"GPOS", noise(3000, 2))]),
+        ));
+        // Used by a Type0 font without ToUnicode: GSUB stays.
+        let p4 = doc.add_object(compressed(font(
+            &[&[], &glyph(2), &glyph(3)],
+            &[(*b"kern", vec![5; 300]), (*b"GSUB", vec![6; 300])],
+        )));
+        // Nothing to drop.
+        let p5 = doc.add_object(compressed(font(&[&[], &glyph(4)], &[(*b"fpgm", vec![1])])));
+        for (i, p) in [p1, p2, p3, p5].into_iter().enumerate() {
+            descriptor(&mut doc, &format!("F{i}"), p);
+        }
+        let d4 = descriptor(&mut doc, "F4", p4);
+        let mut cid = Dictionary::new();
+        cid.set("Type", Object::Name(b"Font".to_vec()));
+        cid.set("Subtype", Object::Name(b"CIDFontType2".to_vec()));
+        cid.set("FontDescriptor", Object::Reference(d4));
+        let cid = doc.add_object(cid);
+        let mut type0 = Dictionary::new();
+        type0.set("Type", Object::Name(b"Font".to_vec()));
+        type0.set("Subtype", Object::Name(b"Type0".to_vec()));
+        type0.set(
+            "DescendantFonts",
+            Object::Array(vec![Object::Reference(cid)]),
+        );
+        doc.add_object(type0);
+        let run = |batch: usize| {
+            let mut doc = doc.clone();
+            let mut log = Vec::new();
+            let stats = strip_unused_font_tables_in(&mut doc, &mut log, batch);
+            (stats, log, format!("{:?}", doc.objects))
+        };
+        let one_by_one = run(0);
+        assert_eq!(one_by_one.0.0, 3, "{:?}", one_by_one.1);
+        assert_eq!(run(1), one_by_one);
+        assert_eq!(run(usize::MAX), one_by_one);
+    }
+
+    #[test]
+    fn union_does_not_depend_on_the_batch() {
+        let mut doc = Document::with_version("1.5");
+        // A: three compatible subsets. B: two that disagree on glyph 1
+        // (left alone, with a log line between the unions). C: two more.
+        let subsets: [(&str, Vec<Vec<u8>>); 7] = [
+            ("AAAAAA+A", vec![vec![], glyph(1), vec![], vec![]]),
+            ("BAAAAA+A", vec![vec![], vec![], glyph(2), vec![]]),
+            ("CAAAAA+A", vec![vec![], vec![], vec![], glyph(3)]),
+            ("AAAAAA+B", vec![vec![], glyph(1), vec![]]),
+            ("BAAAAA+B", vec![vec![], glyph(9), vec![]]),
+            (
+                "AAAAAA+C",
+                vec![vec![], glyph(4), vec![], vec![], vec![], vec![]],
+            ),
+            (
+                "BAAAAA+C",
+                vec![vec![], vec![], vec![], vec![], vec![], glyph(5)],
+            ),
+        ];
+        for (name, outlines) in &subsets {
+            // Simple fonts read the cmap: each maps a code to its glyph.
+            let gid = outlines.iter().position(|g| !g.is_empty()).unwrap() as u16;
+            let cmap = cmap4(&[(0x40 + gid, gid)]);
+            let outlines: Vec<&[u8]> = outlines.iter().map(|g| g.as_slice()).collect();
+            let program = doc.add_object(compressed(font(&outlines, &[(*b"cmap", cmap)])));
+            let desc = descriptor(&mut doc, name, program);
+            let mut f = Dictionary::new();
+            f.set("Type", Object::Name(b"Font".to_vec()));
+            f.set("Subtype", Object::Name(b"TrueType".to_vec()));
+            f.set("FontDescriptor", Object::Reference(desc));
+            doc.add_object(f);
+        }
+        let run = |batch: usize| {
+            let mut doc = doc.clone();
+            let mut log = Vec::new();
+            let stats = union_cid_truetype_subsets_in(&mut doc, &mut log, batch);
+            (stats, log, format!("{:?}", doc.objects))
+        };
+        let one_by_one = run(0);
+        assert_eq!(one_by_one.0.0, 3, "{:?}", one_by_one.1);
+        assert_eq!(one_by_one.1.len(), 3, "{:?}", one_by_one.1);
+        assert_eq!(run(1), one_by_one);
+        assert_eq!(run(usize::MAX), one_by_one);
     }
 }
