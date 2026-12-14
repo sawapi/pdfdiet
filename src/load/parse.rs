@@ -527,6 +527,20 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Where the whitespace and comments at `p` end.
+    pub(crate) fn skip_space(&self, p: usize) -> usize {
+        self.space(p)
+    }
+
+    /// A dictionary at `p`, as a trailer is read, and where it ends.
+    pub(crate) fn dictionary_at(&mut self, p: usize) -> Result<(Dictionary, usize), ParseError> {
+        match self.dictionary(p, MAX_NESTING) {
+            Ok(found) => Ok(found),
+            Err(Stop::Budget) => Err(ParseError::Budget),
+            Err(_) => Err(ParseError::Syntax),
+        }
+    }
+
     /// The object at `p` in an object stream, which may nest one level less
     /// than an indirect object.
     pub(crate) fn member(&mut self, p: usize) -> Result<Object, ParseError> {
