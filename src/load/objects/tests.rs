@@ -406,6 +406,68 @@ fn object_stream_bytes_are_bounded_per_document() {
     assert!(err.contains("object stream bytes"), "{err}");
 }
 
+#[test]
+fn an_empty_filter_list_decodes_to_nothing() {
+    // An object stream, and a length read from it.
+    let mut pdf = Pdf::new();
+    let (first, data) = object_stream_data(&[(2, "(two)"), (3, "42")]);
+    let dict = format!(
+        "/Type /ObjStm /N 2 /First {first} /Filter [] /Length {}",
+        data.len()
+    );
+    pdf.stream(1, &dict, &data);
+    pdf.entries.insert(2, (2, 1, 0));
+    pdf.entries.insert(3, (2, 1, 1));
+    pdf.stream(4, "/Length 3 0 R", &[b'a'; 40]);
+    same(&pdf.finish());
+    // A cross-reference stream.
+    let mut pdf = Pdf::new();
+    pdf.object(1, b"(one)");
+    let mut pdf = pdf.finish();
+    let at = pdf.windows(11).position(|w| w == b"/Type /XRef").unwrap() + 11;
+    pdf.splice(at..at, *b" /Filter []");
+    same(&pdf);
+}
+
+#[test]
+fn members_at_one_offset_spend_what_they_scan() {
+    // Each number names the start of an unterminated string, or of a long
+    // run of spaces: nothing is built, but every read scans to the end.
+    for (open, fill) in [(b'(', b'a'), (b' ', b' ')] {
+        let k = 300;
+        let index = "2 0 ".repeat(k);
+        let mut data = index.clone().into_bytes();
+        data.push(open);
+        data.extend(std::iter::repeat_n(fill, 8 << 20));
+        let deflated = stored_zlib(&data);
+        let mut pdf = Pdf::new();
+        let dict = format!(
+            "/Type /ObjStm /N {k} /First {} /Filter /FlateDecode /Length {}",
+            index.len(),
+            deflated.len()
+        );
+        pdf.stream(1, &dict, &deflated);
+        let err = load(&pdf.finish()).unwrap_err().to_string();
+        assert_eq!(err, "too much work reading objects");
+    }
+}
+
+#[test]
+fn entries_into_one_long_object_spend_what_they_scan() {
+    // Entries at every offset into a run of spaces before an unterminated
+    // string: each read scans the rest.
+    let mut pdf = Pdf::new();
+    let base = pdf.bytes.len() as u32;
+    pdf.bytes.extend(std::iter::repeat_n(b' ', 1000));
+    pdf.bytes.extend_from_slice(b"1 0 obj (");
+    pdf.bytes.extend(std::iter::repeat_n(b'a', 8 << 20));
+    for i in 0..1000 {
+        pdf.entries.insert(i + 1, (1, base + i, 0));
+    }
+    let err = load(&pdf.finish()).unwrap_err().to_string();
+    assert_eq!(err, "too much work reading objects");
+}
+
 struct Rng(u64);
 
 impl Rng {
@@ -594,7 +656,7 @@ fn objects_of_real_documents_read_as_before() {
     let list = std::env::var("PDFDIET_PDF_LIST").expect("PDFDIET_PDF_LIST");
     let (mut compared, mut encrypted) = (0, 0);
     let mut differ = Vec::new();
-    let mut worst = (0, 0, 0);
+    let mut worst = (0, 0, 0, 0);
     for path in std::fs::read_to_string(list).unwrap().lines() {
         let Ok(pdf) = std::fs::read(path) else {
             continue;
@@ -603,11 +665,13 @@ fn objects_of_real_documents_read_as_before() {
             worst.0 = worst.0.max(spent.values);
             worst.1 = worst.1.max(spent.bytes);
             worst.2 = worst.2.max(spent.objstm);
+            worst.3 = worst.3.max(spent.scanned);
             println!(
-                "SPENT {} {} {} {} {path}",
+                "SPENT {} {} {} {} {} {path}",
                 spent.values,
                 spent.bytes,
                 spent.objstm,
+                spent.scanned,
                 pdf.len()
             );
         }

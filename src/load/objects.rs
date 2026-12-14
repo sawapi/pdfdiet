@@ -410,10 +410,7 @@ impl Reader<'_> {
                 continue;
             };
             // Wrapping only on 32-bit targets, as before.
-            let mut at = first.wrapping_add(offset as usize);
-            while at < content.len() && content[at].is_ascii_whitespace() {
-                at += 1;
-            }
+            let at = first.wrapping_add(offset as usize);
             if at >= content.len() {
                 continue;
             }

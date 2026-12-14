@@ -8,9 +8,9 @@
 //! included, an empty dictionary not), and a string may nest [`MAX_BRACKET`]
 //! parentheses. Output then stays identical when the loader is swapped.
 //!
-//! What differs is that a parse spends a [`Budget`]: every value and every
-//! byte copied out of the input is counted, and a parse that would pass the
-//! limit stops with [`ParseError::Budget`].
+//! What differs is that a parse spends a [`Budget`]: every value, every
+//! byte copied out of the input and every byte looked at is counted, and a
+//! parse that would pass the limit stops with [`ParseError::Budget`].
 
 use lopdf::{Dictionary, Object, ObjectId, Stream, StringFormat};
 
@@ -36,6 +36,9 @@ pub(crate) struct Budget {
     pub(crate) values: u64,
     /// Bytes left to copy out of the input into strings, names and streams.
     pub(crate) bytes: u64,
+    /// Bytes left to look at: each parse spends from where it starts to the
+    /// furthest byte it looked at, whether it matches or not.
+    pub(crate) scanned: u64,
 }
 
 /// Why a rule did not match. `Back` lets the caller try another rule;
@@ -51,6 +54,8 @@ type Step<T> = Result<(T, usize), Stop>;
 pub(crate) struct Parser<'a> {
     buf: &'a [u8],
     budget: Budget,
+    /// The furthest byte looked at since the current parse started.
+    reach: std::cell::Cell<usize>,
 }
 
 fn is_whitespace(c: u8) -> bool {
@@ -77,7 +82,36 @@ fn ascii(digits: &[u8]) -> &str {
 
 impl<'a> Parser<'a> {
     pub(crate) fn new(buf: &'a [u8], budget: Budget) -> Self {
-        Parser { buf, budget }
+        Parser {
+            buf,
+            budget,
+            reach: std::cell::Cell::new(0),
+        }
+    }
+
+    fn look(&self, p: usize) {
+        if p > self.reach.get() {
+            self.reach.set(p);
+        }
+    }
+
+    /// Run a parse from `start`, charging what it looked at.
+    fn scan<T>(
+        &mut self,
+        start: usize,
+        parse: impl FnOnce(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        self.reach.set(start);
+        let found = parse(self);
+        let scanned = (self.reach.get() - start) as u64 + 1;
+        match self.budget.scanned.checked_sub(scanned) {
+            Some(left) => self.budget.scanned = left,
+            None => {
+                self.budget.scanned = 0;
+                return Err(ParseError::Budget);
+            }
+        }
+        found
     }
 
     /// What is left of the budget.
@@ -86,10 +120,12 @@ impl<'a> Parser<'a> {
     }
 
     fn at(&self, p: usize) -> Option<u8> {
+        self.look(p);
         self.buf.get(p).copied()
     }
 
     fn starts(&self, p: usize, tag: &[u8]) -> bool {
+        self.look(p + tag.len());
         self.buf.get(p..).is_some_and(|rest| rest.starts_with(tag))
     }
 
@@ -136,7 +172,9 @@ impl<'a> Parser<'a> {
 
     fn digits(&self, p: usize) -> usize {
         let run = self.buf.get(p..).unwrap_or_default();
-        p + run.iter().take_while(|c| c.is_ascii_digit()).count()
+        let end = p + run.iter().take_while(|c| c.is_ascii_digit()).count();
+        self.look(end);
+        end
     }
 
     /// Whitespace and comments. A comment counts only once its line ends.
@@ -152,8 +190,10 @@ impl<'a> Parser<'a> {
                 Some(b'%') => {
                     let line = &self.buf[p..];
                     let Some(end) = line.iter().position(|&c| c == b'\r' || c == b'\n') else {
+                        self.look(self.buf.len());
                         return p;
                     };
+                    self.look(p + end);
                     p = self.eol(p + end).unwrap_or(p + end);
                 }
                 _ => return p,
@@ -306,6 +346,7 @@ impl<'a> Parser<'a> {
                         .iter()
                         .take_while(|&&c| !b"()\\\r\n".contains(&c))
                         .count();
+                    self.look(p + run);
                     out.extend_from_slice(&self.buf[p..p + run]);
                     p += run;
                 }
@@ -502,6 +543,17 @@ impl<'a> Parser<'a> {
         expected: Option<ObjectId>,
         length: &mut dyn FnMut(ObjectId, &mut Budget) -> Option<i64>,
     ) -> Result<(ObjectId, Object), ParseError> {
+        self.scan(offset, |parser| {
+            parser.indirect_object_at(offset, expected, length)
+        })
+    }
+
+    fn indirect_object_at(
+        &mut self,
+        offset: usize,
+        expected: Option<ObjectId>,
+        length: &mut dyn FnMut(ObjectId, &mut Budget) -> Option<i64>,
+    ) -> Result<(ObjectId, Object), ParseError> {
         let (id, p) = self
             .object_id(self.space(offset))
             .ok_or(ParseError::Syntax)?;
@@ -535,16 +587,29 @@ impl<'a> Parser<'a> {
 
     /// A dictionary at `p`, as a trailer is read, and where it ends.
     pub(crate) fn dictionary_at(&mut self, p: usize) -> Result<(Dictionary, usize), ParseError> {
-        match self.dictionary(p, MAX_NESTING) {
+        self.scan(p, |parser| match parser.dictionary(p, MAX_NESTING) {
             Ok(found) => Ok(found),
             Err(Stop::Budget) => Err(ParseError::Budget),
             Err(_) => Err(ParseError::Syntax),
-        }
+        })
     }
 
-    /// The object at `p` in an object stream, which may nest one level less
-    /// than an indirect object.
+    /// The object at `p` in an object stream, after any ASCII whitespace
+    /// (NUL is not), which may nest one level less than an indirect object.
     pub(crate) fn member(&mut self, p: usize) -> Result<Object, ParseError> {
+        self.scan(p, |parser| {
+            let mut p = p;
+            while parser.at(p).is_some_and(|c| c.is_ascii_whitespace()) {
+                p += 1;
+            }
+            parser.element_at(p)
+        })
+    }
+
+    fn element_at(&mut self, p: usize) -> Result<Object, ParseError> {
+        if self.at(p).is_none() {
+            return Err(ParseError::Syntax);
+        }
         match self.element(p, MAX_NESTING) {
             Ok((object, _)) => Ok(object),
             Err(Stop::Budget) => Err(ParseError::Budget),

@@ -3,6 +3,7 @@ use super::*;
 const PLENTY: Budget = Budget {
     values: u64::MAX,
     bytes: u64::MAX,
+    scanned: u64::MAX,
 };
 
 /// A document whose object 1 is `body`, and where that object starts.
@@ -529,6 +530,7 @@ fn values_spend_the_budget() {
     let exact = Budget {
         values: 8,
         bytes: 1,
+        scanned: u64::MAX,
     };
     let mut parser = Parser::new(&pdf, exact);
     assert!(
@@ -542,6 +544,7 @@ fn values_spend_the_budget() {
     let short = Budget {
         values: 7,
         bytes: 1,
+        scanned: u64::MAX,
     };
     let mut parser = Parser::new(&pdf, short);
     assert_eq!(
@@ -557,6 +560,7 @@ fn copied_bytes_spend_the_budget() {
     let exact = Budget {
         values: 3,
         bytes: 9,
+        scanned: u64::MAX,
     };
     let mut parser = Parser::new(&pdf, exact);
     assert!(
@@ -568,6 +572,7 @@ fn copied_bytes_spend_the_budget() {
     let short = Budget {
         values: 3,
         bytes: 8,
+        scanned: u64::MAX,
     };
     let mut parser = Parser::new(&pdf, short);
     assert_eq!(

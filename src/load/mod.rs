@@ -66,6 +66,11 @@ pub(crate) const MAX_VALUES: u64 = 8_000_000;
 /// Stream data is most of it, so a document takes about its own size: the
 /// most of 2,328 documents took 40.8 MB.
 pub(crate) const MAX_BYTES: u64 = 1 << 30;
+/// Bytes one document's parses may look at, matching or not. A parse looks
+/// over a stream's data to find its end, so a document takes about its own
+/// size here too (the most of 2,328 documents took 41.0 MB), and this
+/// allows twice [`MAX_BYTES`].
+pub(crate) const MAX_SCANNED: u64 = 2 << 30;
 
 /// Read a document from untrusted bytes.
 pub(crate) fn load(input: &[u8]) -> Result<Document, LoadError> {
@@ -79,6 +84,8 @@ pub(crate) struct Spent {
     pub(crate) values: u64,
     /// Of [`MAX_BYTES`].
     pub(crate) bytes: u64,
+    /// Of [`MAX_SCANNED`].
+    pub(crate) scanned: u64,
     /// Of [`objects::MAX_OBJSTM_BYTES`].
     pub(crate) objstm: usize,
 }
@@ -91,6 +98,7 @@ pub(crate) fn load_spending(input: &[u8]) -> Result<(Document, Spent), LoadError
         Budget {
             values: MAX_VALUES,
             bytes: MAX_BYTES,
+            scanned: MAX_SCANNED,
         },
     );
     let sections = xref::read(input, &mut parser)?;
@@ -112,6 +120,7 @@ pub(crate) fn load_spending(input: &[u8]) -> Result<(Document, Spent), LoadError
     let spent = Spent {
         values: MAX_VALUES - budget.values,
         bytes: MAX_BYTES - budget.bytes,
+        scanned: MAX_SCANNED - budget.scanned,
         objstm,
     };
     Ok((doc, spent))
@@ -156,6 +165,8 @@ fn inflate(stream: &mut Stream, room: &mut usize, limits: Limits) -> Result<(), 
                 return Err(over(limit));
             }
         }
+        // No filter at all decodes to nothing.
+        Some(filters) if filters.is_empty() => data.clear(),
         Some(filters) => {
             for filter in filters {
                 if matches!(&filter[..], b"FlateDecode" | b"LZWDecode")

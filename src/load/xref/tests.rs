@@ -5,6 +5,7 @@ use crate::load::parse::Budget;
 const PLENTY: Budget = Budget {
     values: u64::MAX,
     bytes: u64::MAX,
+    scanned: u64::MAX,
 };
 
 fn ours(pdf: &[u8]) -> Result<Sections, String> {
