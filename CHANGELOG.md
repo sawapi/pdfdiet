@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.5.2
+
+### All builds
+
+- Loading a document now bounds what its object streams may cost. A few
+  kilobytes of crafted object streams could make the loader parse the
+  same data thousands of times over and hold gigabytes (several index
+  entries naming one object, offsets pointing inside another object, or
+  one run of characters holding millions of numbers). An object stream
+  must now name distinct objects and parse cleanly, and the object
+  streams of one document may hold at most 3 million tokens and 64 MB.
+  When one is refused, the document is refused too, with the reason.
+  The most any of 2,303 real documents held was 1.04 million tokens and
+  2.1 MB, and none of them is refused. Encrypted documents are not
+  covered yet.
+- Cross-reference entries that all lead to one object are read as one
+  copy of it. Each entry held its own copy until loading finished
+  (2,000 entries to one 4 MB object: 8.5 GB).
+- A stream whose PNG predictor parameters describe rows over 16 MB is
+  not decoded: the rows were allocated from the parameters alone, before
+  any data was read (600 bytes of input: 800 MB).
+- Finding the objects nothing refers to any more takes linear time. A
+  document of half a million objects spent a minute there.
+- Output is unchanged for documents not affected by the above.
+
 ## 0.5.1
 
 ### Rust
