@@ -585,3 +585,131 @@ fn sections_of_real_documents_read_as_before() {
         &differ[..differ.len().min(10)]
     );
 }
+
+/// A cross-reference stream object 9 with no rows and this dictionary.
+fn empty_stream(dict: &str, data: &[u8]) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    pdf.extend_from_slice(
+        format!(
+            "9 0 obj\n<< /Type /XRef /Size 0 /W [1 1 1]{dict} /Length {} >>\nstream\n",
+            data.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(data);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    tail(&mut pdf, 9);
+    pdf
+}
+
+fn deflate(data: &[u8]) -> Vec<u8> {
+    let mut stream = lopdf::Stream::new(Dictionary::new(), data.to_vec());
+    stream.compress().unwrap();
+    assert!(stream.dict.has(b"Filter"));
+    stream.content
+}
+
+/// `data` as zlib with stored blocks only, which never fails to apply.
+fn stored_zlib(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = if data.is_empty() {
+        vec![&[][..]]
+    } else {
+        data.chunks(65535).collect()
+    };
+    for (i, block) in blocks.iter().enumerate() {
+        out.push(u8::from(i + 1 == blocks.len()));
+        let len = block.len() as u16;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(block);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    out.extend_from_slice(&(b << 16 | a).to_be_bytes());
+    out
+}
+
+#[test]
+fn filter_chains_read_as_before() {
+    let rows = [1u8, 0, 0].repeat(40);
+    let once = deflate(&rows);
+    let twice = stored_zlib(&once);
+    let huge_rows = " /DecodeParms << /Predictor 12 /Columns 100000000 >>";
+    for (dict, data) in [
+        (" /Filter /FlateDecode", &once[..]),
+        (" /Filter [/FlateDecode /FlateDecode]", &twice[..]),
+        (" /Filter [/FlateDecode]", &once[..]),
+        (" /Filter [/FlateDecode /Nope]", &once[..]),
+        (" /Filter 5", b"\x01\x00\x00"),
+        (" /Filter [/FlateDecode 5]", &once[..]),
+        (" /Filter /ASCII85Decode", b"~>"),
+        (" /Filter /FlateDecode /DecodeParms 3 0 R", &once[..]),
+        (
+            " /Filter /FlateDecode /DecodeParms << /Predictor 1 >>",
+            &once[..],
+        ),
+        (
+            " /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 3 >>",
+            &once[..],
+        ),
+    ] {
+        same(&empty_stream(dict, data));
+    }
+    assert!(
+        theirs(&empty_stream(
+            " /Filter [/FlateDecode /FlateDecode]",
+            &twice
+        ))
+        .is_ok()
+    );
+    // Rows a predictor would need never matter to a filter without one.
+    same(&empty_stream(
+        &format!(" /Filter /ASCII85Decode{huge_rows}"),
+        b"~>",
+    ));
+    same(&empty_stream(
+        &format!(" /Filter /DCTDecode{huge_rows}"),
+        b"xx",
+    ));
+    assert_eq!(
+        ours(&empty_stream(
+            &format!(" /Filter /FlateDecode{huge_rows}"),
+            &once
+        ))
+        .unwrap_err(),
+        "too much work reading cross-reference predictor rows"
+    );
+}
+
+/// Each layer of a chain is charged, not only what the last one leaves:
+/// here a first layer inflates to 100 MB and a second makes nothing of it.
+#[test]
+fn every_layer_of_a_filter_chain_is_charged() {
+    let inner = deflate(&vec![0xFF; 100 << 20]);
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut prev = None;
+    for id in 1..=3 {
+        let at = pdf.len();
+        let prev_entry = prev.map(|p| format!(" /Prev {p}")).unwrap_or_default();
+        pdf.extend_from_slice(
+            format!(
+                "{id} 0 obj\n<< /Type /XRef /Size 0 /W [1 1 1]{prev_entry} /Filter [/FlateDecode /FlateDecode] /Length {} >>\nstream\n",
+                inner.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&inner);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        prev = Some(at);
+    }
+    tail(&mut pdf, prev.unwrap());
+    assert!(theirs(&pdf).is_ok());
+    assert_eq!(
+        ours(&pdf).unwrap_err(),
+        "too much work reading cross-reference stream bytes"
+    );
+}

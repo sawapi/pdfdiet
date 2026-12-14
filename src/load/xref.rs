@@ -343,20 +343,7 @@ fn xref_stream(
     spend: &mut Spend,
 ) -> Result<(Xref, Dictionary), LoadError> {
     if stream.is_compressed() {
-        if !predictor_rows_bounded(&stream.dict) {
-            return Err(LoadError::Budget("cross-reference predictor rows"));
-        }
-        let limit = MAX_INFLATE.min(spend.inflated);
-        match stream.decompress_with_limit(limit) {
-            Ok(()) => {}
-            Err(lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded {
-                ..
-            })) if limit < MAX_INFLATE => {
-                return Err(LoadError::Budget("cross-reference stream bytes"));
-            }
-            Err(e) => return Err(LoadError::Lopdf(e)),
-        }
-        spend.inflated -= stream.content.len().min(spend.inflated);
+        inflate(&mut stream, spend)?;
     }
     let mut dict = stream.dict;
     let data = stream.content;
@@ -419,6 +406,74 @@ fn xref_stream(
     dict.remove(b"W");
     dict.remove(b"Index");
     Ok((xref, dict))
+}
+
+/// Decode `stream` in place as the loader being replaced did, one filter
+/// at a time with the same parameters for each, but charging every layer's
+/// output to the document. A PNG predictor applies only after Flate or LZW,
+/// so only those layers have its rows checked.
+fn inflate(stream: &mut lopdf::Stream, spend: &mut Spend) -> Result<(), LoadError> {
+    let params = stream
+        .dict
+        .get(b"DecodeParms")
+        .and_then(Object::as_dict)
+        .ok()
+        .cloned();
+    let filters: Option<Vec<Vec<u8>>> = stream
+        .filters()
+        .ok()
+        .map(|f| f.iter().map(|n| n.to_vec()).collect());
+    let over = |limit: usize| {
+        if limit < MAX_INFLATE {
+            LoadError::Budget("cross-reference stream bytes")
+        } else {
+            LoadError::Lopdf(lopdf::DecompressError::MemoryLimitExceeded { limit }.into())
+        }
+    };
+    let mut data = std::mem::take(&mut stream.content);
+    match filters {
+        // A /Filter that is not a name or an array leaves the data as it is.
+        None => {
+            let limit = MAX_INFLATE.min(spend.inflated);
+            if data.len() > limit {
+                return Err(over(limit));
+            }
+        }
+        Some(filters) => {
+            for filter in filters {
+                if matches!(&filter[..], b"FlateDecode" | b"LZWDecode")
+                    && let Some(params) = &params
+                {
+                    let mut dict = Dictionary::new();
+                    dict.set("DecodeParms", params.clone());
+                    if !predictor_rows_bounded(&dict) {
+                        return Err(LoadError::Budget("cross-reference predictor rows"));
+                    }
+                }
+                let mut dict = Dictionary::new();
+                dict.set("Filter", Object::Name(filter));
+                if let Some(params) = &params {
+                    dict.set("DecodeParms", params.clone());
+                }
+                let layer = lopdf::Stream::new(dict, data);
+                let limit = MAX_INFLATE.min(spend.inflated);
+                data = match layer.decompressed_content_with_limit(limit) {
+                    Ok(data) => data,
+                    Err(lopdf::Error::Decompress(
+                        lopdf::DecompressError::MemoryLimitExceeded { .. },
+                    )) => {
+                        return Err(over(limit));
+                    }
+                    Err(e) => return Err(LoadError::Lopdf(e)),
+                };
+                spend.inflated -= data.len().min(spend.inflated);
+            }
+        }
+    }
+    stream.dict.remove(b"DecodeParms");
+    stream.dict.remove(b"Filter");
+    stream.set_content(data);
+    Ok(())
 }
 
 fn integers(array: &Object) -> lopdf::Result<Vec<i64>> {
