@@ -51,6 +51,7 @@ mod fontunion;
 mod images;
 mod jpeg;
 mod limits;
+mod load;
 mod objstm;
 mod parallel;
 mod recompress;
