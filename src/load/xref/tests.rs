@@ -1,4 +1,5 @@
 use super::*;
+use crate::limits::MAX_INFLATE;
 use crate::load::parse::Budget;
 
 const PLENTY: Budget = Budget {

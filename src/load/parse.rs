@@ -457,7 +457,7 @@ impl<'a> Parser<'a> {
     fn stream(
         &mut self,
         p: usize,
-        length: &mut dyn FnMut(ObjectId) -> Option<i64>,
+        length: &mut dyn FnMut(ObjectId, &mut Budget) -> Option<i64>,
     ) -> Step<Object> {
         let (dict, q) = self.dictionary(p, MAX_NESTING)?;
         let q = self.space(q);
@@ -470,7 +470,7 @@ impl<'a> Parser<'a> {
         }
         let start = self.eol(q).ok_or(Stop::Back)?;
         let declared = match dict.get(b"Length") {
-            Ok(Object::Reference(id)) => length(*id),
+            Ok(Object::Reference(id)) => length(*id, &mut self.budget),
             Ok(Object::Integer(n)) => Some(*n),
             _ => None,
         };
@@ -494,12 +494,13 @@ impl<'a> Parser<'a> {
     }
 
     /// The object at `offset`: `N G obj`, then the object. `length` gives
-    /// the value of a stream's `/Length` when it is a reference.
+    /// the value of a stream's `/Length` when it is a reference, spending from
+    /// the budget it is handed.
     pub(crate) fn indirect_object(
         &mut self,
         offset: usize,
         expected: Option<ObjectId>,
-        length: &mut dyn FnMut(ObjectId) -> Option<i64>,
+        length: &mut dyn FnMut(ObjectId, &mut Budget) -> Option<i64>,
     ) -> Result<(ObjectId, Object), ParseError> {
         let (id, p) = self
             .object_id(self.space(offset))

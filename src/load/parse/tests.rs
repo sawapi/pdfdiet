@@ -32,7 +32,7 @@ fn theirs(pdf: &[u8]) -> Option<Object> {
 fn ours(pdf: &[u8], offset: usize) -> Option<Object> {
     let mut parser = Parser::new(pdf, PLENTY);
     parser
-        .indirect_object(offset, Some((1, 0)), &mut |_| None)
+        .indirect_object(offset, Some((1, 0)), &mut |_, _| None)
         .ok()
         .map(|(_, object)| object)
 }
@@ -484,7 +484,7 @@ fn an_object_with_another_number_is_refused() {
     let (pdf, offset) = document(b"null");
     let mut parser = Parser::new(&pdf, PLENTY);
     assert_eq!(
-        parser.indirect_object(offset, Some((2, 0)), &mut |_| None),
+        parser.indirect_object(offset, Some((2, 0)), &mut |_, _| None),
         Err(ParseError::IdMismatch)
     );
 }
@@ -495,7 +495,7 @@ fn a_referenced_length_is_asked_for() {
     let mut asked = Vec::new();
     let mut parser = Parser::new(&pdf, PLENTY);
     let (_, object) = parser
-        .indirect_object(offset, None, &mut |id| {
+        .indirect_object(offset, None, &mut |id, _| {
             asked.push(id);
             Some(3)
         })
@@ -512,7 +512,9 @@ fn a_referenced_length_is_asked_for() {
 fn a_stream_without_a_length_keeps_where_its_data_starts() {
     let (pdf, offset) = document(b"<< >> stream\nabc\nendstream");
     let mut parser = Parser::new(&pdf, PLENTY);
-    let (_, object) = parser.indirect_object(offset, None, &mut |_| None).unwrap();
+    let (_, object) = parser
+        .indirect_object(offset, None, &mut |_, _| None)
+        .unwrap();
     let Object::Stream(stream) = object else {
         panic!("not a stream")
     };
@@ -529,7 +531,11 @@ fn values_spend_the_budget() {
         bytes: 1,
     };
     let mut parser = Parser::new(&pdf, exact);
-    assert!(parser.indirect_object(offset, None, &mut |_| None).is_ok());
+    assert!(
+        parser
+            .indirect_object(offset, None, &mut |_, _| None)
+            .is_ok()
+    );
     assert_eq!(parser.budget().values, 0);
     assert_eq!(parser.budget().bytes, 0);
 
@@ -539,7 +545,7 @@ fn values_spend_the_budget() {
     };
     let mut parser = Parser::new(&pdf, short);
     assert_eq!(
-        parser.indirect_object(offset, None, &mut |_| None),
+        parser.indirect_object(offset, None, &mut |_, _| None),
         Err(ParseError::Budget)
     );
 }
@@ -553,7 +559,11 @@ fn copied_bytes_spend_the_budget() {
         bytes: 9,
     };
     let mut parser = Parser::new(&pdf, exact);
-    assert!(parser.indirect_object(offset, None, &mut |_| None).is_ok());
+    assert!(
+        parser
+            .indirect_object(offset, None, &mut |_, _| None)
+            .is_ok()
+    );
 
     let short = Budget {
         values: 3,
@@ -561,7 +571,7 @@ fn copied_bytes_spend_the_budget() {
     };
     let mut parser = Parser::new(&pdf, short);
     assert_eq!(
-        parser.indirect_object(offset, None, &mut |_| None),
+        parser.indirect_object(offset, None, &mut |_, _| None),
         Err(ParseError::Budget)
     );
 }
@@ -594,7 +604,7 @@ fn objects_of_real_documents_read_as_before() {
             };
             let mut parser = Parser::new(buf, PLENTY);
             let Ok((id, mut object)) =
-                parser.indirect_object(offset as usize, None, &mut |id| length(id))
+                parser.indirect_object(offset as usize, None, &mut |id, _| length(id))
             else {
                 unread += 1;
                 // Then the loader being replaced could not read it either.
