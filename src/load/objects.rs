@@ -271,7 +271,7 @@ pub(crate) fn read_encrypted(
     Ok(read)
 }
 
-/// Which objects read at offsets are kept, as the reading being replaced
+/// Which objects read at offsets are kept, as the reading replaced
 /// decided: the first copy of each, except that the object read right
 /// after an object stream (or after one so let in) is let in whenever the
 /// stream listed its number and no member took it, and is then not

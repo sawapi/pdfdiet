@@ -28,6 +28,7 @@ pub(crate) const MAX_STREAM_BYTES: usize = 256 << 20;
 
 /// What the cross-reference sections say about a document.
 #[derive(Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct Sections {
     /// Where the document starts in the input: at its `%PDF-`, or at 0 when
     /// there is none. Every offset counts from here.

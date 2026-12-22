@@ -52,7 +52,6 @@ mod images;
 mod jpeg;
 mod limits;
 mod load;
-mod objstm;
 mod parallel;
 mod recompress;
 mod subset;
@@ -249,7 +248,7 @@ impl std::error::Error for Error {}
 /// A PDF that could not be parsed (or serialized). The message says what
 /// went wrong; the details are not part of the API.
 #[derive(Debug)]
-pub struct PdfError(lopdf::Error);
+pub struct PdfError(load::LoadError);
 
 impl std::fmt::Display for PdfError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -261,6 +260,10 @@ impl std::error::Error for PdfError {}
 
 // Not a From impl: that would put lopdf's error type in the public API.
 fn pdf_error(e: lopdf::Error) -> Error {
+    load_error(load::LoadError::Lopdf(e))
+}
+
+fn load_error(e: load::LoadError) -> Error {
     Error::Pdf(PdfError(e))
 }
 
@@ -297,8 +300,12 @@ pub fn compress_bytes(
     input: &[u8],
     opts: &CompressOptions,
 ) -> Result<(Vec<u8>, CompressStats), Error> {
-    let (mut doc, refused) = objstm::load(input).map_err(pdf_error)?;
-    check_object_streams(&doc, refused).map_err(pdf_error)?;
+    let mut doc = load::load(input).map_err(load_error)?;
+    // Before looking for lost objects: none of its objects were read.
+    if doc.is_encrypted() {
+        return Err(Refusal::Encrypted.into());
+    }
+    check_object_streams(&doc).map_err(pdf_error)?;
     let stats = compress_document(&mut doc, opts)?;
     let mut out = Vec::new();
     doc.save_with_options(&mut out, compact_save_options())
@@ -320,7 +327,7 @@ fn compact_save_options() -> lopdf::SaveOptions {
 
 /// List the images embedded in a PDF byte buffer.
 pub fn inspect_bytes(input: &[u8]) -> Result<Vec<ImageInfo>, Error> {
-    let (doc, _) = objstm::load(input).map_err(pdf_error)?;
+    let doc = load::load(input).map_err(load_error)?;
     Ok(collect_images(&doc))
 }
 
@@ -899,13 +906,11 @@ fn check_document(doc: &Document, opts: &CompressOptions) -> Result<(), Refusal>
     Ok(())
 }
 
-/// The loader drops an object stream it cannot parse (or that inflates past
-/// the limit, or that `objstm` refuses, saying why in `refused`) together
-/// with every object inside it, without an error. The output would then
-/// lose those objects, and a signature stored there would go unnoticed, so
-/// such a document is not processed. A refused stream counts even when the
-/// cross-reference table lists none of its objects (lopdf loads those too).
-fn check_object_streams(doc: &Document, refused: Option<String>) -> Result<(), lopdf::Error> {
+/// The loader drops an object stream it cannot read together with every
+/// object inside it, without an error. The output would then lose those
+/// objects, and a signature stored there would go unnoticed, so such a
+/// document is not processed.
+fn check_object_streams(doc: &Document) -> Result<(), lopdf::Error> {
     let mut lost = std::collections::BTreeMap::<u32, usize>::new();
     for (&id, entry) in &doc.reference_table.entries {
         if let lopdf::xref::XrefEntry::Compressed { container, .. } = *entry
@@ -915,14 +920,10 @@ fn check_object_streams(doc: &Document, refused: Option<String>) -> Result<(), l
         }
     }
     match lost.iter().next() {
-        None => match refused {
-            None => Ok(()),
-            Some(why) => Err(lopdf::Error::InvalidObjectStream(why)),
-        },
+        None => Ok(()),
         Some((container, count)) => Err(lopdf::Error::InvalidObjectStream(format!(
-            "object stream {container} could not be read ({count} objects in it, {} in all, would be lost){}",
+            "object stream {container} could not be read ({count} objects in it, {} in all, would be lost)",
             lost.values().sum::<usize>(),
-            refused.map(|why| format!("; {why}")).unwrap_or_default()
         ))),
     }
 }
@@ -1133,7 +1134,7 @@ mod signature_tests {
     #[test]
     fn unreadable_object_streams_are_refused() {
         let mut doc = doc_with_catalog(|_, _| {});
-        assert!(check_object_streams(&doc, None).is_ok());
+        assert!(check_object_streams(&doc).is_ok());
         // The xref says object 50 lives in object stream 40, but the loader
         // could not produce it.
         doc.reference_table.entries.insert(
@@ -1143,7 +1144,7 @@ mod signature_tests {
                 index: 0,
             },
         );
-        let err = check_object_streams(&doc, None).unwrap_err().to_string();
+        let err = check_object_streams(&doc).unwrap_err().to_string();
         assert!(err.contains("object stream 40"), "{err}");
     }
 

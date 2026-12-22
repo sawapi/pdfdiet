@@ -29,7 +29,7 @@ fn syntax(object: &Object) -> String {
     }
 }
 
-/// A way to encrypt a document, done by the library whose reading is being
+/// A way to encrypt a document, done by the library whose reading was
 /// replaced, so that nothing here checks itself.
 #[derive(Clone, Debug)]
 pub(in crate::load) struct Scheme {
@@ -799,4 +799,62 @@ fn encrypted_documents_spend_what_they_scan_and_inflate() {
     }
     let err = load(&w.pdf.finish()).unwrap_err().to_string();
     assert!(err.contains("object stream bytes"), "{err}");
+}
+
+/// A document of one page showing a black and white image, its palette a
+/// string, with the page tree in an object stream.
+fn page_with_a_palette(scheme: &Scheme) -> Vec<u8> {
+    let mut w = Writer::new(Some(scheme));
+    w.pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>");
+    let members = "2 0 3 40 \
+        << /Type /Pages /Kids [3 0 R] /Count 1 >>\
+        << /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 5 0 R \
+        /Resources << /XObject << /I 4 0 R >> >> >>";
+    let first = members.find('<').unwrap();
+    let second = members.rfind("<< /Type /Page ").unwrap() - first;
+    let members = members.replacen("40", &second.to_string(), 1);
+    w.stream(
+        9,
+        &format!("/Type /ObjStm /N 2 /First {first}"),
+        members.as_bytes(),
+        None,
+    );
+    w.pdf.entries.insert(2, (2, 9, 0));
+    w.pdf.entries.insert(3, (2, 9, 1));
+    let palette = w.text(4, b"\x00\x00\x00\xff\xff\xff");
+    let image = format!(
+        "/Type /XObject /Subtype /Image /Width 8 /Height 1 /BitsPerComponent 1 \
+         /ColorSpace [/Indexed /DeviceRGB 1 {palette}]"
+    );
+    w.stream(4, &image, b"\x55", None);
+    w.stream(5, "", b"q 9 0 0 9 0 0 cm /I Do Q", None);
+    w.pdf.trailer += " /Root 1 0 R";
+    w.pdf.finish()
+}
+
+#[test]
+fn protected_documents_compress_or_are_refused() {
+    use crate::{CompressOptions, Error, Refusal, compress_bytes};
+    let aes = |user| Scheme::filtered(4, Arc::new(Aes128CryptFilter), true, "owner", user);
+    let options = CompressOptions::default;
+
+    // One that needs a password says so, not that objects were lost.
+    let closed = compress_bytes(&page_with_a_palette(&aes("user")), &options());
+    assert!(matches!(closed, Err(Error::Refused(Refusal::Encrypted))));
+
+    let pdf = page_with_a_palette(&aes(""));
+    let protected = compress_bytes(&pdf, &options());
+    assert!(matches!(protected, Err(Error::Refused(Refusal::Protected))));
+    let (out, _) = compress_bytes(&pdf, &options().strip_protection(true)).unwrap();
+    let out = Document::load_mem(&out).unwrap();
+    assert!(out.trailer.get(b"Encrypt").is_err());
+    let image = out
+        .objects
+        .values()
+        .filter_map(|object| object.as_stream().ok())
+        .find(|stream| stream.dict.get(b"ColorSpace").is_ok())
+        .unwrap();
+    let space = image.dict.get(b"ColorSpace").unwrap().as_array().unwrap();
+    // The colors used to stay encrypted.
+    assert_eq!(space[3].as_str().unwrap(), b"\x00\x00\x00\xff\xff\xff");
 }

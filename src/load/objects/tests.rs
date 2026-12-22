@@ -8,7 +8,7 @@ use crate::load::{load, load_spending};
 /// Where our reading of `pdf` differs from the reading it replaces, if it
 /// does. A document that reading refused is not compared.
 pub(in crate::load) fn difference(pdf: &[u8]) -> Option<String> {
-    let theirs = crate::objstm::load(pdf);
+    let theirs = crate::load::before::load(pdf);
     if let Ok((_, Some(_))) = theirs {
         return None;
     }
@@ -354,7 +354,7 @@ fn referenced_lengths_read_as_before() {
 
 #[test]
 fn a_length_in_its_own_object_stream_does_not_recurse() {
-    // The loader being replaced recursed here until the stack ran out.
+    // The loader replaced recursed here until the stack ran out.
     let mut pdf = Pdf::new();
     let (first, data) = object_stream_data(&[(6, "40")]);
     pdf.stream(
@@ -657,10 +657,11 @@ fn random_documents_read_as_before() {
     let (mut compared, mut with_members) = (0, 0);
     for case in 0..30_000 {
         let pdf = random_document(&mut rng, None);
-        // The loader being replaced recursed without end on a length that
+        // The loader replaced recursed without end on a length that
         // leads back into its own object stream, and refused some object
         // streams that it would have read.
-        if lopdf_would_recurse(&pdf) || matches!(crate::objstm::load(&pdf), Ok((_, Some(_)))) {
+        if lopdf_would_recurse(&pdf) || matches!(crate::load::before::load(&pdf), Ok((_, Some(_))))
+        {
             continue;
         }
         compared += 1;

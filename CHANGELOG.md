@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### All builds
+
+- Documents are read by a loader of our own, which bounds the work a
+  document may ask for as it is read, encrypted documents and
+  cross-reference streams included: 8 million values, 1 GiB copied and
+  2 GiB looked at, 64 MB of object streams. The most any of 2,311 real
+  documents took was 1.21 million values, 41 MB and 2.2 MB. Their output
+  is unchanged.
+- With `--strip-protection` (`strip_protection`), parts of a document
+  could come out still encrypted or garbled:
+  - strings in the dictionary of a stream, such as the palette of an
+    indexed image, which then showed the wrong colors;
+  - streams, strings and embedded files that the document says are not
+    encrypted, or encrypted another way than the rest;
+  - everything, when only the owner password was empty and a user
+    password was set;
+  - streams with `endobj` in their data.
+- A document that needs a password is reported as such when it has object
+  streams too, not as one whose object streams could not be read.
+
 ## 0.5.2
 
 ### All builds

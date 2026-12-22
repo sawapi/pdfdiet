@@ -550,7 +550,7 @@ fn inflated_bytes_are_bounded_per_document() {
         ours(&pdf).unwrap_err(),
         "too much work reading cross-reference stream bytes"
     );
-    // The loader being replaced read every one.
+    // The loader replaced read every one.
     assert!(theirs(&pdf).is_ok());
 }
 

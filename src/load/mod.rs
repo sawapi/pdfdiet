@@ -1,7 +1,9 @@
-//! Reading a document, in place of the loader it is replacing. Until that
-//! switch, only the tests use it.
-#![cfg_attr(not(test), allow(dead_code))]
+//! Reading a document from untrusted bytes, within bounds on the work it may
+//! take. What is read, from broken documents too, is what lopdf's loader read
+//! up to version 0.5.2, but for the differences each module lists.
 
+#[cfg(test)]
+pub(crate) mod before;
 pub(crate) mod crypt;
 pub(crate) mod objects;
 pub(crate) mod parse;
@@ -15,8 +17,7 @@ use parse::{Budget, Parser};
 
 use crate::limits::{MAX_INFLATE, predictor_row};
 
-/// Why a document cannot be read. Messages match those of the loader
-/// being replaced, so errors read the same after the switch.
+/// Why a document cannot be read. Messages match those lopdf's loader gave.
 #[derive(Debug)]
 pub(crate) enum LoadError {
     Header,
@@ -82,6 +83,7 @@ pub(crate) fn load(input: &[u8]) -> Result<Document, LoadError> {
 
 /// What reading one document took.
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct Spent {
     /// Of [`MAX_VALUES`].
     pub(crate) values: u64,
@@ -144,7 +146,7 @@ pub(crate) struct Limits {
     pub(crate) rows: &'static str,
 }
 
-/// Decode `stream` in place as the loader being replaced did, one filter
+/// Decode `stream` in place as lopdf's loader did, one filter
 /// at a time with the same parameters for each, but charging every layer's
 /// output to `room`, the bytes the document may still inflate. A PNG
 /// predictor applies only after Flate or LZW, so only those layers have its
