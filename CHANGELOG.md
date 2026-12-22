@@ -34,6 +34,9 @@
 - A document that needs a password is reported as such when it has object
   streams, or when its encryption dictionary is not an object of its own.
   Both were reported as broken.
+- smallpeg 0.17.3. JPEG images with a scan that holds only some of the
+  color components can now be re-coded losslessly; they were left as they
+  were. The output of 2,311 real documents is unchanged.
 
 ## 0.5.2
 
