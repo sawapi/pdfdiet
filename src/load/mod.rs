@@ -2,13 +2,14 @@
 //! switch, only the tests use it.
 #![cfg_attr(not(test), allow(dead_code))]
 
+pub(crate) mod crypt;
 pub(crate) mod objects;
 pub(crate) mod parse;
 pub(crate) mod xref;
 
 use std::fmt;
 
-use lopdf::{Dictionary, Document, Object, Stream};
+use lopdf::{Dictionary, Document, EncryptionState, Object, Stream};
 
 use parse::{Budget, Parser};
 
@@ -30,8 +31,6 @@ pub(crate) enum LoadError {
     Lopdf(lopdf::Error),
     /// The document needs more work than one document may take.
     Budget(&'static str),
-    /// The document is encrypted, which this loader does not read yet.
-    Encrypted,
 }
 
 impl fmt::Display for LoadError {
@@ -52,7 +51,6 @@ impl fmt::Display for LoadError {
             LoadError::Truncated => f.write_str("IO error: failed to fill whole buffer"),
             LoadError::Lopdf(e) => e.fmt(f),
             LoadError::Budget(what) => write!(f, "too much work reading {what}"),
-            LoadError::Encrypted => f.write_str("encrypted documents are not read yet"),
         }
     }
 }
@@ -73,6 +71,11 @@ pub(crate) const MAX_BYTES: u64 = 1 << 30;
 pub(crate) const MAX_SCANNED: u64 = 2 << 30;
 
 /// Read a document from untrusted bytes.
+///
+/// An encrypted document that opens with the empty password is decrypted:
+/// it has an `encryption_state` (which only says so, and holds nothing) and
+/// no `/Encrypt`. One that does not open keeps its `/Encrypt`, and that
+/// dictionary is the only object read, if it could be.
 pub(crate) fn load(input: &[u8]) -> Result<Document, LoadError> {
     load_spending(input).map(|(doc, _)| doc)
 }
@@ -101,12 +104,19 @@ pub(crate) fn load_spending(input: &[u8]) -> Result<(Document, Spent), LoadError
             scanned: MAX_SCANNED,
         },
     );
-    let sections = xref::read(input, &mut parser)?;
-    if sections.trailer.get(b"Encrypt").is_ok() {
-        return Err(LoadError::Encrypted);
-    }
+    let mut sections = xref::read(input, &mut parser)?;
     let mut budget = parser.budget();
-    let (objects, objstm) = objects::read(buf, &sections.xref, &mut budget)?;
+    let mut encryption_state = None;
+    let (objects, objstm) = if sections.trailer.get(b"Encrypt").is_ok() {
+        let read = objects::read_encrypted(buf, &sections.xref, &sections.trailer, &mut budget)?;
+        if read.opened {
+            encryption_state = Some(EncryptionState::default());
+            sections.trailer.remove(b"Encrypt");
+        }
+        (read.objects, read.objstm)
+    } else {
+        objects::read(buf, &sections.xref, &mut budget)?
+    };
     let mut doc = Document::new();
     doc.version = sections.version;
     if let Some(mark) = sections.binary_mark {
@@ -117,6 +127,7 @@ pub(crate) fn load_spending(input: &[u8]) -> Result<(Document, Spent), LoadError
     doc.trailer = sections.trailer;
     doc.reference_table = sections.xref;
     doc.objects = objects;
+    doc.encryption_state = encryption_state;
     let spent = Spent {
         values: MAX_VALUES - budget.values,
         bytes: MAX_BYTES - budget.bytes,

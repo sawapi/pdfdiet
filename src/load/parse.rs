@@ -580,6 +580,29 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The number and generation in the object header at `offset`, if there
+    /// is one with nothing but ASCII whitespace (no comment, no NUL) before
+    /// `obj`.
+    pub(crate) fn header(&mut self, offset: usize) -> Result<Option<ObjectId>, ParseError> {
+        self.scan(offset, |parser| {
+            let space = |mut p: usize| {
+                while parser.at(p).is_some_and(|c| c.is_ascii_whitespace()) {
+                    p += 1;
+                }
+                p
+            };
+            let Some((number, p)) = parser.unsigned(space(offset)) else {
+                return Ok(None);
+            };
+            let Some((generation, p)) = parser.unsigned(space(p)) else {
+                return Ok(None);
+            };
+            Ok(parser
+                .starts(space(p), b"obj")
+                .then_some((number, generation)))
+        })
+    }
+
     /// Where the whitespace and comments at `p` end.
     pub(crate) fn skip_space(&self, p: usize) -> usize {
         self.space(p)

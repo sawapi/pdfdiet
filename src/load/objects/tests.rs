@@ -1,22 +1,41 @@
 use std::collections::BTreeMap;
 
-use crate::load::{LoadError, load, load_spending};
+use lopdf::Object;
+
+use crate::load::crypt::tests::Scheme;
+use crate::load::{load, load_spending};
 
 /// Where our reading of `pdf` differs from the reading it replaces, if it
 /// does. A document that reading refused is not compared.
-fn difference(pdf: &[u8]) -> Option<String> {
+pub(in crate::load) fn difference(pdf: &[u8]) -> Option<String> {
     let theirs = crate::objstm::load(pdf);
     if let Ok((_, Some(_))) = theirs {
         return None;
     }
     match (load(pdf), theirs) {
-        (Ok(ours), Ok((doc, _))) => {
+        (Ok(mut ours), Ok((mut doc, _))) => {
+            // In an encrypted document this used to count from the object,
+            // and strings in stream dictionaries were not decrypted.
+            for objects in [&mut ours.objects, &mut doc.objects] {
+                for object in objects.values_mut() {
+                    if let Object::Stream(stream) = object
+                        && doc.encryption_state.is_some()
+                    {
+                        stream.start_position = None;
+                        stream.dict.iter_mut().for_each(|(_, v)| blank_strings(v));
+                    }
+                }
+            }
             let checks = [
                 ("version", ours.version == doc.version),
                 ("binary mark", ours.binary_mark == doc.binary_mark),
                 ("xref start", ours.xref_start == doc.xref_start),
                 ("max id", ours.max_id == doc.max_id),
                 ("trailer", ours.trailer == doc.trailer),
+                (
+                    "decrypted",
+                    ours.encryption_state.is_some() == doc.encryption_state.is_some(),
+                ),
                 (
                     "entries",
                     format!("{:?}", ours.reference_table.entries)
@@ -45,13 +64,21 @@ fn difference(pdf: &[u8]) -> Option<String> {
             }
             Some(why)
         }
-        (Err(LoadError::Encrypted), _) => None,
         (Err(ours), Err(theirs)) if ours.to_string() == theirs.to_string() => None,
         (ours, theirs) => Some(format!(
             "ours {:?}, theirs {:?}",
             ours.map(|d| d.objects.len()).map_err(|e| e.to_string()),
             theirs.map(|d| d.0.objects.len()).map_err(|e| e.to_string())
         )),
+    }
+}
+
+fn blank_strings(object: &mut Object) {
+    match object {
+        Object::String(text, _) => text.clear(),
+        Object::Array(items) => items.iter_mut().for_each(blank_strings),
+        Object::Dictionary(dict) => dict.iter_mut().for_each(|(_, v)| blank_strings(v)),
+        _ => {}
     }
 }
 
@@ -65,14 +92,18 @@ fn same(pdf: &[u8]) {
 /// A document: objects in file order, then a cross-reference stream with
 /// the entries given (or, by default, one at each object written).
 #[derive(Default)]
-struct Pdf {
-    bytes: Vec<u8>,
+pub(in crate::load) struct Pdf {
+    pub(in crate::load) bytes: Vec<u8>,
     /// Number -> (type, field 2, field 3).
-    entries: BTreeMap<u32, (u8, u32, u16)>,
+    pub(in crate::load) entries: BTreeMap<u32, (u8, u32, u16)>,
+    /// More entries for the trailer.
+    pub(in crate::load) trailer: String,
+    /// What to encrypt the data of streams with.
+    pub(in crate::load) scheme: Option<Scheme>,
 }
 
 impl Pdf {
-    fn new() -> Self {
+    pub(in crate::load) fn new() -> Self {
         Pdf {
             bytes: b"%PDF-1.5\n".to_vec(),
             ..Pdf::default()
@@ -80,7 +111,7 @@ impl Pdf {
     }
 
     /// Write `n 0 obj`, `body`, `endobj`, with an entry for it.
-    fn object(&mut self, n: u32, body: &[u8]) -> u32 {
+    pub(in crate::load) fn object(&mut self, n: u32, body: &[u8]) -> u32 {
         let at = self.bytes.len() as u32;
         self.bytes.extend(format!("{n} 0 obj\n").bytes());
         self.bytes.extend_from_slice(body);
@@ -89,16 +120,24 @@ impl Pdf {
         at
     }
 
-    fn stream(&mut self, n: u32, dict: &str, data: &[u8]) -> u32 {
+    pub(in crate::load) fn stream(&mut self, n: u32, dict: &str, data: &[u8]) -> u32 {
         let mut body = format!("<< {dict} >>\nstream\n").into_bytes();
-        body.extend_from_slice(data);
+        match &self.scheme {
+            Some(scheme) => body.extend(scheme.stream_data(n, data)),
+            None => body.extend_from_slice(data),
+        }
         body.extend_from_slice(b"\nendstream");
         self.object(n, &body)
     }
 
     /// An object stream `n` holding `members` (number, syntax), in order,
     /// stored as is or deflated.
-    fn object_stream(&mut self, n: u32, members: &[(u32, &str)], deflated: bool) -> u32 {
+    pub(in crate::load) fn object_stream(
+        &mut self,
+        n: u32,
+        members: &[(u32, &str)],
+        deflated: bool,
+    ) -> u32 {
         let (index, data) = object_stream_data(members);
         let mut dict = format!("/Type /ObjStm /N {} /First {}", members.len(), index);
         let data = if deflated {
@@ -115,7 +154,15 @@ impl Pdf {
         at
     }
 
-    fn finish(mut self) -> Vec<u8> {
+    /// Encrypt the data of streams from here on, with the encryption
+    /// dictionary as object `n`.
+    pub(in crate::load) fn encrypt(&mut self, n: u32, scheme: Scheme) {
+        self.object(n, scheme.dictionary().as_bytes());
+        self.trailer = format!("/Encrypt {n} 0 R /ID [<{ID}> <00>]", ID = Scheme::ID);
+        self.scheme = Some(scheme);
+    }
+
+    pub(in crate::load) fn finish(mut self) -> Vec<u8> {
         let max = self.entries.keys().max().copied().unwrap_or(0);
         let n = max + 1;
         let at = self.bytes.len() as u32;
@@ -128,10 +175,12 @@ impl Pdf {
             rows.extend(b.to_be_bytes());
         }
         let dict = format!(
-            "/Type /XRef /Size {} /W [1 4 2] /Length {}",
+            "/Type /XRef /Size {} /W [1 4 2] /Length {} {}",
             n + 1,
-            rows.len()
+            rows.len(),
+            self.trailer
         );
+        self.scheme = None;
         self.stream(n, &dict, &rows);
         self.bytes
             .extend(format!("startxref\n{at}\n%%EOF\n").bytes());
@@ -505,9 +554,13 @@ const VALUES: &[&str] = &[
 ];
 
 /// A small document mixing objects, streams, object streams and lengths
-/// of every kind, with entries that are mostly right.
-fn random_document(rng: &mut Rng) -> Vec<u8> {
+/// of every kind, with entries that are mostly right, encrypted if `scheme`
+/// says how (which must not change lengths).
+fn random_document(rng: &mut Rng, scheme: Option<Scheme>) -> Vec<u8> {
     let mut pdf = Pdf::new();
+    if let Some(scheme) = scheme {
+        pdf.encrypt(13, scheme);
+    }
     let mut offsets = Vec::new();
     for _ in 0..1 + rng.below(8) {
         let n = 1 + rng.below(12) as u32;
@@ -575,7 +628,7 @@ fn random_documents_read_as_before() {
     let mut rng = Rng(0x05ee_d0b1_ec75);
     let (mut compared, mut with_members) = (0, 0);
     for case in 0..30_000 {
-        let pdf = random_document(&mut rng);
+        let pdf = random_document(&mut rng, None);
         // The loader being replaced recursed without end on a length that
         // leads back into its own object stream, and refused some object
         // streams that it would have read.
@@ -591,6 +644,51 @@ fn random_documents_read_as_before() {
                 matches!(entry, lopdf::xref::XrefEntry::Compressed { .. })
                     && doc.objects.contains_key(&(n, 0))
             })
+        {
+            with_members += 1;
+        }
+    }
+    assert!(
+        compared > 14_000 && with_members > 3_500,
+        "{compared} {with_members}"
+    );
+}
+
+#[test]
+fn random_encrypted_documents_read_as_before() {
+    let mut rng = Rng(0x0dec_0de5_eed5);
+    let schemes = [Scheme::rc4(40), Scheme::rc4(128)];
+    let (mut compared, mut with_members) = (0, 0);
+    for case in 0..30_000 {
+        let pdf = random_document(&mut rng, Some(schemes[case % 2].clone()));
+        // An object ended at the first `endobj`, even in a string.
+        let open_string = b"obj\n(\nendobj";
+        if lopdf_would_recurse(&pdf) || pdf.windows(12).any(|w| w == open_string) {
+            continue;
+        }
+        let doc = load(&pdf).unwrap();
+        // Object streams were unpacked in no fixed order, which showed when
+        // one held another.
+        let placed = |entry: &lopdf::xref::XrefEntry| match *entry {
+            lopdf::xref::XrefEntry::Compressed { container, .. } => Some(container),
+            _ => None,
+        };
+        let entries = &doc.reference_table.entries;
+        if entries
+            .values()
+            .filter_map(placed)
+            .any(|container| entries.get(&container).and_then(placed).is_some())
+        {
+            continue;
+        }
+        compared += 1;
+        if let Some(why) = difference(&pdf) {
+            panic!("case {case}: {why}\n{}", String::from_utf8_lossy(&pdf));
+        }
+        assert!(doc.encryption_state.is_some());
+        if entries
+            .iter()
+            .any(|(&n, entry)| placed(entry).is_some() && doc.objects.contains_key(&(n, 0)))
         {
             with_members += 1;
         }
@@ -675,15 +773,15 @@ fn objects_of_real_documents_read_as_before() {
                 pdf.len()
             );
         }
-        if matches!(load(&pdf), Err(LoadError::Encrypted)) {
+        if load(&pdf).is_ok_and(|doc| doc.encryption_state.is_some() || doc.is_encrypted()) {
             encrypted += 1;
-            continue;
+            println!("ENCRYPTED {path}");
         }
         compared += 1;
         if let Some(why) = difference(&pdf) {
             differ.push(format!("{path}: {}", &why[..why.len().min(2000)]));
         }
     }
-    println!("compared {compared}, encrypted {encrypted}, worst {worst:?}");
+    println!("compared {compared}, of them encrypted {encrypted}, worst {worst:?}");
     assert!(differ.is_empty(), "{}", differ.join("\n"));
 }
