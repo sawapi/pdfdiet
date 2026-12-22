@@ -13,7 +13,7 @@ use lopdf::{Dictionary, Document, EncryptionState, Object, Stream};
 
 use parse::{Budget, Parser};
 
-use crate::limits::{MAX_INFLATE, predictor_rows_bounded};
+use crate::limits::{MAX_INFLATE, predictor_row};
 
 /// Why a document cannot be read. Messages match those of the loader
 /// being replaced, so errors read the same after the switch.
@@ -148,14 +148,9 @@ pub(crate) struct Limits {
 /// at a time with the same parameters for each, but charging every layer's
 /// output to `room`, the bytes the document may still inflate. A PNG
 /// predictor applies only after Flate or LZW, so only those layers have its
-/// rows checked.
+/// rows checked; a row is charged too, since it is set aside however little
+/// data there is.
 fn inflate(stream: &mut Stream, room: &mut usize, limits: Limits) -> Result<(), LoadError> {
-    let params = stream
-        .dict
-        .get(b"DecodeParms")
-        .and_then(Object::as_dict)
-        .ok()
-        .cloned();
     let filters: Option<Vec<Vec<u8>>> = stream
         .filters()
         .ok()
@@ -179,22 +174,21 @@ fn inflate(stream: &mut Stream, room: &mut usize, limits: Limits) -> Result<(), 
         // No filter at all decodes to nothing.
         Some(filters) if filters.is_empty() => data.clear(),
         Some(filters) => {
+            // One stream for all layers: the parameters may be large, and are
+            // copied once however many filters there are.
+            let mut layer = Stream::new(Dictionary::new(), Vec::new());
+            if let Ok(params @ Object::Dictionary(_)) = stream.dict.get(b"DecodeParms") {
+                layer.dict.set("DecodeParms", params.clone());
+            }
+            let row = predictor_row(&layer.dict);
             for filter in filters {
-                if matches!(&filter[..], b"FlateDecode" | b"LZWDecode")
-                    && let Some(params) = &params
-                {
-                    let mut dict = Dictionary::new();
-                    dict.set("DecodeParms", params.clone());
-                    if !predictor_rows_bounded(&dict) {
-                        return Err(LoadError::Budget(limits.rows));
-                    }
+                if matches!(&filter[..], b"FlateDecode" | b"LZWDecode") {
+                    *room = row
+                        .and_then(|row| room.checked_sub(row))
+                        .ok_or(LoadError::Budget(limits.rows))?;
                 }
-                let mut dict = Dictionary::new();
-                dict.set("Filter", Object::Name(filter));
-                if let Some(params) = &params {
-                    dict.set("DecodeParms", params.clone());
-                }
-                let layer = Stream::new(dict, data);
+                layer.dict.set("Filter", Object::Name(filter));
+                layer.content = data;
                 let limit = MAX_INFLATE.min(*room);
                 data = match layer.decompressed_content_with_limit(limit) {
                     Ok(data) => data,

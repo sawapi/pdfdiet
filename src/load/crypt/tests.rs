@@ -4,8 +4,8 @@ use std::sync::Arc;
 use lopdf::encryption::crypt_filters::*;
 use lopdf::{Dictionary, Document, EncryptionState, EncryptionVersion, Object, Permissions};
 
-use crate::load::load;
 use crate::load::objects::tests::{Pdf, difference};
+use crate::load::{load, load_spending};
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -397,6 +397,12 @@ fn broken_dictionaries_read_as_before() {
                     Some(value) => scheme.dictionary.set(key, value.clone()),
                     None => drop(scheme.dictionary.remove(key.as_bytes())),
                 }
+                if matches!(scheme.dictionary.get(b"V"), Ok(Object::Integer(1 | 2)))
+                    && !scheme.encrypts_metadata()
+                {
+                    // /EncryptMetadata used to count before version 4 too.
+                    continue;
+                }
                 let pdf = document(Some(&scheme));
                 if let Some(why) = difference(&pdf) {
                     // Strings left encrypted: all of them now, where the
@@ -609,4 +615,188 @@ fn object_streams_of_encrypted_documents_spend_the_budget() {
     w.pdf.entries.insert(100, (2, 9, 0));
     let err = load(&w.pdf.finish()).unwrap_err().to_string();
     assert_eq!(err, "too much work reading objects");
+}
+
+#[test]
+fn keys_depend_on_the_whole_object_id() {
+    for scheme in Scheme::all() {
+        let mut w = Writer::new(Some(&scheme));
+        let ids = [(70_000, 0), (1, 5), (2, 65535), (20_000_000, 258)];
+        for (i, id) in (1..).zip(ids) {
+            let key = scheme.strings.compute_key(&scheme.file_key, id).unwrap();
+            let text = hex(&scheme.strings.encrypt(&key, b"text").unwrap());
+            let at = w.pdf.bytes.len() as u32;
+            let object = format!("{} {} obj <{text}> endobj\n", id.0, id.1);
+            w.pdf.bytes.extend(object.bytes());
+            w.pdf.entries.insert(i, (1, at, id.1));
+        }
+        let pdf = w.pdf.finish();
+        assert_eq!(difference(&pdf), None);
+        let doc = load(&pdf).unwrap();
+        for id in ids {
+            assert_eq!(doc.objects[&id].as_str().unwrap(), b"text", "{id:?}");
+        }
+    }
+}
+
+#[test]
+fn crypt_filters_are_found_through_references() {
+    let write = |scheme: Option<&Scheme>| {
+        let mut w = Writer::new(scheme);
+        w.pdf.object(20, b"<< /Name /Identity >>");
+        w.pdf.object(21, b"/Crypt");
+        w.pdf.object(22, b"[/Crypt]");
+        w.pdf.object(23, b"[20 0 R]");
+        w.pdf.object(24, b"/Identity");
+        w.pdf.object(25, b"<< /Name /StdCF >>");
+        w.pdf.object(26, b"/ASCIIHexDecode");
+        w.pdf.object(27, b"27 0 R");
+        for (n, dict) in [
+            (1, "/Filter /Crypt /DecodeParms 20 0 R"),
+            (2, "/Filter [/Crypt] /DecodeParms [20 0 R]"),
+            (3, "/Filter 21 0 R"),
+            (4, "/Filter 22 0 R /DecodeParms 23 0 R"),
+            (5, "/Filter [21 0 R] /DecodeParms << /Name 24 0 R >>"),
+        ] {
+            w.plain_stream(n, dict, b"sixteen bytes ..", None);
+        }
+        for (n, dict) in [
+            (6, "/Filter /Crypt /DecodeParms 25 0 R"),
+            (7, "/Filter 26 0 R"),
+            (8, "/Filter 99 0 R"),
+            (9, "/Filter 27 0 R"),
+        ] {
+            w.stream(n, dict, b"616263>", None);
+        }
+        w.pdf.finish()
+    };
+    let aes = Scheme::filtered(4, Arc::new(Aes128CryptFilter), true, "owner", "");
+    same_objects(&write(Some(&aes)), &write(None));
+}
+
+#[test]
+fn embedded_files_signatures_and_metadata_have_their_own_rules() {
+    // Only embedded files are encrypted.
+    let aes = Scheme::filtered(4, Arc::new(Aes128CryptFilter), true, "owner", "");
+    let write = |scheme: Option<&Scheme>| {
+        let mut w = Writer::new(scheme);
+        w.stream(1, "/Type /EmbeddedFile", b"attached", None);
+        w.plain_stream(2, "", b"in the clear", None);
+        w.pdf.finish()
+    };
+    let mut files = aes.clone();
+    files.dictionary.set("StmF", "Identity");
+    files.dictionary.set("EFF", "StdCF");
+    same_objects(&write(Some(&files)), &write(None));
+
+    // The /Contents of a signature is not, but its other strings are.
+    let write = |scheme: Option<&Scheme>| {
+        let mut w = Writer::new(scheme);
+        let reason = w.text(1, b"reason");
+        let body = format!(
+            "<< /Type /Sig /ByteRange [0 1 2 3] /Contents <{}> /Reason {reason} >>",
+            "30".repeat(32)
+        );
+        w.pdf.object(1, body.as_bytes());
+        // Another /Contents is.
+        let note = w.text(2, b"a note");
+        w.pdf
+            .object(2, format!("<< /Contents {note} >>").as_bytes());
+        w.pdf.finish()
+    };
+    for scheme in [&aes, &Scheme::rc4(128)] {
+        same_objects(&write(Some(scheme)), &write(None));
+    }
+
+    // Before version 4 metadata is always encrypted.
+    let write = |scheme: Option<&Scheme>| {
+        let mut w = Writer::new(scheme);
+        w.stream(1, "/Type /Metadata", b"<x:xmpmeta/>", None);
+        w.pdf.finish()
+    };
+    let mut old = Scheme::rc4(128);
+    old.dictionary.set("EncryptMetadata", false);
+    same_objects(&write(Some(&old)), &write(None));
+}
+
+#[test]
+fn lengths_in_object_streams_read_as_before() {
+    let aes = Scheme::filtered(4, Arc::new(Aes128CryptFilter), true, "owner", "");
+    let write = |dict: &str, encrypted: bool| {
+        let mut w = Writer::new(Some(&aes));
+        w.stream(1, "", b"data", Some("20 0 R"));
+        let dict = format!("/Type /ObjStm /N 1 /First 5 {dict}");
+        if encrypted {
+            w.stream(9, &dict, b"20 0 32", None);
+        } else {
+            w.plain_stream(9, &dict, b"20 0 32", None);
+        }
+        w.pdf.entries.insert(20, (2, 9, 0));
+        let pdf = w.pdf.finish();
+        assert_eq!(difference(&pdf), None);
+        load(&pdf).unwrap().objects[&(1, 0)]
+            .as_stream()
+            .unwrap()
+            .content
+            .clone()
+    };
+    assert_eq!(write("", true), b"data");
+    // A string in its dictionary that does not decrypt does not matter.
+    assert_eq!(write("/X (bad)", true), b"data");
+    // Its data not decrypting does.
+    assert_eq!(write("", false), b"");
+}
+
+#[test]
+fn keys_of_the_wrong_size_and_taken_numbers_read_as_before() {
+    let mut scheme = Scheme::filtered(4, Arc::new(Aes128CryptFilter), true, "owner", "");
+    let filter = Dictionary::from_iter([("CFM", Object::from("AESV3"))]);
+    let filters = Dictionary::from_iter([("StdCF", Object::from(filter))]);
+    scheme.dictionary.set("CF", filters);
+    let pdf = document(Some(&scheme));
+    assert_eq!(difference(&pdf), None);
+    assert!(load(&pdf).unwrap().encryption_state.is_some());
+
+    // A member with the number of the encryption dictionary.
+    let mut w = Writer::new(Some(&Scheme::rc4(128)));
+    w.stream(9, "/Type /ObjStm /N 1 /First 5", b"30 0 (member)", None);
+    let entry = w.pdf.entries[&ENCRYPT];
+    w.pdf.entries.insert(1, entry);
+    w.pdf.entries.insert(ENCRYPT, (2, 9, 0));
+    let pdf = w.pdf.finish();
+    assert_eq!(difference(&pdf), None);
+    assert!(!load(&pdf).unwrap().objects.contains_key(&(ENCRYPT, 0)));
+}
+
+#[test]
+fn encrypted_documents_spend_what_they_scan_and_inflate() {
+    // Entries into a run of spaces with no object after it.
+    let mut w = Writer::new(Some(&Scheme::rc4(128)));
+    let at = w.pdf.bytes.len() as u32;
+    w.pdf.bytes.extend(std::iter::repeat_n(b' ', 8 << 20));
+    for i in 0..1000 {
+        w.pdf.entries.insert(100 + i, (1, at + i, 0));
+    }
+    let err = load(&w.pdf.finish()).unwrap_err().to_string();
+    assert_eq!(err, "too much work reading objects");
+
+    // What the headers took stays spent when the objects are read.
+    let mut w = Writer::new(Some(&Scheme::rc4(128)));
+    let at = w.pdf.bytes.len() as u32;
+    w.pdf.bytes.extend(std::iter::repeat_n(b' ', 1 << 20));
+    for i in 0..100 {
+        w.pdf.entries.insert(100 + i, (1, at + i, 0));
+    }
+    let (_, spent) = load_spending(&w.pdf.finish()).unwrap();
+    assert!(spent.scanned > 99 << 20, "{spent:?}");
+
+    // Object streams that are too large only together.
+    let mut w = Writer::new(Some(&Scheme::rc4(128)));
+    let data = vec![b' '; 20 << 20];
+    for n in 1..=4 {
+        w.stream(n, "/Type /ObjStm /N 0 /First 0", &data, None);
+        w.pdf.entries.insert(100 + n, (2, n, 0));
+    }
+    let err = load(&w.pdf.finish()).unwrap_err().to_string();
+    assert!(err.contains("object stream bytes"), "{err}");
 }

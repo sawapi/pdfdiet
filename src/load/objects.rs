@@ -216,12 +216,23 @@ pub(crate) fn read_encrypted(
 
     let mut reader = Reader::new(buf, xref, Some(&decryptor));
     let objects = &mut read.objects;
+    // Streams to decrypt once the objects that say how are read.
+    let mut waiting = Vec::new();
     for (id, offset) in offsets {
         let found = reader.object(offset, Some(id), budget);
         reader.check()?;
         match found {
             Ok((_, mut object)) => {
-                decryptor.decrypt(id, &mut object);
+                match &object {
+                    Object::Stream(stream)
+                        if !wanted.contains_key(&id.0) && decryptor.needs_lookup(stream) =>
+                    {
+                        waiting.push(id);
+                    }
+                    _ => {
+                        decryptor.decrypt(id, &mut object, &|_| None);
+                    }
+                }
                 objects.insert(id, object);
             }
             Err(ParseError::Budget) => return Err(LoadError::Budget("objects")),
@@ -244,6 +255,15 @@ pub(crate) fn read_encrypted(
             if let Some(object) = members.remove(&number) {
                 objects.insert((number, 0), object);
             }
+        }
+    }
+    for id in waiting {
+        // A member may have taken its place, which is never a stream.
+        if let Some(Object::Stream(_)) = objects.get(&id)
+            && let Some(mut object) = objects.remove(&id)
+        {
+            decryptor.decrypt(id, &mut object, &|id| objects.get(&id));
+            objects.insert(id, object);
         }
     }
     objects.remove(&encrypt_id);
@@ -470,7 +490,7 @@ impl<'a> Reader<'a> {
         }
         let (id, mut object) = found.ok()?;
         if let Some(decryptor) = self.decryptor
-            && !decryptor.decrypt(id, &mut object)
+            && !decryptor.decrypt(id, &mut object, &|_| None)
         {
             return None;
         }

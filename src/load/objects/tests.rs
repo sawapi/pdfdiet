@@ -22,7 +22,9 @@ pub(in crate::load) fn difference(pdf: &[u8]) -> Option<String> {
                         && doc.encryption_state.is_some()
                     {
                         stream.start_position = None;
-                        stream.dict.iter_mut().for_each(|(_, v)| blank_strings(v));
+                        if !stream.dict.has_type(b"XRef") {
+                            stream.dict.iter_mut().for_each(|(_, v)| blank_strings(v));
+                        }
                     }
                 }
             }
@@ -453,6 +455,32 @@ fn object_stream_bytes_are_bounded_per_document() {
     }
     let err = load(&pdf.finish()).unwrap_err().to_string();
     assert!(err.contains("object stream bytes"), "{err}");
+}
+
+#[test]
+fn a_long_chain_of_filters_is_cheap_or_refused() {
+    let document = |filter: &str, params: &str, data: &[u8]| {
+        let mut pdf = Pdf::new();
+        let filters = filter.repeat(20_000);
+        let length = data.len();
+        let dict = format!(
+            "/Type /ObjStm /N 0 /First 0 /Filter [{filters}] /DecodeParms << {params} >> /Length {length}"
+        );
+        pdf.stream(1, &dict, data);
+        pdf.finish()
+    };
+    // Copying the parameters for every filter took 13 seconds.
+    let large = format!("/P [{}]", "0 ".repeat(140_000));
+    let start = std::time::Instant::now();
+    load(&document("/ASCII85Decode", &large, b"~>")).unwrap();
+    assert!(start.elapsed().as_secs() < 3, "{:?}", start.elapsed());
+    // Every layer sets a predictor's row aside.
+    let rows = "/Predictor 12 /Columns 16777216";
+    let err = load(&document("/FlateDecode", rows, b"")).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "too much work reading object stream predictor rows"
+    );
 }
 
 #[test]

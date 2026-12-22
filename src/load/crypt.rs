@@ -7,18 +7,27 @@
 //! reading got parts of valid documents wrong, leaving or making them
 //! garbage, and those are read as the specification says:
 //! - Strings in a stream's dictionary are decrypted (the colors of an
-//!   `/Indexed` image can be one).
+//!   `/Indexed` image can be one), and so are those of a dictionary that
+//!   only calls itself `/Metadata`.
 //! - `/StmF` or `/StrF` missing or `/Identity` means not encrypted, and so
 //!   does a stream's own `/Crypt` filter without a name, whichever way its
 //!   parameters are written.
+//! - Embedded files are encrypted as `/EFF` says, signatures not at all, and
+//!   `/EncryptMetadata` counts from version 4 on.
 //! - If it is the owner password that is empty, the key comes from the user
 //!   password it gives.
 //! - A crypt filter with a method this does not know leaves the document
 //!   closed.
+//! - A string that does not decrypt does not keep the ones after it from
+//!   decrypting.
+//!
+//! One kind of valid document stays closed, as before: version 4 without
+//! `/Length`, which is taken for a 40-bit key.
 
 mod cipher;
 mod hash;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use lopdf::encryption::DecryptionError;
@@ -33,6 +42,14 @@ const PADDING: [u8; 32] = [
     0x28, 0xbf, 0x4e, 0x5e, 0x4e, 0x75, 0x8a, 0x41, 0x64, 0x00, 0x4e, 0x56, 0xff, 0xfa, 0x01, 0x08,
     0x2e, 0x2e, 0x00, 0xb6, 0xd0, 0x68, 0x3e, 0x80, 0x2f, 0x0c, 0xa9, 0xfe, 0x64, 0x53, 0x69, 0x7a,
 ];
+
+/// Filters of a stream looked through for `/Crypt`, and references followed
+/// in a row to find what it says. Many streams may name one long array.
+const MAX_FILTERS: usize = 64;
+const MAX_REFERENCES: usize = 8;
+
+/// Finds an object that a stream's dictionary refers to.
+pub(crate) type Lookup<'a> = &'a dyn Fn(ObjectId) -> Option<&'a Object>;
 
 /// How a crypt filter encrypts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,6 +279,8 @@ pub(crate) struct Decryptor {
     filters: BTreeMap<Vec<u8>, Option<Method>>,
     strings: Method,
     streams: Method,
+    /// Streams that are embedded files.
+    files: Method,
 }
 
 impl Decryptor {
@@ -291,8 +310,11 @@ impl Decryptor {
             filters: BTreeMap::new(),
             strings: Method::Rc4,
             streams: Method::Rc4,
+            files: Method::Rc4,
         };
-        if matches!(encrypt.get(b"V"), Ok(Object::Integer(4 | 5))) {
+        if !matches!(encrypt.get(b"V"), Ok(Object::Integer(4 | 5))) {
+            decryptor.encrypt_metadata = true;
+        } else {
             decryptor.filters = crypt_filters(encrypt);
             let method = |key: &[u8]| match encrypt.get(key).and_then(Object::as_name) {
                 Ok(name) => match decryptor.filters.get(name) {
@@ -305,89 +327,127 @@ impl Decryptor {
             let (Some(strings), Some(streams)) = (method(b"StrF"), method(b"StmF")) else {
                 return Ok(None);
             };
+            let files = match encrypt.get(b"EFF") {
+                Ok(_) => method(b"EFF"),
+                Err(_) => Some(streams),
+            };
+            let Some(files) = files else {
+                return Ok(None);
+            };
             decryptor.strings = strings;
             decryptor.streams = streams;
+            decryptor.files = files;
         }
         Ok(Some(decryptor))
     }
 
+    /// Whether decrypting `stream` takes looking up another object.
+    pub(crate) fn needs_lookup(&self, stream: &Stream) -> bool {
+        let asked = Cell::new(false);
+        self.stream_method(stream, &|_| {
+            asked.set(true);
+            None
+        });
+        asked.get()
+    }
+
     /// Decrypt every string and the stream data of the object `id` in place.
-    /// False if some of it did not decrypt.
-    pub(crate) fn decrypt(&self, id: ObjectId, object: &mut Object) -> bool {
+    /// False if it is a stream whose data did not decrypt.
+    pub(crate) fn decrypt(&self, id: ObjectId, object: &mut Object, lookup: Lookup) -> bool {
         let mut ciphers = Ciphers {
             file_key: &self.file_key,
             id,
             made: Default::default(),
         };
-        self.object(object, &mut ciphers)
+        let Object::Stream(stream) = object else {
+            self.strings(object, &mut ciphers);
+            return true;
+        };
+        // Cross-reference streams are never encrypted.
+        if stream.dict.has_type(b"XRef") {
+            return true;
+        }
+        self.dictionary(&mut stream.dict, &mut ciphers);
+        if stream.dict.has_type(b"Metadata") && !self.encrypt_metadata {
+            return true;
+        }
+        let Some(method) = self.stream_method(stream, &|id| lookup(id)) else {
+            return false;
+        };
+        let mut content = std::mem::take(&mut stream.content);
+        let decrypted = ciphers.get(method).apply(&mut content);
+        if decrypted {
+            stream.set_content(content);
+        } else {
+            stream.content = content;
+        }
+        decrypted
     }
 
-    fn object(&self, object: &mut Object, ciphers: &mut Ciphers) -> bool {
+    /// Decrypt the strings in `object`, leaving those that do not decrypt.
+    fn strings(&self, object: &mut Object, ciphers: &mut Ciphers) {
         match object {
-            Object::String(text, _) => ciphers.get(self.strings).apply(text),
-            Object::Array(items) => self.objects(items.iter_mut(), ciphers),
-            Object::Dictionary(dict) => self.dictionary(dict, ciphers),
-            Object::Stream(stream) => {
-                // Cross-reference streams are never encrypted.
-                if stream.dict.has_type(b"XRef") {
-                    return true;
-                }
-                let whole = self.dictionary(&mut stream.dict, ciphers);
-                if stream.dict.has_type(b"Metadata") && !self.encrypt_metadata {
-                    return whole;
-                }
-                let Some(method) = self.stream_method(stream) else {
-                    return false;
-                };
-                let mut content = std::mem::take(&mut stream.content);
-                let decrypted = ciphers.get(method).apply(&mut content);
-                if decrypted {
-                    stream.set_content(content);
-                } else {
-                    stream.content = content;
-                }
-                decrypted && whole
+            Object::String(text, _) => {
+                ciphers.get(self.strings).apply(text);
             }
-            _ => true,
+            Object::Array(items) => {
+                for item in items {
+                    self.strings(item, ciphers);
+                }
+            }
+            Object::Dictionary(dict) => self.dictionary(dict, ciphers),
+            _ => {}
         }
     }
 
-    fn dictionary(&self, dict: &mut Dictionary, ciphers: &mut Ciphers) -> bool {
-        self.objects(dict.iter_mut().map(|(_, value)| value), ciphers)
-    }
-
-    /// Decrypt all of `objects`, going on after one that fails.
-    fn objects<'a>(
-        &self,
-        objects: impl Iterator<Item = &'a mut Object>,
-        ciphers: &mut Ciphers,
-    ) -> bool {
-        let mut whole = true;
-        for object in objects {
-            whole &= self.object(object, ciphers);
+    fn dictionary(&self, dict: &mut Dictionary, ciphers: &mut Ciphers) {
+        // The /Contents of a signature, which has a /ByteRange, is written
+        // after everything else is encrypted.
+        let signature = dict.get(b"ByteRange").is_ok();
+        for (key, value) in dict.iter_mut() {
+            if !(signature && key == b"Contents") {
+                self.strings(value, ciphers);
+            }
         }
-        whole
     }
 
     /// How the data of `stream` is encrypted, which its own `/Crypt` filter
     /// may say; None for a method not known.
-    fn stream_method(&self, stream: &Stream) -> Option<Method> {
-        let Some(place) = stream
-            .filters()
-            .ok()
-            .and_then(|filters| filters.iter().position(|&name| name == b"Crypt"))
-        else {
-            return Some(self.streams);
+    fn stream_method<'a>(&self, stream: &'a Stream, lookup: Lookup<'a>) -> Option<Method> {
+        let follow = |mut object: &'a Object| {
+            for _ in 0..MAX_REFERENCES {
+                let Object::Reference(id) = object else {
+                    return Some(object);
+                };
+                object = lookup(*id)?;
+            }
+            None
         };
-        let params = match stream.dict.get(b"DecodeParms") {
-            Ok(Object::Array(params)) => params.get(place),
-            Ok(params) => Some(params),
-            Err(_) => None,
+        let entry = |dict: &'a Dictionary, key: &[u8]| dict.get(key).ok().and_then(follow);
+        let is_crypt = |object: &Object| matches!(object, Object::Name(name) if name == b"Crypt");
+        let place = match entry(&stream.dict, b"Filter") {
+            Some(Object::Array(filters)) => filters
+                .iter()
+                .take(MAX_FILTERS)
+                .position(|filter| follow(filter).is_some_and(is_crypt)),
+            Some(filter) => is_crypt(filter).then_some(0),
+            None => None,
+        };
+        let Some(place) = place else {
+            return Some(if stream.dict.has_type(b"EmbeddedFile") {
+                self.files
+            } else {
+                self.streams
+            });
+        };
+        let params = match entry(&stream.dict, b"DecodeParms") {
+            Some(Object::Array(params)) => params.get(place).and_then(follow),
+            params => params,
         };
         let name = match params {
-            // Not looked up, since the object may not be read yet.
-            Some(Object::Reference(_)) => return Some(self.streams),
-            Some(Object::Dictionary(params)) => params.get(b"Name").and_then(Object::as_name).ok(),
+            Some(Object::Dictionary(params)) => {
+                entry(params, b"Name").and_then(|name| name.as_name().ok())
+            }
             _ => None,
         };
         name.and_then(|name| self.filters.get(name).copied())
@@ -467,7 +527,6 @@ impl Ciphers<'_> {
 
 impl Cipher {
     /// Decrypt `data` in place; false, leaving it, if that fails.
-    #[must_use]
     fn apply(&self, data: &mut Vec<u8>) -> bool {
         match self {
             Cipher::Identity => true,
