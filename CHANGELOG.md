@@ -1,5 +1,43 @@
 # Changelog
 
+## Unreleased
+
+### All builds
+
+- **An updated PDF could come out with old content** (since 0.5.2). When
+  the cross-reference table wrongly marks object 0 as in use, which many
+  files do, and the file was updated by appending to it, the old copy of
+  its first object was used in place of the new one. The copy that the
+  table gives for an object now always counts.
+- Documents are read by a loader of our own, which bounds the work a
+  document may ask for as it is read, encrypted documents and
+  cross-reference streams included. The bounds grow with the size of the
+  file: 3 million values, 256 MB copied and 256 MB looked at, plus what the
+  size accounts for. Object streams may hold 64 MB, as before. The
+  output of 2,311 real documents is unchanged.
+- Object streams that name an object twice, or name part of one, are read
+  within these bounds instead of being refused. A document that would lose
+  an object is refused, as before.
+- A document with object numbers above 100 million is refused. It took ten
+  seconds to write, and some came out broken.
+- With `--strip-protection` (`strip_protection`), parts of a document
+  could come out still encrypted or garbled:
+  - strings in the dictionary of a stream, such as the palette of an
+    indexed image, which then showed the wrong colors;
+  - streams, strings and embedded files that the document says are not
+    encrypted, or encrypted another way than the rest;
+  - everything, when only the owner password was empty and a user
+    password was set;
+  - streams with `endobj` in their data.
+- `--strip-protection` also takes the `/Crypt` filter out of what it
+  decrypts: some viewers did not show images that kept it.
+- A document that needs a password is reported as such when it has object
+  streams, or when its encryption dictionary is not an object of its own.
+  Both were reported as broken.
+- smallpeg 0.17.3. JPEG images with a scan that holds only some of the
+  color components can now be re-coded losslessly; they were left as they
+  were. The output of 2,311 real documents is unchanged.
+
 ## 0.5.2
 
 ### All builds

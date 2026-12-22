@@ -1,0 +1,930 @@
+use std::collections::BTreeMap;
+
+use lopdf::Object;
+
+use crate::load::crypt::tests::Scheme;
+use crate::load::{LoadError, Spent};
+
+/// The document in `pdf`, for tests that do not ask what it took.
+pub(in crate::load) fn load(pdf: &[u8]) -> Result<lopdf::Document, LoadError> {
+    crate::load::load(pdf).map(|loaded| loaded.doc)
+}
+
+pub(in crate::load) fn load_spending(pdf: &[u8]) -> Result<(lopdf::Document, Spent), LoadError> {
+    crate::load::load(pdf).map(|loaded| (loaded.doc, loaded.spent))
+}
+
+/// Where our reading of `pdf` differs from the reading it replaces, if it
+/// does. A document that reading refused is not compared.
+pub(in crate::load) fn difference(pdf: &[u8]) -> Option<String> {
+    let theirs = crate::load::before::load(pdf);
+    if let Ok((_, Some(_))) = theirs {
+        return None;
+    }
+    match (load(pdf), theirs) {
+        (Ok(mut ours), Ok((mut doc, _))) => {
+            // In an encrypted document this used to count from the object,
+            // and strings in stream dictionaries were not decrypted.
+            for objects in [&mut ours.objects, &mut doc.objects] {
+                for object in objects.values_mut() {
+                    if let Object::Stream(stream) = object
+                        && doc.encryption_state.is_some()
+                    {
+                        stream.start_position = None;
+                        if !stream.dict.has_type(b"XRef") {
+                            stream.dict.iter_mut().for_each(|(_, v)| blank_strings(v));
+                        }
+                    }
+                }
+            }
+            let checks = [
+                ("version", ours.version == doc.version),
+                ("binary mark", ours.binary_mark == doc.binary_mark),
+                ("xref start", ours.xref_start == doc.xref_start),
+                ("max id", ours.max_id == doc.max_id),
+                ("trailer", ours.trailer == doc.trailer),
+                (
+                    "decrypted",
+                    ours.encryption_state.is_some() == doc.encryption_state.is_some(),
+                ),
+                (
+                    "entries",
+                    format!("{:?}", ours.reference_table.entries)
+                        == format!("{:?}", doc.reference_table.entries),
+                ),
+                (
+                    "size",
+                    ours.reference_table.size == doc.reference_table.size,
+                ),
+                ("objects", ours.objects == doc.objects),
+            ];
+            let wrong: Vec<_> = checks.iter().filter(|c| !c.1).map(|c| c.0).collect();
+            if wrong.is_empty() {
+                return None;
+            }
+            let mut why = format!("{wrong:?}");
+            if wrong.contains(&"objects") {
+                let ids: std::collections::BTreeSet<_> =
+                    ours.objects.keys().chain(doc.objects.keys()).collect();
+                for id in ids {
+                    let (a, b) = (ours.objects.get(id), doc.objects.get(id));
+                    if a != b {
+                        why += &format!("\n{id:?}: ours {a:?}\n  theirs {b:?}");
+                    }
+                }
+            }
+            Some(why)
+        }
+        (Err(ours), Err(theirs)) if ours.to_string() == theirs.to_string() => None,
+        (ours, theirs) => Some(format!(
+            "ours {:?}, theirs {:?}",
+            ours.map(|d| d.objects.len()).map_err(|e| e.to_string()),
+            theirs.map(|d| d.0.objects.len()).map_err(|e| e.to_string())
+        )),
+    }
+}
+
+fn blank_strings(object: &mut Object) {
+    match object {
+        Object::String(text, _) => text.clear(),
+        Object::Array(items) => items.iter_mut().for_each(blank_strings),
+        Object::Dictionary(dict) => dict.iter_mut().for_each(|(_, v)| blank_strings(v)),
+        _ => {}
+    }
+}
+
+#[track_caller]
+fn same(pdf: &[u8]) {
+    if let Some(why) = difference(pdf) {
+        panic!("{why}\n{}", String::from_utf8_lossy(pdf));
+    }
+}
+
+/// A document: objects in file order, then a cross-reference stream with
+/// the entries given (or, by default, one at each object written).
+#[derive(Default)]
+pub(in crate::load) struct Pdf {
+    pub(in crate::load) bytes: Vec<u8>,
+    /// Number -> (type, field 2, field 3).
+    pub(in crate::load) entries: BTreeMap<u32, (u8, u32, u16)>,
+    /// More entries for the trailer.
+    pub(in crate::load) trailer: String,
+    /// What to encrypt the data of streams with.
+    pub(in crate::load) scheme: Option<Scheme>,
+}
+
+impl Pdf {
+    pub(in crate::load) fn new() -> Self {
+        Pdf {
+            bytes: b"%PDF-1.5\n".to_vec(),
+            ..Pdf::default()
+        }
+    }
+
+    /// Write `n 0 obj`, `body`, `endobj`, with an entry for it.
+    pub(in crate::load) fn object(&mut self, n: u32, body: &[u8]) -> u32 {
+        let at = self.bytes.len() as u32;
+        self.bytes.extend(format!("{n} 0 obj\n").bytes());
+        self.bytes.extend_from_slice(body);
+        self.bytes.extend_from_slice(b"\nendobj\n");
+        self.entries.insert(n, (1, at, 0));
+        at
+    }
+
+    pub(in crate::load) fn stream(&mut self, n: u32, dict: &str, data: &[u8]) -> u32 {
+        let mut body = format!("<< {dict} >>\nstream\n").into_bytes();
+        match &self.scheme {
+            Some(scheme) => body.extend(scheme.stream_data(n, data)),
+            None => body.extend_from_slice(data),
+        }
+        body.extend_from_slice(b"\nendstream");
+        self.object(n, &body)
+    }
+
+    /// An object stream `n` holding `members` (number, syntax), in order,
+    /// stored as is or deflated.
+    pub(in crate::load) fn object_stream(
+        &mut self,
+        n: u32,
+        members: &[(u32, &str)],
+        deflated: bool,
+    ) -> u32 {
+        let (index, data) = object_stream_data(members);
+        let mut dict = format!("/Type /ObjStm /N {} /First {}", members.len(), index);
+        let data = if deflated {
+            dict += " /Filter /FlateDecode";
+            stored_zlib(&data)
+        } else {
+            data
+        };
+        dict += &format!(" /Length {}", data.len());
+        let at = self.stream(n, &dict, &data);
+        for (i, (member, _)) in members.iter().enumerate() {
+            self.entries.insert(*member, (2, n, i as u16));
+        }
+        at
+    }
+
+    /// Encrypt the data of streams from here on, with the encryption
+    /// dictionary as object `n`.
+    pub(in crate::load) fn encrypt(&mut self, n: u32, scheme: Scheme) {
+        self.object(n, scheme.dictionary().as_bytes());
+        self.trailer = format!("/Encrypt {n} 0 R /ID [<{ID}> <00>]", ID = Scheme::ID);
+        self.scheme = Some(scheme);
+    }
+
+    pub(in crate::load) fn finish(mut self) -> Vec<u8> {
+        let max = self.entries.keys().max().copied().unwrap_or(0);
+        let n = max + 1;
+        let at = self.bytes.len() as u32;
+        self.entries.insert(n, (1, at, 0));
+        let mut rows = Vec::new();
+        for i in 0..=n {
+            let (kind, a, b) = self.entries.get(&i).copied().unwrap_or((0, 0, 0xffff));
+            rows.push(kind);
+            rows.extend(a.to_be_bytes());
+            rows.extend(b.to_be_bytes());
+        }
+        let dict = format!(
+            "/Type /XRef /Size {} /W [1 4 2] /Length {} {}",
+            n + 1,
+            rows.len(),
+            self.trailer
+        );
+        self.scheme = None;
+        self.stream(n, &dict, &rows);
+        self.bytes
+            .extend(format!("startxref\n{at}\n%%EOF\n").bytes());
+        self.bytes
+    }
+}
+
+/// An object stream's data for `members`, and where its objects start.
+fn object_stream_data(members: &[(u32, &str)]) -> (usize, Vec<u8>) {
+    let mut index = String::new();
+    let mut objects = String::new();
+    for (n, syntax) in members {
+        index += &format!("{n} {} ", objects.len());
+        objects += syntax;
+        objects += " ";
+    }
+    (index.len(), (index + &objects).into_bytes())
+}
+
+/// `data` as zlib with stored blocks only, which never fails to apply.
+fn stored_zlib(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = if data.is_empty() {
+        vec![&[][..]]
+    } else {
+        data.chunks(65535).collect()
+    };
+    for (i, block) in blocks.iter().enumerate() {
+        out.push(u8::from(i + 1 == blocks.len()));
+        let len = block.len() as u16;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(block);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    out.extend_from_slice(&(b << 16 | a).to_be_bytes());
+    out
+}
+
+#[test]
+fn objects_read_as_before() {
+    let mut pdf = Pdf::new();
+    pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>");
+    pdf.object(2, b"[1 2 (three) /four]");
+    pdf.stream(3, "/Length 5", b"hello");
+    pdf.stream(4, "/Length 9", b"too short");
+    pdf.object(5, b"not an object )");
+    same(&pdf.finish());
+
+    // Entries in any order, several at one offset, one inside another
+    // object's data, past the end, and with another generation.
+    let mut pdf = Pdf::new();
+    let a = pdf.object(1, b"(one)");
+    pdf.stream(2, "/Length 18", b"7 0 obj (inner) endobj");
+    let b = pdf.object(3, b"(three)");
+    pdf.entries.insert(4, (1, a, 0));
+    pdf.entries.insert(5, (1, b, 3));
+    pdf.entries.insert(6, (1, 1 << 30, 0));
+    pdf.entries.insert(7, (1, pdf.entries[&2].1 + 33, 0));
+    same(&pdf.finish());
+
+    // Two copies of one object: the first read wins.
+    let mut pdf = Pdf::new();
+    pdf.object(1, b"(first)");
+    let later = pdf.object(1, b"(second)");
+    pdf.entries.insert(0, (1, later, 0));
+    same(&pdf.finish());
+}
+
+#[test]
+fn object_streams_read_as_before() {
+    for deflated in [false, true] {
+        let mut pdf = Pdf::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>");
+        pdf.object_stream(
+            9,
+            &[
+                (2, "<< /Kids [] >>"),
+                (3, "42"),
+                (4, "[1 [2] (x)]"),
+                (5, "null"),
+            ],
+            deflated,
+        );
+        same(&pdf.finish());
+    }
+
+    // A member placed in another stream, a member not placed at all, an
+    // object read at an offset that a member would repeat, and a stream
+    // listing one number twice.
+    let mut pdf = Pdf::new();
+    pdf.object(2, b"(at an offset)");
+    pdf.object_stream(8, &[(2, "(old)"), (3, "(stale)"), (4, "(eight)")], false);
+    pdf.object_stream(9, &[(3, "(nine)"), (5, "(a)"), (5, "(b)")], true);
+    pdf.entries.remove(&4);
+    pdf.entries.insert(2, (1, 9, 0));
+    same(&pdf.finish());
+
+    // Streams that cannot be read, or only in part.
+    let cases: &[(&str, &[u8])] = &[
+        ("/Type /ObjStm /N 1", b"1 0 (no first)"),
+        ("/Type /ObjStm /First 4", b"1 0 (no count)"),
+        ("/Type /ObjStm /N 1 /First -1", b"1 0 (negative)"),
+        ("/Type /ObjStm /N 1 /First 99", b"1 0 (past the end)"),
+        ("/Type /ObjStm /N 1 /First 4", b"1\xff0 (not text)"),
+        (
+            "/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode",
+            b"not zlib",
+        ),
+        (
+            "/Type /ObjStm /N 3 /First 12",
+            b"1 0 2 99 3 3   \n (spaces)",
+        ),
+        ("/Type /ObjStm /N 2 /First 8", b"1 0 x 2 (one) ) (bad)"),
+        ("/Type /ObjStm /N 2 /First 8", b"1 0 2 2 [[[]]]"),
+        ("/Type /ObjStm /N 0 /First 0", b""),
+        (
+            "/Type /ObjStm /N 1 /First 4 /DecodeParms << /Predictor 2 >>",
+            b"1 0 7",
+        ),
+    ];
+    for (dict, data) in cases {
+        let mut pdf = Pdf::new();
+        pdf.stream(9, &format!("{dict} /Length {}", data.len()), data);
+        pdf.entries.insert(1, (2, 9, 0));
+        same(&pdf.finish());
+    }
+}
+
+#[test]
+fn referenced_lengths_read_as_before() {
+    // To an integer at an offset, to a member, to nothing, to itself, to
+    // another generation, to a stream, and through a chain of references
+    // that only the objects read late resolve.
+    let lengths = [
+        "5 0 R", "6 0 R", "99 0 R", "3 0 R", "5 1 R", "7 0 R", "8 0 R",
+    ];
+    for length in lengths {
+        let mut pdf = Pdf::new();
+        pdf.stream(3, &format!("/Length {length}"), b"hello");
+        pdf.object(5, b"5");
+        pdf.object_stream(9, &[(6, "5"), (8, "10 0 R"), (10, "5")], true);
+        pdf.stream(7, "/Length 3", b"abc");
+        same(&pdf.finish());
+    }
+    // A length read late through a member no entry places.
+    let mut pdf = Pdf::new();
+    pdf.stream(3, "/Length 6 0 R", b"hello");
+    pdf.object_stream(9, &[(6, "5")], false);
+    pdf.entries.remove(&6);
+    same(&pdf.finish());
+    // A length in an object stream whose own length is a reference.
+    let mut pdf = Pdf::new();
+    pdf.stream(3, "/Length 6 0 R", b"hello");
+    let (first, data) = object_stream_data(&[(6, "5")]);
+    pdf.object(4, format!("{}", data.len()).as_bytes());
+    pdf.stream(
+        9,
+        &format!("/Type /ObjStm /N 1 /First {first} /Length 4 0 R"),
+        &data,
+    );
+    pdf.entries.insert(6, (2, 9, 0));
+    same(&pdf.finish());
+}
+
+#[test]
+fn a_length_in_its_own_object_stream_does_not_recurse() {
+    // The loader replaced recursed here until the stack ran out.
+    let mut pdf = Pdf::new();
+    let (first, data) = object_stream_data(&[(6, "40")]);
+    pdf.stream(
+        9,
+        &format!("/Type /ObjStm /N 1 /First {first} /Length 6 0 R"),
+        &data,
+    );
+    pdf.entries.insert(6, (2, 9, 0));
+    let doc = load(&pdf.finish()).unwrap();
+    assert!(!doc.objects.contains_key(&(6, 0)));
+    // Nor through a ring of object streams.
+    let mut pdf = Pdf::new();
+    for n in 1..=40u32 {
+        let next = n % 40 + 1;
+        let (first, data) = object_stream_data(&[(100 + n, "40")]);
+        pdf.stream(
+            n,
+            &format!(
+                "/Type /ObjStm /N 1 /First {first} /Length {} 0 R",
+                100 + next
+            ),
+            &data,
+        );
+        pdf.entries.insert(100 + n, (2, n, 0));
+    }
+    assert!(load(&pdf.finish()).is_ok());
+}
+
+#[test]
+fn a_length_is_resolved_once() {
+    // Streams whose lengths all lead into one large object stream: it is
+    // read once, not once a stream.
+    let big = format!("[{}]", "0 ".repeat(10_000));
+    let mut pdf = Pdf::new();
+    pdf.object_stream(9, &[(6, "3"), (7, &big)], false);
+    for n in 10..1010 {
+        pdf.stream(n, "/Length 6 0 R", b"abc");
+    }
+    let pdf = pdf.finish();
+    same(&pdf);
+    let (_, spent) = load_spending(&pdf).unwrap();
+    assert!(spent.values < 50_000, "{spent:?}");
+}
+
+#[test]
+fn members_at_one_offset_spend_the_budget() {
+    // Many numbers naming one large array, which the loader being
+    // replaced parsed once a number (a 2.5 KB file reached 1.35 GB).
+    let index: String = (1..=1000).map(|n| format!("{n} 0 ")).collect();
+    let data = format!("{index}[{}]", "0 ".repeat(10_000));
+    let mut pdf = Pdf::new();
+    pdf.stream(
+        9,
+        &format!(
+            "/Type /ObjStm /N 1000 /First {} /Length {}",
+            index.len(),
+            data.len()
+        ),
+        data.as_bytes(),
+    );
+    let err = load(&pdf.finish()).unwrap_err().to_string();
+    assert_eq!(err, "too much work reading objects");
+}
+
+#[test]
+fn object_stream_bytes_are_bounded_per_document() {
+    // Streams inflating to nothing still spend what they store, and every
+    // stream inflated counts.
+    let empty = stored_zlib(b"");
+    let mut padded = empty.clone();
+    padded.resize(super::MAX_OBJSTM_BYTES / 4, b' ');
+    let mut pdf = Pdf::new();
+    for n in 1..=5 {
+        pdf.stream(
+            n,
+            &format!(
+                "/Type /ObjStm /N 0 /First 0 /Filter /FlateDecode /Length {}",
+                padded.len()
+            ),
+            &padded,
+        );
+    }
+    let err = load(&pdf.finish()).unwrap_err().to_string();
+    assert!(err.contains("object stream bytes"), "{err}");
+
+    let data = vec![b' '; 20 << 20];
+    let mut pdf = Pdf::new();
+    for n in 1..=4 {
+        let deflated = stored_zlib(&data);
+        pdf.stream(
+            n,
+            &format!(
+                "/Type /ObjStm /N 0 /First 0 /Filter /FlateDecode /Length {}",
+                deflated.len()
+            ),
+            &deflated,
+        );
+    }
+    let err = load(&pdf.finish()).unwrap_err().to_string();
+    assert!(err.contains("object stream bytes"), "{err}");
+}
+
+#[test]
+fn a_long_chain_of_filters_is_cheap_or_refused() {
+    let document = |filter: &str, params: &str, data: &[u8]| {
+        let mut pdf = Pdf::new();
+        let filters = filter.repeat(20_000);
+        let length = data.len();
+        let dict = format!(
+            "/Type /ObjStm /N 0 /First 0 /Filter [{filters}] /DecodeParms << {params} >> /Length {length}"
+        );
+        pdf.stream(1, &dict, data);
+        pdf.finish()
+    };
+    // Copying the parameters for every filter took 13 seconds.
+    let large = format!("/P [{}]", "0 ".repeat(140_000));
+    let start = std::time::Instant::now();
+    load(&document("/ASCII85Decode", &large, b"~>")).unwrap();
+    assert!(start.elapsed().as_secs() < 3, "{:?}", start.elapsed());
+    // Every layer sets a predictor's row aside.
+    let rows = "/Predictor 12 /Columns 16777216";
+    let err = load(&document("/FlateDecode", rows, b"")).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "too much work reading object stream predictor rows"
+    );
+}
+
+#[test]
+fn the_copy_its_own_entry_leads_to_counts() {
+    // An update replaced object 4, and the entry for object 0, wrongly in
+    // use, leads to the first object in the file: the old one.
+    let text = |doc: &lopdf::Document, n| doc.objects[&(n, 0)].as_str().unwrap().to_vec();
+    let mut pdf = Pdf::new();
+    pdf.object(4, b"(old)");
+    pdf.object(4, b"(new)");
+    pdf.entries.insert(0, (1, 0, 0));
+    assert_eq!(text(&load(&pdf.finish()).unwrap(), 4), b"new");
+    // The same with the new one in an object stream.
+    let mut pdf = Pdf::new();
+    pdf.object(4, b"(old)");
+    pdf.object_stream(9, &[(4, "(new)")], false);
+    pdf.entries.insert(0, (1, 0, 0));
+    assert_eq!(text(&load(&pdf.finish()).unwrap(), 4), b"new");
+    // One that only another entry leads to is better than none.
+    let mut pdf = Pdf::new();
+    let at = pdf.object(4, b"(only)");
+    pdf.entries.insert(4, (1, 1 << 30, 0));
+    pdf.entries.insert(5, (1, at, 0));
+    assert_eq!(text(&load(&pdf.finish()).unwrap(), 4), b"only");
+}
+
+#[test]
+fn objects_lost_in_object_streams_are_reported() {
+    let lost = |members: &[(u32, &str)], change: &dyn Fn(&mut Pdf)| {
+        let mut pdf = Pdf::new();
+        pdf.object(1, b"(old)");
+        pdf.object_stream(9, members, false);
+        change(&mut pdf);
+        crate::load::load(&pdf.finish()).unwrap().lost
+    };
+    assert_eq!(lost(&[(2, "(two)"), (3, "3")], &|_| {}), None);
+    // One that does not parse and that no entry lists.
+    let unlisted = |pdf: &mut Pdf| {
+        pdf.entries.remove(&3);
+    };
+    assert_eq!(lost(&[(2, "(two)"), (3, ")")], &unlisted), Some(9));
+    // One that an old copy would stand in for.
+    let masked = |pdf: &mut Pdf| {
+        let old = pdf.bytes.windows(7).position(|w| w == b"1 0 obj").unwrap();
+        pdf.entries.insert(5, (1, old as u32, 0));
+    };
+    assert_eq!(lost(&[(1, ")")], &masked), Some(9));
+    // One that an update replaced, or that is no object at all.
+    let updated = |pdf: &mut Pdf| {
+        pdf.object(2, b"(new)");
+    };
+    assert_eq!(lost(&[(2, ")")], &updated), None);
+    assert_eq!(lost(&[(2, "(two)"), (3, " ")], &unlisted), None);
+}
+
+#[test]
+fn huge_object_numbers_are_refused() {
+    let mut pdf = Pdf::new();
+    pdf.object(1, b"(one)");
+    let mut bytes = pdf.bytes;
+    let at = bytes.len();
+    bytes.extend(b"xref\n0 1\n0000000000 65535 f \n4294967293 1\n0000000009 00000 n \n");
+    bytes.extend(b"trailer\n<< /Size 4294967294 >>\nstartxref\n");
+    bytes.extend(format!("{at}\n%%EOF\n").bytes());
+    let err = load(&bytes).unwrap_err().to_string();
+    assert_eq!(err, "too much work reading object numbers");
+}
+
+#[test]
+fn large_documents_may_take_more() {
+    let small = crate::load::allowance(1000);
+    let large = crate::load::allowance(3 << 30);
+    // A small file may not hold values by the gigabyte.
+    assert!(small.values < 3_001_000 && small.bytes < 257 << 20);
+    // A large one may be all stream data, or all small objects.
+    assert!(large.bytes > 6 << 30 && large.scanned > 12 << 30);
+    assert!(large.values > 700_000_000);
+}
+
+#[test]
+fn an_empty_filter_list_decodes_to_nothing() {
+    // An object stream, and a length read from it.
+    let mut pdf = Pdf::new();
+    let (first, data) = object_stream_data(&[(2, "(two)"), (3, "42")]);
+    let dict = format!(
+        "/Type /ObjStm /N 2 /First {first} /Filter [] /Length {}",
+        data.len()
+    );
+    pdf.stream(1, &dict, &data);
+    pdf.entries.insert(2, (2, 1, 0));
+    pdf.entries.insert(3, (2, 1, 1));
+    pdf.stream(4, "/Length 3 0 R", &[b'a'; 40]);
+    same(&pdf.finish());
+    // A cross-reference stream.
+    let mut pdf = Pdf::new();
+    pdf.object(1, b"(one)");
+    let mut pdf = pdf.finish();
+    let at = pdf.windows(11).position(|w| w == b"/Type /XRef").unwrap() + 11;
+    pdf.splice(at..at, *b" /Filter []");
+    same(&pdf);
+}
+
+#[test]
+fn members_at_one_offset_spend_what_they_scan() {
+    // Each number names the start of an unterminated string, or of a long
+    // run of spaces: nothing is built, but every read scans to the end.
+    for (open, fill) in [(b'(', b'a'), (b' ', b' ')] {
+        let k = 300;
+        let index = "2 0 ".repeat(k);
+        let mut data = index.clone().into_bytes();
+        data.push(open);
+        data.extend(std::iter::repeat_n(fill, 8 << 20));
+        let deflated = stored_zlib(&data);
+        let mut pdf = Pdf::new();
+        let dict = format!(
+            "/Type /ObjStm /N {k} /First {} /Filter /FlateDecode /Length {}",
+            index.len(),
+            deflated.len()
+        );
+        pdf.stream(1, &dict, &deflated);
+        let err = load(&pdf.finish()).unwrap_err().to_string();
+        assert_eq!(err, "too much work reading objects");
+    }
+}
+
+#[test]
+fn entries_into_one_long_object_spend_what_they_scan() {
+    // Entries at every offset into a run of spaces before an unterminated
+    // string: each read scans the rest.
+    let mut pdf = Pdf::new();
+    let base = pdf.bytes.len() as u32;
+    pdf.bytes.extend(std::iter::repeat_n(b' ', 1000));
+    pdf.bytes.extend_from_slice(b"1 0 obj (");
+    pdf.bytes.extend(std::iter::repeat_n(b'a', 8 << 20));
+    for i in 0..1000 {
+        pdf.entries.insert(i + 1, (1, base + i, 0));
+    }
+    let err = load(&pdf.finish()).unwrap_err().to_string();
+    assert_eq!(err, "too much work reading objects");
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+
+    fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+        from[self.below(from.len())]
+    }
+}
+
+const VALUES: &[&str] = &[
+    "0",
+    "5",
+    "-3",
+    "4.5",
+    "null",
+    "true",
+    "(s)",
+    "<41>",
+    "/N",
+    "[1 2]",
+    "<< /A 1 >>",
+    "1 0 R",
+    "[[[]]]",
+    "(",
+    ")",
+    "]",
+    "<<",
+    "12abc",
+];
+
+/// A small document mixing objects, streams, object streams and lengths
+/// of every kind, with entries that are mostly right, encrypted if `scheme`
+/// says how (which must not change lengths).
+fn random_document(rng: &mut Rng, scheme: Option<Scheme>) -> Vec<u8> {
+    let mut pdf = Pdf::new();
+    if let Some(scheme) = scheme {
+        pdf.encrypt(13, scheme);
+    }
+    let mut offsets = Vec::new();
+    for _ in 0..1 + rng.below(8) {
+        let n = 1 + rng.below(12) as u32;
+        let at = match rng.below(5) {
+            0 | 1 => pdf.object(n, rng.pick(VALUES).as_bytes()),
+            2 => {
+                let data = &b"stream data"[..rng.below(12)];
+                let length = match rng.below(4) {
+                    0 => format!("{}", data.len()),
+                    1 => format!("{}", rng.below(14)),
+                    _ => format!("{} {} R", 1 + rng.below(12), rng.below(4) / 3),
+                };
+                pdf.stream(n, &format!("/Length {length}"), data)
+            }
+            _ => {
+                let members: Vec<(u32, &str)> = (0..rng.below(5))
+                    .map(|_| (1 + rng.below(12) as u32, rng.pick(VALUES)))
+                    .collect();
+                let (first, mut data) = object_stream_data(&members);
+                if rng.below(4) == 0 && !data.is_empty() {
+                    let i = rng.below(data.len());
+                    data[i] = b"0 9[(\n"[rng.below(6)];
+                }
+                let first = if rng.below(5) == 0 {
+                    rng.below(20)
+                } else {
+                    first
+                };
+                let mut dict = format!("/Type /ObjStm /First {first}");
+                if rng.below(8) != 0 {
+                    dict += &format!(" /N {}", members.len());
+                }
+                let data = if rng.below(2) == 0 {
+                    dict += " /Filter /FlateDecode";
+                    stored_zlib(&data)
+                } else {
+                    data
+                };
+                dict += &format!(" /Length {}", data.len());
+                let at = pdf.stream(n, &dict, &data);
+                for (i, (member, _)) in members.iter().enumerate() {
+                    if rng.below(4) != 0 {
+                        pdf.entries.insert(*member, (2, n, i as u16));
+                    }
+                }
+                at
+            }
+        };
+        offsets.push(at);
+    }
+    for _ in 0..rng.below(4) {
+        let n = 1 + rng.below(12) as u32;
+        let entry = match rng.below(3) {
+            0 => (1, offsets[rng.below(offsets.len())], rng.below(2) as u16),
+            1 => (2, 1 + rng.below(12) as u32, rng.below(3) as u16),
+            _ => (0, 0, 0),
+        };
+        pdf.entries.insert(n, entry);
+    }
+    pdf.finish()
+}
+
+#[test]
+fn random_documents_read_as_before() {
+    let mut rng = Rng(0x05ee_d0b1_ec75);
+    let (mut compared, mut with_members) = (0, 0);
+    for case in 0..40_000 {
+        let pdf = random_document(&mut rng, None);
+        // The loader replaced recursed without end on a length that
+        // leads back into its own object stream, and refused some object
+        // streams that it would have read.
+        if lopdf_would_recurse(&pdf)
+            || has_strays(&pdf)
+            || matches!(crate::load::before::load(&pdf), Ok((_, Some(_))))
+        {
+            continue;
+        }
+        compared += 1;
+        if let Some(why) = difference(&pdf) {
+            panic!("case {case}: {why}\n{}", String::from_utf8_lossy(&pdf));
+        }
+        if let Ok(doc) = load(&pdf)
+            && doc.reference_table.entries.iter().any(|(&n, entry)| {
+                matches!(entry, lopdf::xref::XrefEntry::Compressed { .. })
+                    && doc.objects.contains_key(&(n, 0))
+            })
+        {
+            with_members += 1;
+        }
+    }
+    assert!(
+        compared > 14_000 && with_members > 3_500,
+        "{compared} {with_members}"
+    );
+}
+
+#[test]
+fn random_encrypted_documents_read_as_before() {
+    let mut rng = Rng(0x0dec_0de5_eed5);
+    let schemes = [Scheme::rc4(40), Scheme::rc4(128)];
+    let (mut compared, mut with_members) = (0, 0);
+    for case in 0..30_000 {
+        let pdf = random_document(&mut rng, Some(schemes[case % 2].clone()));
+        // An object ended at the first `endobj`, even in a string.
+        let open_string = b"obj\n(\nendobj";
+        if lopdf_would_recurse(&pdf)
+            || has_strays(&pdf)
+            || pdf.windows(12).any(|w| w == open_string)
+        {
+            continue;
+        }
+        let doc = load(&pdf).unwrap();
+        // Object streams were unpacked in no fixed order, which showed when
+        // one held another.
+        let placed = |entry: &lopdf::xref::XrefEntry| match *entry {
+            lopdf::xref::XrefEntry::Compressed { container, .. } => Some(container),
+            _ => None,
+        };
+        let entries = &doc.reference_table.entries;
+        if entries
+            .values()
+            .filter_map(placed)
+            .any(|container| entries.get(&container).and_then(placed).is_some())
+        {
+            continue;
+        }
+        compared += 1;
+        if let Some(why) = difference(&pdf) {
+            panic!("case {case}: {why}\n{}", String::from_utf8_lossy(&pdf));
+        }
+        assert!(doc.encryption_state.is_some());
+        if entries
+            .iter()
+            .any(|(&n, entry)| placed(entry).is_some() && doc.objects.contains_key(&(n, 0)))
+        {
+            with_members += 1;
+        }
+    }
+    assert!(
+        compared > 14_000 && with_members > 3_500,
+        "{compared} {with_members}"
+    );
+}
+
+/// Whether an entry leads to a copy of an object that has another entry of
+/// its own. Which copy counted used to depend on their numbers.
+fn has_strays(pdf: &[u8]) -> bool {
+    use lopdf::xref::XrefEntry;
+    let Ok(doc) = load(pdf) else { return false };
+    let xref = &doc.reference_table;
+    xref.entries.iter().any(|(&n, entry)| {
+        let XrefEntry::Normal { offset, .. } = *entry else {
+            return false;
+        };
+        let rest = pdf.get(offset as usize..).unwrap_or_default();
+        let digits = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+        let Ok(number) = String::from_utf8_lossy(&rest[..digits]).parse::<u32>() else {
+            return false;
+        };
+        number != n
+            && match xref.get(number) {
+                Some(&XrefEntry::Normal { offset: own, .. }) => own != offset,
+                entry => matches!(entry, Some(XrefEntry::Compressed { .. })),
+            }
+    })
+}
+
+/// Whether resolving lengths would go round forever in the loader being
+/// replaced: an object stream is read through its entry, which may place
+/// it in another object stream, and a stream's length is read through the
+/// entry it names. Rings of entries only at offsets are caught there.
+fn lopdf_would_recurse(pdf: &[u8]) -> bool {
+    use lopdf::xref::XrefEntry;
+    let Ok(doc) = load(pdf) else { return false };
+    let xref = &doc.reference_table;
+    let mut next = BTreeMap::new();
+    for (&n, entry) in &xref.entries {
+        match *entry {
+            XrefEntry::Compressed { container, .. } => {
+                next.insert(n, container);
+            }
+            XrefEntry::Normal { offset, .. } => {
+                let Some(rest) = pdf.get(offset as usize..) else {
+                    continue;
+                };
+                let text = String::from_utf8_lossy(rest);
+                let head = text.split("stream").next().unwrap_or("");
+                if let Some(rest) = head.split("/Length ").nth(1)
+                    && let Some(target) = rest.split(' ').next().and_then(|t| t.parse().ok())
+                {
+                    next.insert(n, target);
+                }
+            }
+            _ => {}
+        }
+    }
+    let compressed = |n: &u32| matches!(xref.get(*n), Some(XrefEntry::Compressed { .. }));
+    next.keys().any(|&start| {
+        let mut ring = vec![start];
+        let mut at = start;
+        while let Some(&to) = next.get(&at) {
+            if to == start {
+                return ring.iter().any(compressed);
+            }
+            if ring.contains(&to) || ring.len() > next.len() {
+                return false;
+            }
+            ring.push(to);
+            at = to;
+        }
+        false
+    })
+}
+
+/// Real documents read as before:
+/// `PDFDIET_PDF_LIST=list.txt cargo test --release objects_of_real -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn objects_of_real_documents_read_as_before() {
+    let list = std::env::var("PDFDIET_PDF_LIST").expect("PDFDIET_PDF_LIST");
+    let (mut compared, mut encrypted) = (0, 0);
+    let mut differ = Vec::new();
+    let mut worst = (0, 0, 0, 0);
+    for path in std::fs::read_to_string(list).unwrap().lines() {
+        let Ok(pdf) = std::fs::read(path) else {
+            continue;
+        };
+        if let Ok((_, spent)) = load_spending(&pdf) {
+            worst.0 = worst.0.max(spent.values);
+            worst.1 = worst.1.max(spent.bytes);
+            worst.2 = worst.2.max(spent.objstm);
+            worst.3 = worst.3.max(spent.scanned);
+            println!(
+                "SPENT {} {} {} {} {} {path}",
+                spent.values,
+                spent.bytes,
+                spent.objstm,
+                spent.scanned,
+                pdf.len()
+            );
+        }
+        if load(&pdf).is_ok_and(|doc| doc.encryption_state.is_some() || doc.is_encrypted()) {
+            encrypted += 1;
+            println!("ENCRYPTED {path}");
+        }
+        compared += 1;
+        if let Some(why) = difference(&pdf) {
+            differ.push(format!("{path}: {}", &why[..why.len().min(2000)]));
+        }
+    }
+    println!("compared {compared}, of them encrypted {encrypted}, worst {worst:?}");
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+}

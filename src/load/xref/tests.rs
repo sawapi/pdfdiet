@@ -1,0 +1,717 @@
+use super::*;
+use crate::limits::MAX_INFLATE;
+use crate::load::parse::Budget;
+
+const PLENTY: Budget = Budget {
+    values: u64::MAX,
+    bytes: u64::MAX,
+    scanned: u64::MAX,
+};
+
+fn ours(pdf: &[u8]) -> Result<Sections, String> {
+    let start = document_start(pdf);
+    let mut parser = Parser::new(&pdf[start..], PLENTY);
+    read(pdf, &mut parser).map_err(|e| e.to_string())
+}
+
+fn theirs(pdf: &[u8]) -> Result<lopdf::Document, String> {
+    let options = lopdf::LoadOptions::with_max_decompressed_size(MAX_INFLATE);
+    lopdf::Document::load_mem_with_options(pdf, options).map_err(|e| e.to_string())
+}
+
+/// Where the two readings differ, if they do.
+fn difference(pdf: &[u8]) -> Option<String> {
+    match (ours(pdf), theirs(pdf)) {
+        (Ok(ours), Ok(doc)) => {
+            let default_mark = lopdf::Document::new().binary_mark;
+            let checks = [
+                ("version", ours.version == doc.version),
+                (
+                    "binary mark",
+                    ours.binary_mark.unwrap_or(default_mark) == doc.binary_mark,
+                ),
+                ("xref start", ours.xref_start == doc.xref_start),
+                ("trailer", ours.trailer == doc.trailer),
+                (
+                    "entries",
+                    format!("{:?}", ours.xref.entries)
+                        == format!("{:?}", doc.reference_table.entries),
+                ),
+                ("size", ours.xref.size == doc.reference_table.size),
+                ("max id", ours.xref.size.wrapping_sub(1) == doc.max_id),
+            ];
+            let wrong: Vec<_> = checks
+                .iter()
+                .filter(|(_, ok)| !ok)
+                .map(|(what, _)| *what)
+                .collect();
+            (!wrong.is_empty()).then(|| format!("{wrong:?}"))
+        }
+        (Err(ours), Err(theirs)) => {
+            (ours != theirs).then(|| format!("ours {ours:?}, theirs {theirs:?}"))
+        }
+        (Ok(_), Err(theirs)) => Some(format!("only theirs fails: {theirs}")),
+        (Err(ours), Ok(_)) => Some(format!("only ours fails: {ours}")),
+    }
+}
+
+#[track_caller]
+fn same(pdf: &[u8]) {
+    if let Some(difference) = difference(pdf) {
+        panic!("{difference} in {:?}", String::from_utf8_lossy(pdf));
+    }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+
+    fn pick<'a, T: ?Sized>(&mut self, from: &[&'a T]) -> &'a T {
+        from[self.below(from.len())]
+    }
+
+    fn chance(&mut self, one_in: usize) -> bool {
+        self.below(one_in) == 0
+    }
+}
+
+/// A cross-reference stream object `id` with these rows.
+fn xref_stream_object(
+    id: u32,
+    extra: &str,
+    widths: [usize; 3],
+    rows: &[(u32, u32, u32)],
+    deflate: bool,
+) -> Vec<u8> {
+    let mut data = Vec::new();
+    for &(kind, a, b) in rows {
+        for (value, width) in [(kind, widths[0]), (a, widths[1]), (b, widths[2])] {
+            for i in (0..width).rev() {
+                data.push(if i >= 4 { 0 } else { (value >> (i * 8)) as u8 });
+            }
+        }
+    }
+    let mut filter = "";
+    if deflate {
+        let mut stream = lopdf::Stream::new(Dictionary::new(), data.clone());
+        stream.compress().unwrap();
+        if stream.dict.has(b"Filter") {
+            data = stream.content;
+            filter = " /Filter /FlateDecode";
+        }
+    }
+    let mut out = format!(
+        "{id} 0 obj\n<< /Type /XRef /W [{} {} {}]{extra}{filter} /Length {} >>\nstream\n",
+        widths[0],
+        widths[1],
+        widths[2],
+        data.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(&data);
+    out.extend_from_slice(b"\nendstream\nendobj\n");
+    out
+}
+
+fn tail(pdf: &mut Vec<u8>, xref: usize) {
+    pdf.extend_from_slice(format!("startxref\n{xref}\n%%EOF\n").as_bytes());
+}
+
+/// Two objects and a classic table.
+fn classic(trailer: &str) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
+    let one = pdf.len();
+    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog >>\nendobj\n");
+    let two = pdf.len();
+    pdf.extend_from_slice(b"2 0 obj\n(two)\nendobj\n");
+    let xref = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "xref\n0 3\n0000000000 65535 f \n{one:010} 00000 n \n{two:010} 00000 n \ntrailer\n<< {trailer} >>\n"
+        )
+        .as_bytes(),
+    );
+    tail(&mut pdf, xref);
+    pdf
+}
+
+#[test]
+fn headers_and_startxref_read_as_before() {
+    let good = classic("/Size 3 /Root 1 0 R");
+    same(&good);
+    let text = |pdf: &[u8]| String::from_utf8_lossy(pdf).into_owned();
+    let body = text(&good);
+    for (from, to) in [
+        ("%PDF-1.7\n", "%PDF-1.7 junk\n"),
+        ("%PDF-1.7\n", "%PDF-\n"),
+        ("%PDF-1.7\n", "%PDF-1.7"),
+        ("%PDF-1.7\n", "%PDF-1.7\r"),
+        ("%PDF-1.7\n", "%PDF-1.x7\r\n"),
+        ("%PDF-1.7\n", "%PDF1.7\n"),
+        ("startxref\n", "startxref \n"),
+        ("startxref\n", "startxref  \n"),
+        ("startxref\n", "startxref\r\n   "),
+        ("startxref\n", "startxref"),
+        ("\n%%EOF", "   \r%%EOF"),
+        ("\n%%EOF", "%%EOF"),
+        ("\n%%EOF\n", "\n%%EOF"),
+        ("\n%%EOF\n", "\n%%EOF\n%%EOF\n"),
+        ("startxref\n", "startxref\n+"),
+        ("startxref\n", "startxref\n-"),
+        ("startxref\n", "startxref\n9"),
+        ("startxref\n", "startxref\n99999999999999999999"),
+        ("startxref\n", "startxref\n                              "),
+    ] {
+        same(body.replacen(from, to, 1).as_bytes());
+    }
+    for mark in [
+        &b"%\n"[..],
+        b"%abc\n",
+        b"%\x80\xFFz\n",
+        b"%\x80\xFF",
+        b"\x80\n",
+        b"%\x80\r\n",
+    ] {
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        pdf.extend_from_slice(mark);
+        pdf.extend_from_slice(&good[b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".len()..]);
+        // Offsets moved; what matters here is the mark and the header.
+        same(&pdf);
+    }
+    let shifted = [b"junk before ".to_vec(), good.clone()].concat();
+    same(&shifted);
+    assert_eq!(ours(&shifted).unwrap().start, b"junk before ".len());
+    same(&[good.clone(), vec![b' '; 600]].concat());
+    same(&[good.clone(), vec![b' '; 400]].concat());
+    same(b"");
+    same(b"%PDF-1.7\n");
+    same(b"%PDF-1.7\nstartxref\n0\n%%EOF\n");
+}
+
+#[test]
+fn tables_read_as_before() {
+    let good = classic("/Size 3 /Root 1 0 R");
+    let body = String::from_utf8_lossy(&good).into_owned();
+    for (from, to) in [
+        ("xref\n", "xref \n"),
+        ("xref\n", "xref\r\n"),
+        ("xref\n", "xref  \n"),
+        ("0 3\n", "0 3 \n"),
+        ("0 3\n", "0 2\n"),
+        ("0 3\n", "0 9\n"),
+        ("0 3\n", "0  3\n"),
+        ("0 3\n", "5 3\n"),
+        (" f \n", " f\r\n"),
+        (" f \n", " f \r\n"),
+        (" f \n", " f\n"),
+        (" n \n", " n \r"),
+        ("00000 n", "65536 n"),
+        ("00000 n", "00001 n"),
+        ("00000 n", "00000 x"),
+        ("trailer\n", "trailer"),
+        ("trailer\n", "%c\ntrailer\n%d\n"),
+        ("trailer\n", "trailers\n"),
+        ("/Size 3", "/Size 1"),
+        ("/Size 3", "/Size 3.0"),
+        ("/Size 3", ""),
+        ("/Size 3", "/Size -1"),
+        ("/Size 3", "/Size 99999999999"),
+        ("/Root 1 0 R", "/Root 1 0 R /Prev 999999"),
+        ("/Root 1 0 R", "/Root 1 0 R /Prev -1"),
+        ("/Root 1 0 R", "/Root 1 0 R /Prev 1 0 R"),
+        (">>\n", ">"),
+    ] {
+        same(body.replacen(from, to, 1).as_bytes());
+    }
+}
+
+/// An update appended to `classic`, with a table or a stream, its `/Prev`
+/// pointing back.
+#[test]
+fn updates_and_hybrids_read_as_before() {
+    let base = classic("/Size 3 /Root 1 0 R");
+    let prev = String::from_utf8_lossy(&base).rfind("xref\n0 3").unwrap();
+    for extra in [
+        "",
+        " /XRefStm STM",
+        " /XRefStm 0",
+        " /XRefStm -5",
+        " /XRefStm 99999999",
+    ] {
+        for update_kind in 0..3 {
+            let mut pdf = base.clone();
+            let three = pdf.len();
+            pdf.extend_from_slice(b"3 0 obj\n(three)\nendobj\n");
+            let stm = pdf.len();
+            // Claims object 2 lives in a stream; the older table disagrees.
+            pdf.extend_from_slice(&xref_stream_object(
+                4,
+                " /Size 5",
+                [1, 4, 1],
+                &[(1, three as u32, 0), (2, 9, 0)],
+                false,
+            ));
+            let extra = extra.replace("STM", &stm.to_string());
+            let xref = pdf.len();
+            match update_kind {
+                0 => pdf.extend_from_slice(
+                    format!(
+                        "xref\n3 1\n{three:010} 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R /Prev {prev}{extra} >>\n"
+                    )
+                    .as_bytes(),
+                ),
+                1 => pdf.extend_from_slice(&xref_stream_object(
+                    5,
+                    &format!(" /Size 6 /Index [3 1 5 1] /Prev {prev}{extra}"),
+                    [1, 2, 1],
+                    &[(1, three as u32, 0), (1, 0, 0)],
+                    true,
+                )),
+                _ => pdf.extend_from_slice(
+                    format!("xref\n3 1\n{three:010} 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R{extra} >>\n").as_bytes(),
+                ),
+            }
+            tail(&mut pdf, xref);
+            same(&pdf);
+            // A /Prev loop back to the newest section.
+            let looped = String::from_utf8_lossy(&pdf).replacen(
+                &format!("/Prev {prev}"),
+                &format!("/Prev {xref}"),
+                1,
+            );
+            same(looped.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn cross_reference_streams_read_as_before() {
+    let rows = [
+        (0, 0, 65535),
+        (1, 15, 0),
+        (2, 7, 3),
+        (3, 1, 1),
+        (1, 40, 70000),
+    ];
+    for widths in [
+        [1, 4, 2],
+        [1, 2, 1],
+        [0, 3, 1],
+        [1, 3, 0],
+        [1, 6, 2],
+        [2, 8, 3],
+        [1, 0, 0],
+        [0, 0, 0],
+    ] {
+        for extra in [
+            " /Size 5",
+            " /Size 5 /Index [0 5]",
+            " /Size 5 /Index [0 2 10 3]",
+            " /Size 5 /Index [0 2 10]",
+            " /Size 5 /Index [0 -2 3 3]",
+            " /Size 5 /Index [-3 5]",
+            " /Size 5 /Index (x)",
+            " /Size 5 /Index [0 6]",
+            " /Size 5 /Index [4294967295 3]",
+            " /Size 2",
+            " /Size 9",
+            " /Size 5.0",
+            "",
+        ] {
+            for deflate in [false, true] {
+                let mut pdf = b"%PDF-1.7\n".to_vec();
+                let xref = pdf.len();
+                pdf.extend_from_slice(&xref_stream_object(9, extra, widths, &rows, deflate));
+                tail(&mut pdf, xref);
+                same(&pdf);
+            }
+        }
+    }
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    pdf.extend_from_slice(
+        b"9 0 obj\n<< /Type /XRef /Size 2 /W [1 -1 1] /Length 0 >>\nstream\n\nendstream\nendobj\n",
+    );
+    tail(&mut pdf, 9);
+    same(&pdf);
+    let with = |dict: &str| {
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        pdf.extend_from_slice(
+            format!("9 0 obj\n{dict}\nstream\nabc\nendstream\nendobj\n").as_bytes(),
+        );
+        tail(&mut pdf, 9);
+        pdf
+    };
+    for dict in [
+        "<< /Type /XRef /Size 1 /W [1 1 1] /Length 3 >>",
+        "<< /Type /XRef /Size 1 /W [1 1] /Length 3 >>",
+        "<< /Type /XRef /Size 1 /W 3 /Length 3 >>",
+        "<< /Type /XRef /Size 1 /W [1 1 1] /Length 2 0 R >>",
+        "<< /Type /XRef /Size 1 /W [1 1 1] /Length 3 /Filter /FlateDecode >>",
+        "<< /Type /XRef /Size 1 /W [1 1 1] /Length 3 /Filter /Nope >>",
+        "<< /Type /XRef /Size 1 /W [0 0 0] /Index [0 1000] /Length 3 >>",
+        "[1 2 3]",
+    ] {
+        same(&with(dict));
+    }
+}
+
+const NOISE: &[&[u8]] = &[
+    b"0",
+    b"1",
+    b"9",
+    b" ",
+    b"\n",
+    b"\r",
+    b"\r\n",
+    b"xref",
+    b"trailer",
+    b"<<",
+    b">>",
+    b"/Prev 9 ",
+    b"/Size",
+    b"startxref",
+    b"%%EOF",
+    b"%",
+    b"n",
+    b"f",
+    b"-",
+    b"stream",
+    b"endstream",
+    b"/W [1 2 1]",
+    b"R",
+];
+
+/// One document: a few objects and up to three sections of random kinds.
+fn random_document(rng: &mut Rng) -> Vec<u8> {
+    let mut pdf = rng
+        .pick(&[
+            &b"%PDF-1.7\n"[..],
+            b"%PDF-1.4\r\n",
+            b"%PDF-2.0 x\n",
+            b"junk%PDF-1.5\n",
+        ])
+        .to_vec();
+    pdf.extend_from_slice(rng.pick(&[&b"%\xE2\xE3\xCF\xD3\n"[..], b"%abc\n", b"", b"%\n"]));
+    let mut offsets = Vec::new();
+    for id in 1..=1 + rng.below(6) as u32 {
+        offsets.push((id, pdf.len() - document_start(&pdf)));
+        pdf.extend_from_slice(format!("{id} 0 obj\n<< /N {id} >>\nendobj\n").as_bytes());
+    }
+    let base = document_start(&pdf);
+    let mut prev: Option<usize> = None;
+    let mut next_id = offsets.len() as u32 + 1;
+    let mut last = 0;
+    for _ in 0..1 + rng.below(3) {
+        let listed: Vec<_> = offsets
+            .iter()
+            .filter(|_| rng.below(4) != 0)
+            .copied()
+            .collect();
+        let prev_entry = prev.map(|p| format!(" /Prev {p}")).unwrap_or_default();
+        let at = pdf.len() - base;
+        if rng.chance(2) {
+            let eol = rng.pick(&[" \n", " \n", " \r", "\r\n", "\n"]);
+            let mut table = String::from(rng.pick(&["xref\n", "xref \n", "xref\r\n"]));
+            table.push_str(&format!("0 1\n0000000000 65535 f{eol}"));
+            for (id, offset) in &listed {
+                table.push_str(&format!("{id} 1\n{offset:010} 00000 n{eol}"));
+            }
+            let size = if rng.chance(8) {
+                String::new()
+            } else {
+                format!(" /Size {}", next_id)
+            };
+            table.push_str(&format!("trailer\n<<{size} /Root 1 0 R{prev_entry} >>\n"));
+            pdf.extend_from_slice(table.as_bytes());
+        } else {
+            let widths = *rng.pick(&[&[1, 4, 2], &[1, 2, 1], &[0, 3, 1], &[1, 3, 0]]);
+            let mut rows = vec![(0, 0, 65535)];
+            let mut index = Vec::new();
+            for (id, offset) in &listed {
+                rows.push((1, *offset as u32, 0));
+                index.push(format!("{id} 1"));
+            }
+            if rng.chance(3) {
+                rows.push((2, 1, 0));
+                index.push(format!("{} 1", next_id + 1));
+            }
+            let extra = format!(
+                " /Size {} /Index [0 1 {}]{prev_entry}",
+                next_id + 2,
+                index.join(" ")
+            );
+            pdf.extend_from_slice(&xref_stream_object(
+                next_id,
+                &extra,
+                widths,
+                &rows,
+                rng.chance(2),
+            ));
+            next_id += 1;
+        }
+        prev = Some(at);
+        last = at;
+    }
+    tail(&mut pdf, last);
+    for _ in 0..rng.below(4).saturating_sub(1) {
+        let at = rng.below(pdf.len() + 1);
+        match rng.below(3) {
+            0 => {
+                let noise = rng.pick(NOISE).to_vec();
+                pdf.splice(at..at, noise);
+            }
+            1 if at < pdf.len() => {
+                pdf.remove(at);
+            }
+            _ if at < pdf.len() => pdf[at] = rng.pick(NOISE)[0],
+            _ => {}
+        }
+    }
+    pdf
+}
+
+#[test]
+fn random_documents_read_as_before() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let (mut read, mut differ) = (0, Vec::new());
+    for _ in 0..20_000 {
+        let pdf = random_document(&mut rng);
+        read += usize::from(theirs(&pdf).is_ok());
+        if let Some(difference) = difference(&pdf) {
+            differ.push(format!("{difference}: {:?}", String::from_utf8_lossy(&pdf)));
+        }
+    }
+    assert!(
+        differ.is_empty(),
+        "{} differ, first {:?}",
+        differ.len(),
+        &differ[..differ.len().min(3)]
+    );
+    // Most documents must load, or the comparison says little.
+    assert!(read > 7_000, "only {read} loaded");
+}
+
+#[test]
+fn rows_are_bounded() {
+    // Zero-width rows cost no data, so only the row budget stops them.
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    pdf.extend_from_slice(
+        b"9 0 obj\n<< /Type /XRef /Size 1 /W [0 0 0] /Index [0 4000000000] /Length 0 >>\nstream\n\nendstream\nendobj\n",
+    );
+    tail(&mut pdf, 9);
+    let start = std::time::Instant::now();
+    assert_eq!(
+        ours(&pdf).unwrap_err(),
+        "too much work reading cross-reference rows"
+    );
+    assert!(start.elapsed().as_secs() < 5);
+
+    // A width far past the data allocates nothing.
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    pdf.extend_from_slice(
+        b"9 0 obj\n<< /Type /XRef /Size 1 /W [1 4000000000000 1] /Length 3 >>\nstream\n\x01\x00\x00\nendstream\nendobj\n",
+    );
+    tail(&mut pdf, 9);
+    assert_eq!(
+        ours(&pdf).unwrap_err(),
+        "IO error: failed to fill whole buffer"
+    );
+}
+
+#[test]
+fn inflated_bytes_are_bounded_per_document() {
+    // A chain of streams that each inflate to 40 MB of free rows.
+    let mut stream = lopdf::Stream::new(Dictionary::new(), vec![0; 40 << 20]);
+    stream.compress().unwrap();
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut prev = None;
+    for id in 1..=8 {
+        let at = pdf.len();
+        let prev_entry = prev.map(|p| format!(" /Prev {p}")).unwrap_or_default();
+        pdf.extend_from_slice(
+            format!(
+                "{id} 0 obj\n<< /Type /XRef /Size 1 /W [1 1 1] /Index [0 1]{prev_entry} /Filter /FlateDecode /Length {} >>\nstream\n",
+                stream.content.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&stream.content);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        prev = Some(at);
+    }
+    tail(&mut pdf, prev.unwrap());
+    assert_eq!(
+        ours(&pdf).unwrap_err(),
+        "too much work reading cross-reference stream bytes"
+    );
+    // The loader replaced read every one.
+    assert!(theirs(&pdf).is_ok());
+}
+
+/// The sections of the PDFs listed in `PDFDIET_PDF_LIST`, read both ways:
+/// `cargo test --release -- --ignored sections_of_real_documents`.
+#[test]
+#[ignore]
+fn sections_of_real_documents_read_as_before() {
+    let list = std::env::var("PDFDIET_PDF_LIST").expect("PDFDIET_PDF_LIST names a file of paths");
+    let (mut documents, mut rows, mut inflated) = (0, 0, 0);
+    let mut differ = Vec::new();
+    for path in std::fs::read_to_string(list).unwrap().lines() {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        // Decryption may change the trailer; that is a later step.
+        if ours(&bytes).is_ok_and(|s| s.trailer.has(b"Encrypt")) {
+            continue;
+        }
+        documents += 1;
+        if let Some(difference) = difference(&bytes) {
+            differ.push(format!("{path}: {difference}"));
+        }
+        if let Ok(sections) = ours(&bytes) {
+            rows = rows.max(sections.spent.0);
+            inflated = inflated.max(sections.spent.1);
+        }
+    }
+    eprintln!("{documents} documents; at most {rows} rows and {inflated} bytes inflated");
+    assert!(
+        differ.is_empty(),
+        "{} differ, first {:?}",
+        differ.len(),
+        &differ[..differ.len().min(10)]
+    );
+}
+
+/// A cross-reference stream object 9 with no rows and this dictionary.
+fn empty_stream(dict: &str, data: &[u8]) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    pdf.extend_from_slice(
+        format!(
+            "9 0 obj\n<< /Type /XRef /Size 0 /W [1 1 1]{dict} /Length {} >>\nstream\n",
+            data.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(data);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    tail(&mut pdf, 9);
+    pdf
+}
+
+fn deflate(data: &[u8]) -> Vec<u8> {
+    let mut stream = lopdf::Stream::new(Dictionary::new(), data.to_vec());
+    stream.compress().unwrap();
+    assert!(stream.dict.has(b"Filter"));
+    stream.content
+}
+
+/// `data` as zlib with stored blocks only, which never fails to apply.
+fn stored_zlib(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = if data.is_empty() {
+        vec![&[][..]]
+    } else {
+        data.chunks(65535).collect()
+    };
+    for (i, block) in blocks.iter().enumerate() {
+        out.push(u8::from(i + 1 == blocks.len()));
+        let len = block.len() as u16;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(block);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    out.extend_from_slice(&(b << 16 | a).to_be_bytes());
+    out
+}
+
+#[test]
+fn filter_chains_read_as_before() {
+    let rows = [1u8, 0, 0].repeat(40);
+    let once = deflate(&rows);
+    let twice = stored_zlib(&once);
+    let huge_rows = " /DecodeParms << /Predictor 12 /Columns 100000000 >>";
+    for (dict, data) in [
+        (" /Filter /FlateDecode", &once[..]),
+        (" /Filter [/FlateDecode /FlateDecode]", &twice[..]),
+        (" /Filter [/FlateDecode]", &once[..]),
+        (" /Filter [/FlateDecode /Nope]", &once[..]),
+        (" /Filter 5", b"\x01\x00\x00"),
+        (" /Filter [/FlateDecode 5]", &once[..]),
+        (" /Filter /ASCII85Decode", b"~>"),
+        (" /Filter /FlateDecode /DecodeParms 3 0 R", &once[..]),
+        (
+            " /Filter /FlateDecode /DecodeParms << /Predictor 1 >>",
+            &once[..],
+        ),
+        (
+            " /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 3 >>",
+            &once[..],
+        ),
+    ] {
+        same(&empty_stream(dict, data));
+    }
+    assert!(
+        theirs(&empty_stream(
+            " /Filter [/FlateDecode /FlateDecode]",
+            &twice
+        ))
+        .is_ok()
+    );
+    // Rows a predictor would need never matter to a filter without one.
+    same(&empty_stream(
+        &format!(" /Filter /ASCII85Decode{huge_rows}"),
+        b"~>",
+    ));
+    same(&empty_stream(
+        &format!(" /Filter /DCTDecode{huge_rows}"),
+        b"xx",
+    ));
+    assert_eq!(
+        ours(&empty_stream(
+            &format!(" /Filter /FlateDecode{huge_rows}"),
+            &once
+        ))
+        .unwrap_err(),
+        "too much work reading cross-reference predictor rows"
+    );
+}
+
+/// Each layer of a chain is charged, not only what the last one leaves:
+/// here a first layer inflates to 100 MB and a second makes nothing of it.
+#[test]
+fn every_layer_of_a_filter_chain_is_charged() {
+    let inner = deflate(&vec![0xFF; 100 << 20]);
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut prev = None;
+    for id in 1..=3 {
+        let at = pdf.len();
+        let prev_entry = prev.map(|p| format!(" /Prev {p}")).unwrap_or_default();
+        pdf.extend_from_slice(
+            format!(
+                "{id} 0 obj\n<< /Type /XRef /Size 0 /W [1 1 1]{prev_entry} /Filter [/FlateDecode /FlateDecode] /Length {} >>\nstream\n",
+                inner.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&inner);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        prev = Some(at);
+    }
+    tail(&mut pdf, prev.unwrap());
+    assert!(theirs(&pdf).is_ok());
+    assert_eq!(
+        ours(&pdf).unwrap_err(),
+        "too much work reading cross-reference stream bytes"
+    );
+}
