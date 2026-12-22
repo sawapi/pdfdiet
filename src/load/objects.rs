@@ -4,9 +4,10 @@
 //!
 //! As in [`super::parse`], the result matches how documents were read
 //! before, which was lax and in places costly:
-//! - Entries are read in object-number order, each at its offset whatever
-//!   its generation, and the first copy of an object wins (with an
-//!   exception after object streams, see [`Admitted`]). A member of an
+//! - Every entry is read at its offset whatever its generation. An object is
+//!   the copy that the entry with its number leads to; a copy that only
+//!   another entry leads to (one left in use at offset 0 leads to the first
+//!   object in the file) counts when there is no other. A member of an
 //!   object stream never replaces an object read at an offset, and is
 //!   kept only if the cross-reference sections place it in that stream (or
 //!   do not place it at all).
@@ -47,101 +48,106 @@ const OBJECT_STREAMS: Limits = Limits {
     rows: "object stream predictor rows",
 };
 
-/// The objects of a document whose sections are `xref`, read from `buf`
-/// (which starts at the document's `%PDF-`) within `budget`, and the bytes
-/// of [`MAX_OBJSTM_BYTES`] they took.
-pub(crate) fn read(
-    buf: &[u8],
-    xref: &Xref,
-    budget: &mut Budget,
-) -> Result<(BTreeMap<ObjectId, Object>, usize), LoadError> {
-    let mut reader = Reader::new(buf, xref, None);
-    let placed: HashMap<u32, u32> = xref
-        .entries
-        .iter()
-        .filter_map(|(&id, entry)| match *entry {
-            XrefEntry::Compressed { container, .. } => Some((id, container)),
-            _ => None,
-        })
-        .collect();
-    let mut objects = BTreeMap::new();
-    let mut admitted = Admitted::default();
-    let mut read_at: HashMap<u32, Option<ObjectId>> = HashMap::new();
-    let mut members = Vec::new();
-    let mut unread = Vec::new();
-    for entry in xref.entries.values() {
-        let XrefEntry::Normal { offset, .. } = *entry else {
-            continue;
-        };
-        if offset as usize > buf.len() {
-            continue;
-        }
-        // Another entry at an offset already read reads the same object
-        // again, which is a repeat unless `admitted` would let it in.
-        match read_at.get(&offset) {
-            Some(None) => continue,
-            Some(&Some(id)) if !admitted.would_admit(id) => {
-                admitted.admit(id);
-                continue;
-            }
-            _ => {}
-        }
-        let found = reader.object(offset as usize, None, budget);
-        reader.check()?;
-        let (id, mut object) = match found {
-            Ok(found) => found,
-            Err(ParseError::Budget) => return Err(LoadError::Budget("objects")),
-            Err(_) => {
-                read_at.insert(offset, None);
-                continue;
-            }
-        };
-        read_at.insert(offset, Some(id));
-        if !admitted.admit(id) {
-            continue;
-        }
-        if let Object::Stream(stream) = &mut object {
-            if stream.dict.has_type(b"ObjStm") {
-                let found = reader.object_stream(stream, budget)?;
-                admitted.listed = listed(stream);
-                let Some(found) = found else {
-                    continue;
-                };
-                for (number, object) in found {
-                    if placed.get(&number).is_none_or(|&c| c == id.0) {
-                        admitted.listed.remove(&number);
-                        members.push(((number, 0), object));
-                    }
-                }
-            } else if stream.content.is_empty() {
-                unread.push(id);
-            }
-        }
-        objects.insert(id, object);
-    }
-    for (id, object) in members {
-        objects.entry(id).or_insert(object);
-    }
-    for id in unread {
-        read_data(buf, &mut objects, id, budget)?;
-    }
-    Ok((objects, MAX_OBJSTM_BYTES - reader.objstm_room))
-}
-
-/// The objects of an encrypted document.
-pub(crate) struct Encrypted {
+/// The objects of a document.
+#[derive(Default)]
+pub(crate) struct Read {
     pub(crate) objects: BTreeMap<ObjectId, Object>,
     /// Bytes of [`MAX_OBJSTM_BYTES`] taken.
     pub(crate) objstm: usize,
-    /// Whether the document was decrypted. If not, `objects` holds at most
-    /// its encryption dictionary.
+    /// An object stream with an object that could not be read, though no
+    /// newer copy of it takes its place.
+    pub(crate) lost: Option<u32>,
+    /// Whether an encrypted document was decrypted. If not, `objects` holds
+    /// at most its encryption dictionary.
     pub(crate) opened: bool,
+}
+
+/// The objects of a document whose sections are `xref`, read from `buf`
+/// (which starts at the document's `%PDF-`) within `budget`.
+pub(crate) fn read(buf: &[u8], xref: &Xref, budget: &mut Budget) -> Result<Read, LoadError> {
+    let mut reader = Reader::new(buf, xref, None);
+    let mut read = Read::default();
+    let mut unread = Vec::new();
+    let mut seen = HashSet::new();
+    let mut offsets = Vec::new();
+    for entry in xref.entries.values() {
+        if let XrefEntry::Normal { offset, .. } = *entry
+            && offset as usize <= buf.len()
+            && seen.insert(offset)
+        {
+            offsets.push(offset);
+        }
+    }
+    // Copies that are not where the entry with their number leads wait for
+    // the second round.
+    let mut strays = Vec::new();
+    for round in 0..2 {
+        let mut members = Vec::new();
+        for offset in std::mem::take(&mut offsets) {
+            let found = reader.object(offset as usize, None, budget);
+            reader.check()?;
+            let (id, mut object) = match found {
+                Ok(found) => found,
+                Err(ParseError::Budget) => return Err(LoadError::Budget("objects")),
+                Err(_) => continue,
+            };
+            if read.objects.contains_key(&id) {
+                continue;
+            }
+            let elsewhere = match xref.get(id.0) {
+                Some(&XrefEntry::Normal { offset: own, .. }) => own != offset,
+                Some(XrefEntry::Compressed { .. }) => true,
+                _ => false,
+            };
+            if round == 0 && elsewhere {
+                strays.push((id, offset));
+                continue;
+            }
+            if let Object::Stream(stream) = &mut object {
+                if stream.dict.has_type(b"ObjStm") {
+                    let Some(found) = reader.object_stream(stream, budget)? else {
+                        read.lost.get_or_insert(id.0);
+                        continue;
+                    };
+                    for number in found.failed {
+                        let current = match xref.get(number) {
+                            Some(XrefEntry::Compressed { container, .. }) => *container == id.0,
+                            entry => entry.is_none(),
+                        };
+                        if current {
+                            read.lost.get_or_insert(id.0);
+                        }
+                    }
+                    members.extend(found.objects.into_iter().filter(|(number, _)| {
+                        match xref.get(*number) {
+                            Some(XrefEntry::Compressed { container, .. }) => *container == id.0,
+                            _ => true,
+                        }
+                    }));
+                } else if stream.content.is_empty() {
+                    unread.push(id);
+                }
+            }
+            read.objects.insert(id, object);
+        }
+        for (number, object) in members {
+            read.objects.entry((number, 0)).or_insert(object);
+        }
+        strays.retain(|(id, _)| !read.objects.contains_key(id));
+        offsets = strays.iter().map(|&(_, offset)| offset).collect();
+    }
+    for id in unread {
+        read_data(buf, &mut read.objects, id, budget)?;
+    }
+    read.objstm = MAX_OBJSTM_BYTES - reader.objstm_room;
+    Ok(read)
 }
 
 /// [`read`] for a document whose `trailer` has an `/Encrypt`.
 ///
 /// Encrypted documents were read by other rules, kept here: of several
-/// copies of an object the last one wins, going by the headers alone; an
+/// copies of an object that entries with other numbers lead to the last one
+/// counts, going by the headers alone; an
 /// object with a comment in its header is not read; an object stream is
 /// read only for the numbers that entries place in it, and its members
 /// replace objects read at offsets; a `/Length` that does not resolve leaves
@@ -155,8 +161,10 @@ pub(crate) fn read_encrypted(
     xref: &Xref,
     trailer: &Dictionary,
     budget: &mut Budget,
-) -> Result<Encrypted, LoadError> {
+) -> Result<Read, LoadError> {
     let mut offsets = BTreeMap::new();
+    // Objects found where the entry with their number leads.
+    let mut own = HashSet::new();
     // Numbers wanted from each object stream.
     let mut wanted: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut parser = Parser::new(buf, *budget);
@@ -165,7 +173,12 @@ pub(crate) fn read_encrypted(
             XrefEntry::Normal { offset, .. } if offset as usize <= buf.len() => {
                 match parser.header(offset as usize) {
                     Ok(Some(id)) => {
-                        offsets.insert(id, offset as usize);
+                        if id.0 == number {
+                            own.insert(id);
+                        }
+                        if id.0 == number || !own.contains(&id) {
+                            offsets.insert(id, offset as usize);
+                        }
                     }
                     Ok(None) => {}
                     Err(_) => return Err(LoadError::Budget("objects")),
@@ -179,11 +192,7 @@ pub(crate) fn read_encrypted(
     }
     *budget = parser.budget();
 
-    let mut read = Encrypted {
-        objects: BTreeMap::new(),
-        objstm: 0,
-        opened: false,
-    };
+    let mut read = Read::default();
     let Ok(encrypt_id) = trailer.get(b"Encrypt").and_then(Object::as_reference) else {
         return Ok(read);
     };
@@ -245,15 +254,21 @@ pub(crate) fn read_encrypted(
         };
         // One that does not inflate stays as it is.
         let mut inflated = stream.clone();
-        if !reader.inflate(&mut inflated)? {
-            continue;
+        let mut members = HashMap::new();
+        if reader.inflate(&mut inflated)? {
+            if let Some(found) = reader.members(&inflated, budget)? {
+                members.extend(found.objects);
+            }
+            *stream = inflated;
         }
-        let members = reader.members(&inflated, budget)?;
-        *stream = inflated;
-        let mut members: HashMap<u32, Object> = members.into_iter().flatten().collect();
         for number in numbers {
-            if let Some(object) = members.remove(&number) {
-                objects.insert((number, 0), object);
+            match members.remove(&number) {
+                Some(object) => {
+                    objects.insert((number, 0), object);
+                }
+                None => {
+                    read.lost.get_or_insert(container);
+                }
             }
         }
     }
@@ -269,55 +284,6 @@ pub(crate) fn read_encrypted(
     objects.remove(&encrypt_id);
     read.objstm = MAX_OBJSTM_BYTES - reader.objstm_room;
     Ok(read)
-}
-
-/// Which objects read at offsets are kept, as the reading replaced
-/// decided: the first copy of each, except that the object read right
-/// after an object stream (or after one so let in) is let in whenever the
-/// stream listed its number and no member took it, and is then not
-/// remembered as read.
-#[derive(Default)]
-struct Admitted {
-    seen: HashSet<ObjectId>,
-    /// Numbers the last object stream listed that no member took.
-    listed: HashSet<u32>,
-}
-
-impl Admitted {
-    fn would_admit(&self, id: ObjectId) -> bool {
-        (id.1 == 0 && self.listed.contains(&id.0)) || !self.seen.contains(&id)
-    }
-
-    fn admit(&mut self, id: ObjectId) -> bool {
-        if id.1 == 0 && self.listed.remove(&id.0) {
-            return true;
-        }
-        self.listed.clear();
-        self.seen.insert(id)
-    }
-}
-
-/// The numbers an inflated object stream's index lists with an offset.
-fn listed(stream: &Stream) -> HashSet<u32> {
-    let Some(index) = stream
-        .dict
-        .get(b"First")
-        .and_then(Object::as_i64)
-        .ok()
-        .and_then(|first| usize::try_from(first).ok())
-        .and_then(|first| stream.content.get(..first))
-        .and_then(|index| std::str::from_utf8(index).ok())
-    else {
-        return HashSet::new();
-    };
-    let mut listed = HashSet::new();
-    let mut numbers = index.split_whitespace().map(|n| n.parse::<u32>().ok());
-    while let (Some(number), Some(offset)) = (numbers.next(), numbers.next()) {
-        if let (Some(number), Some(_)) = (number, offset) {
-            listed.insert(number);
-        }
-    }
-    listed
 }
 
 /// Read the data of the stream `id` from where it starts, now that the
@@ -363,6 +329,15 @@ fn read_data(
         stream.set_content(buf[start..end].to_vec());
     }
     Ok(())
+}
+
+/// What an object stream holds.
+struct Members {
+    /// In the order its index lists them, a later one replacing an earlier
+    /// one with the same number.
+    objects: Vec<(u32, Object)>,
+    /// Numbers listed with something that is not an object.
+    failed: Vec<u32>,
 }
 
 struct Reader<'a> {
@@ -500,6 +475,7 @@ impl<'a> Reader<'a> {
         match self.object_stream(&mut stream, budget) {
             Ok(members) => Some(
                 members?
+                    .objects
                     .into_iter()
                     .filter_map(|(number, object)| Some((number, object.as_i64().ok()?)))
                     .collect(),
@@ -511,14 +487,13 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Inflate an object stream in place and read its members, in the
-    /// order its index lists them (a later one replacing an earlier one
-    /// with the same number); None if it cannot be read.
+    /// Inflate an object stream in place and read its members; None if it
+    /// cannot be read.
     fn object_stream(
         &mut self,
         stream: &mut Stream,
         budget: &mut Budget,
-    ) -> Result<Option<Vec<(u32, Object)>>, LoadError> {
+    ) -> Result<Option<Members>, LoadError> {
         if self.inflate(stream)? {
             self.members(stream, budget)
         } else {
@@ -551,14 +526,13 @@ impl<'a> Reader<'a> {
 
     /// The members of an inflated object stream, as [`Self::object_stream`]
     /// gives them.
-    fn members(
-        &self,
-        stream: &Stream,
-        budget: &mut Budget,
-    ) -> Result<Option<Vec<(u32, Object)>>, LoadError> {
+    fn members(&self, stream: &Stream, budget: &mut Budget) -> Result<Option<Members>, LoadError> {
         let content = &stream.content;
         if content.is_empty() {
-            return Ok(Some(Vec::new()));
+            return Ok(Some(Members {
+                objects: Vec::new(),
+                failed: Vec::new(),
+            }));
         }
         let Some(first) = stream
             .dict
@@ -578,8 +552,10 @@ impl<'a> Reader<'a> {
         if stream.dict.get(b"N").and_then(Object::as_i64).is_err() {
             return Ok(None);
         }
+        let last = content.trim_ascii_end().len();
         let mut parser = Parser::new(content, *budget);
         let mut members = Vec::new();
+        let mut failed = Vec::new();
         let mut numbers = index.split_whitespace().map(|n| n.parse::<u32>().ok());
         while let (Some(number), Some(offset)) = (numbers.next(), numbers.next()) {
             let (Some(number), Some(offset)) = (number, offset) else {
@@ -593,7 +569,10 @@ impl<'a> Reader<'a> {
             match parser.member(at) {
                 Ok(object) => members.push((number, object)),
                 Err(ParseError::Budget) => return Err(LoadError::Budget("objects")),
-                Err(_) => {}
+                // Nothing but whitespace, which `last` is the end of, is no
+                // object that could be lost.
+                Err(_) if at >= last => {}
+                Err(_) => failed.push(number),
             }
         }
         *budget = parser.budget();
@@ -607,7 +586,10 @@ impl<'a> Reader<'a> {
             i += 1;
             last[number] == i - 1
         });
-        Ok(Some(members))
+        Ok(Some(Members {
+            objects: members,
+            failed,
+        }))
     }
 }
 

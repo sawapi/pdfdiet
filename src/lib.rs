@@ -300,12 +300,12 @@ pub fn compress_bytes(
     input: &[u8],
     opts: &CompressOptions,
 ) -> Result<(Vec<u8>, CompressStats), Error> {
-    let mut doc = load::load(input).map_err(load_error)?;
+    let load::Loaded { mut doc, lost, .. } = load::load(input).map_err(load_error)?;
     // Before looking for lost objects: none of its objects were read.
-    if doc.is_encrypted() {
+    if load::is_closed(&doc) {
         return Err(Refusal::Encrypted.into());
     }
-    check_object_streams(&doc).map_err(pdf_error)?;
+    check_object_streams(&doc, lost).map_err(pdf_error)?;
     let stats = compress_document(&mut doc, opts)?;
     let mut out = Vec::new();
     doc.save_with_options(&mut out, compact_save_options())
@@ -327,7 +327,7 @@ fn compact_save_options() -> lopdf::SaveOptions {
 
 /// List the images embedded in a PDF byte buffer.
 pub fn inspect_bytes(input: &[u8]) -> Result<Vec<ImageInfo>, Error> {
-    let doc = load::load(input).map_err(load_error)?;
+    let doc = load::load(input).map_err(load_error)?.doc;
     Ok(collect_images(&doc))
 }
 
@@ -888,7 +888,7 @@ fn check_document(doc: &Document, opts: &CompressOptions) -> Result<(), Refusal>
     // /Encrypt still present in the trailer means the loader could not
     // decrypt (a user password is required): the objects are unreadable
     // stubs, and writing them out would produce a broken file that opens.
-    if doc.is_encrypted() {
+    if load::is_closed(doc) {
         return Err(Refusal::Encrypted);
     }
     if doc.get_pages().is_empty() {
@@ -906,11 +906,11 @@ fn check_document(doc: &Document, opts: &CompressOptions) -> Result<(), Refusal>
     Ok(())
 }
 
-/// The loader drops an object stream it cannot read together with every
-/// object inside it, without an error. The output would then lose those
+/// The loader drops what it cannot read of an object stream without an
+/// error, but says in `lost` where that was. The output would then lose those
 /// objects, and a signature stored there would go unnoticed, so such a
 /// document is not processed.
-fn check_object_streams(doc: &Document) -> Result<(), lopdf::Error> {
+fn check_object_streams(doc: &Document, lost_in: Option<u32>) -> Result<(), lopdf::Error> {
     let mut lost = std::collections::BTreeMap::<u32, usize>::new();
     for (&id, entry) in &doc.reference_table.entries {
         if let lopdf::xref::XrefEntry::Compressed { container, .. } = *entry
@@ -920,7 +920,12 @@ fn check_object_streams(doc: &Document) -> Result<(), lopdf::Error> {
         }
     }
     match lost.iter().next() {
-        None => Ok(()),
+        None => match lost_in {
+            None => Ok(()),
+            Some(container) => Err(lopdf::Error::InvalidObjectStream(format!(
+                "object stream {container} could not be read in full"
+            ))),
+        },
         Some((container, count)) => Err(lopdf::Error::InvalidObjectStream(format!(
             "object stream {container} could not be read ({count} objects in it, {} in all, would be lost)",
             lost.values().sum::<usize>(),
@@ -1134,7 +1139,7 @@ mod signature_tests {
     #[test]
     fn unreadable_object_streams_are_refused() {
         let mut doc = doc_with_catalog(|_, _| {});
-        assert!(check_object_streams(&doc).is_ok());
+        assert!(check_object_streams(&doc, None).is_ok());
         // The xref says object 50 lives in object stream 40, but the loader
         // could not produce it.
         doc.reference_table.entries.insert(
@@ -1144,8 +1149,11 @@ mod signature_tests {
                 index: 0,
             },
         );
-        let err = check_object_streams(&doc).unwrap_err().to_string();
+        let err = check_object_streams(&doc, None).unwrap_err().to_string();
         assert!(err.contains("object stream 40"), "{err}");
+        doc.reference_table.entries.clear();
+        let err = check_object_streams(&doc, Some(7)).unwrap_err().to_string();
+        assert!(err.contains("object stream 7"), "{err}");
     }
 
     #[test]

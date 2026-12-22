@@ -369,6 +369,7 @@ impl Decryptor {
         }
         self.dictionary(&mut stream.dict, &mut ciphers);
         if stream.dict.has_type(b"Metadata") && !self.encrypt_metadata {
+            remove_crypt_filter(&mut stream.dict);
             return true;
         }
         let Some(method) = self.stream_method(stream, &|id| lookup(id)) else {
@@ -378,6 +379,7 @@ impl Decryptor {
         let decrypted = ciphers.get(method).apply(&mut content);
         if decrypted {
             stream.set_content(content);
+            remove_crypt_filter(&mut stream.dict);
         } else {
             stream.content = content;
         }
@@ -452,6 +454,42 @@ impl Decryptor {
         };
         name.and_then(|name| self.filters.get(name).copied())
             .unwrap_or(Some(Method::Identity))
+    }
+}
+
+/// Take `/Crypt` out of a decrypted stream's filters, with its parameters:
+/// readers may not know what it means without `/Encrypt`, and then do not
+/// show the stream. One written through a reference stays, since others may
+/// share the object.
+fn remove_crypt_filter(dict: &mut Dictionary) {
+    let is_crypt = |object: &Object| matches!(object, Object::Name(name) if name == b"Crypt");
+    let (place, others) = match dict.get(b"Filter") {
+        Ok(Object::Array(filters)) => (filters.iter().position(is_crypt), filters.len() - 1),
+        Ok(filter) => (is_crypt(filter).then_some(0), 0),
+        Err(_) => return,
+    };
+    let Some(place) = place else {
+        return;
+    };
+    if others == 0 {
+        dict.remove(b"Filter");
+        dict.remove(b"DecodeParms");
+        return;
+    }
+    match dict.get_mut(b"DecodeParms") {
+        Ok(Object::Array(params)) if place < params.len() => {
+            params.remove(place);
+        }
+        // A list for all filters that is not here to take one from.
+        Ok(Object::Reference(_)) => return,
+        // The one dictionary is what /Crypt read.
+        Ok(Object::Dictionary(_)) => {
+            dict.remove(b"DecodeParms");
+        }
+        _ => {}
+    }
+    if let Ok(Object::Array(filters)) = dict.get_mut(b"Filter") {
+        filters.remove(place);
     }
 }
 

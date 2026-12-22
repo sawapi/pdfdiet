@@ -4,8 +4,7 @@ use std::sync::Arc;
 use lopdf::encryption::crypt_filters::*;
 use lopdf::{Dictionary, Document, EncryptionState, EncryptionVersion, Object, Permissions};
 
-use crate::load::objects::tests::{Pdf, difference};
-use crate::load::{load, load_spending};
+use crate::load::objects::tests::{Pdf, difference, load, load_spending};
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -234,6 +233,8 @@ fn same_objects(encrypted: &[u8], plain: &[u8]) {
                 if let Object::Stream(stream) = &mut object {
                     let content = std::mem::take(&mut stream.content);
                     stream.set_content(content);
+                    // Taken out as it is decrypted.
+                    super::remove_crypt_filter(&mut stream.dict);
                 }
                 (id, object)
             })
@@ -468,14 +469,19 @@ fn broken_references_to_the_dictionary_read_as_before() {
 fn copies_and_headers_read_as_before() {
     let scheme = Scheme::rc4(128);
     let mut w = Writer::new(Some(&scheme));
-    // The last copy wins, even one that does not parse.
+    // The last copy wins, even one that does not parse, among those that
+    // only entries with other numbers lead to.
     let texts = [b"first", b"later"].map(|text| w.text(1, text));
     let first = w.pdf.object(1, texts[0].as_bytes());
-    w.pdf.object(1, texts[1].as_bytes());
-    w.pdf.entries.insert(5, (1, first, 0));
-    w.pdf.object(2, b"5");
+    let later = w.pdf.object(1, texts[1].as_bytes());
+    w.pdf.entries.remove(&1);
+    w.pdf.entries.insert(5, (1, later, 0));
+    w.pdf.entries.insert(6, (1, first, 0));
+    let good = w.pdf.object(2, b"5");
     let broken = w.pdf.object(2, b")");
-    w.pdf.entries.insert(6, (1, broken, 0));
+    w.pdf.entries.remove(&2);
+    w.pdf.entries.insert(16, (1, good, 0));
+    w.pdf.entries.insert(17, (1, broken, 0));
     // A comment before the header, as when an entry points at the start of
     // the file.
     w.pdf.entries.insert(7, (1, 0, 0));
@@ -801,6 +807,66 @@ fn encrypted_documents_spend_what_they_scan_and_inflate() {
     assert!(err.contains("object stream bytes"), "{err}");
 }
 
+#[test]
+fn an_old_copy_does_not_replace_an_encrypted_object() {
+    let scheme = Scheme::rc4(128);
+    let mut w = Writer::new(Some(&scheme));
+    let texts = [b"old", b"new"].map(|text| w.text(4, text));
+    let old = w.pdf.object(4, texts[0].as_bytes());
+    w.pdf.object(4, texts[1].as_bytes());
+    w.pdf.entries.insert(3, (1, old, 0));
+    w.pdf.entries.insert(5, (1, old, 0));
+    let doc = load(&w.pdf.finish()).unwrap();
+    assert_eq!(doc.objects[&(4, 0)].as_str().unwrap(), b"new");
+}
+
+#[test]
+fn crypt_filters_are_taken_out() {
+    // Before and after, as filters and their parameters.
+    let cases = [
+        ("/Crypt", "", "", ""),
+        ("[/Crypt]", "<< /Name /StdCF >>", "", ""),
+        ("[/Crypt /FlateDecode]", "", "[/FlateDecode]", ""),
+        (
+            "[/Crypt /FlateDecode]",
+            "[<< /Name /StdCF >> << /Predictor 1 >>]",
+            "[/FlateDecode]",
+            "[<< /Predictor 1 >>]",
+        ),
+        (
+            "[/Crypt /FlateDecode]",
+            "<< /Name /StdCF >>",
+            "[/FlateDecode]",
+            "",
+        ),
+        (
+            "[/FlateDecode]",
+            "<< /A 1 >>",
+            "[/FlateDecode]",
+            "<< /A 1 >>",
+        ),
+        ("[]", "", "[]", ""),
+    ];
+    let dictionary = |filter: &str, params: &str| {
+        let mut pdf = Pdf::new();
+        let entry = |key: &str, value: &str| match value {
+            "" => String::new(),
+            value => format!("/{key} {value} "),
+        };
+        let (filter, params) = (entry("Filter", filter), entry("DecodeParms", params));
+        pdf.object(1, format!("<< {filter}{params}>>").as_bytes());
+        load(&pdf.finish()).unwrap().objects[&(1, 0)]
+            .as_dict()
+            .unwrap()
+            .clone()
+    };
+    for (filter, params, filter_after, params_after) in cases {
+        let mut dict = dictionary(filter, params);
+        super::remove_crypt_filter(&mut dict);
+        assert_eq!(dict, dictionary(filter_after, params_after), "{filter}");
+    }
+}
+
 /// A document of one page showing a black and white image, its palette a
 /// string, with the page tree in an object stream.
 fn page_with_a_palette(scheme: &Scheme) -> Vec<u8> {
@@ -841,6 +907,15 @@ fn protected_documents_compress_or_are_refused() {
     // One that needs a password says so, not that objects were lost.
     let closed = compress_bytes(&page_with_a_palette(&aes("user")), &options());
     assert!(matches!(closed, Err(Error::Refused(Refusal::Encrypted))));
+
+    // Nor one whose encryption dictionary cannot be found.
+    for encrypt in ["/Encrypt 99 0 R", "/Encrypt << /V 9 >>"] {
+        let mut w = Writer::new(Some(&aes("")));
+        w.pdf.object(1, b"<< /Type /Catalog >>");
+        w.pdf.trailer = format!("{encrypt} /Root 1 0 R");
+        let closed = compress_bytes(&w.pdf.finish(), &options());
+        assert!(matches!(closed, Err(Error::Refused(Refusal::Encrypted))));
+    }
 
     let pdf = page_with_a_palette(&aes(""));
     let protected = compress_bytes(&pdf, &options());
