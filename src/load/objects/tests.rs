@@ -3,12 +3,21 @@ use std::collections::BTreeMap;
 use lopdf::Object;
 
 use crate::load::crypt::tests::Scheme;
-use crate::load::{load, load_spending};
+use crate::load::{LoadError, Spent};
+
+/// The document in `pdf`, for tests that do not ask what it took.
+pub(in crate::load) fn load(pdf: &[u8]) -> Result<lopdf::Document, LoadError> {
+    crate::load::load(pdf).map(|loaded| loaded.doc)
+}
+
+pub(in crate::load) fn load_spending(pdf: &[u8]) -> Result<(lopdf::Document, Spent), LoadError> {
+    crate::load::load(pdf).map(|loaded| (loaded.doc, loaded.spent))
+}
 
 /// Where our reading of `pdf` differs from the reading it replaces, if it
 /// does. A document that reading refused is not compared.
 pub(in crate::load) fn difference(pdf: &[u8]) -> Option<String> {
-    let theirs = crate::objstm::load(pdf);
+    let theirs = crate::load::before::load(pdf);
     if let Ok((_, Some(_))) = theirs {
         return None;
     }
@@ -354,7 +363,7 @@ fn referenced_lengths_read_as_before() {
 
 #[test]
 fn a_length_in_its_own_object_stream_does_not_recurse() {
-    // The loader being replaced recursed here until the stack ran out.
+    // The loader replaced recursed here until the stack ran out.
     let mut pdf = Pdf::new();
     let (first, data) = object_stream_data(&[(6, "40")]);
     pdf.stream(
@@ -481,6 +490,83 @@ fn a_long_chain_of_filters_is_cheap_or_refused() {
         err.to_string(),
         "too much work reading object stream predictor rows"
     );
+}
+
+#[test]
+fn the_copy_its_own_entry_leads_to_counts() {
+    // An update replaced object 4, and the entry for object 0, wrongly in
+    // use, leads to the first object in the file: the old one.
+    let text = |doc: &lopdf::Document, n| doc.objects[&(n, 0)].as_str().unwrap().to_vec();
+    let mut pdf = Pdf::new();
+    pdf.object(4, b"(old)");
+    pdf.object(4, b"(new)");
+    pdf.entries.insert(0, (1, 0, 0));
+    assert_eq!(text(&load(&pdf.finish()).unwrap(), 4), b"new");
+    // The same with the new one in an object stream.
+    let mut pdf = Pdf::new();
+    pdf.object(4, b"(old)");
+    pdf.object_stream(9, &[(4, "(new)")], false);
+    pdf.entries.insert(0, (1, 0, 0));
+    assert_eq!(text(&load(&pdf.finish()).unwrap(), 4), b"new");
+    // One that only another entry leads to is better than none.
+    let mut pdf = Pdf::new();
+    let at = pdf.object(4, b"(only)");
+    pdf.entries.insert(4, (1, 1 << 30, 0));
+    pdf.entries.insert(5, (1, at, 0));
+    assert_eq!(text(&load(&pdf.finish()).unwrap(), 4), b"only");
+}
+
+#[test]
+fn objects_lost_in_object_streams_are_reported() {
+    let lost = |members: &[(u32, &str)], change: &dyn Fn(&mut Pdf)| {
+        let mut pdf = Pdf::new();
+        pdf.object(1, b"(old)");
+        pdf.object_stream(9, members, false);
+        change(&mut pdf);
+        crate::load::load(&pdf.finish()).unwrap().lost
+    };
+    assert_eq!(lost(&[(2, "(two)"), (3, "3")], &|_| {}), None);
+    // One that does not parse and that no entry lists.
+    let unlisted = |pdf: &mut Pdf| {
+        pdf.entries.remove(&3);
+    };
+    assert_eq!(lost(&[(2, "(two)"), (3, ")")], &unlisted), Some(9));
+    // One that an old copy would stand in for.
+    let masked = |pdf: &mut Pdf| {
+        let old = pdf.bytes.windows(7).position(|w| w == b"1 0 obj").unwrap();
+        pdf.entries.insert(5, (1, old as u32, 0));
+    };
+    assert_eq!(lost(&[(1, ")")], &masked), Some(9));
+    // One that an update replaced, or that is no object at all.
+    let updated = |pdf: &mut Pdf| {
+        pdf.object(2, b"(new)");
+    };
+    assert_eq!(lost(&[(2, ")")], &updated), None);
+    assert_eq!(lost(&[(2, "(two)"), (3, " ")], &unlisted), None);
+}
+
+#[test]
+fn huge_object_numbers_are_refused() {
+    let mut pdf = Pdf::new();
+    pdf.object(1, b"(one)");
+    let mut bytes = pdf.bytes;
+    let at = bytes.len();
+    bytes.extend(b"xref\n0 1\n0000000000 65535 f \n4294967293 1\n0000000009 00000 n \n");
+    bytes.extend(b"trailer\n<< /Size 4294967294 >>\nstartxref\n");
+    bytes.extend(format!("{at}\n%%EOF\n").bytes());
+    let err = load(&bytes).unwrap_err().to_string();
+    assert_eq!(err, "too much work reading object numbers");
+}
+
+#[test]
+fn large_documents_may_take_more() {
+    let small = crate::load::allowance(1000);
+    let large = crate::load::allowance(3 << 30);
+    // A small file may not hold values by the gigabyte.
+    assert!(small.values < 3_001_000 && small.bytes < 257 << 20);
+    // A large one may be all stream data, or all small objects.
+    assert!(large.bytes > 6 << 30 && large.scanned > 12 << 30);
+    assert!(large.values > 700_000_000);
 }
 
 #[test]
@@ -655,12 +741,15 @@ fn random_document(rng: &mut Rng, scheme: Option<Scheme>) -> Vec<u8> {
 fn random_documents_read_as_before() {
     let mut rng = Rng(0x05ee_d0b1_ec75);
     let (mut compared, mut with_members) = (0, 0);
-    for case in 0..30_000 {
+    for case in 0..40_000 {
         let pdf = random_document(&mut rng, None);
-        // The loader being replaced recursed without end on a length that
+        // The loader replaced recursed without end on a length that
         // leads back into its own object stream, and refused some object
         // streams that it would have read.
-        if lopdf_would_recurse(&pdf) || matches!(crate::objstm::load(&pdf), Ok((_, Some(_)))) {
+        if lopdf_would_recurse(&pdf)
+            || has_strays(&pdf)
+            || matches!(crate::load::before::load(&pdf), Ok((_, Some(_))))
+        {
             continue;
         }
         compared += 1;
@@ -691,7 +780,10 @@ fn random_encrypted_documents_read_as_before() {
         let pdf = random_document(&mut rng, Some(schemes[case % 2].clone()));
         // An object ended at the first `endobj`, even in a string.
         let open_string = b"obj\n(\nendobj";
-        if lopdf_would_recurse(&pdf) || pdf.windows(12).any(|w| w == open_string) {
+        if lopdf_would_recurse(&pdf)
+            || has_strays(&pdf)
+            || pdf.windows(12).any(|w| w == open_string)
+        {
             continue;
         }
         let doc = load(&pdf).unwrap();
@@ -725,6 +817,29 @@ fn random_encrypted_documents_read_as_before() {
         compared > 14_000 && with_members > 3_500,
         "{compared} {with_members}"
     );
+}
+
+/// Whether an entry leads to a copy of an object that has another entry of
+/// its own. Which copy counted used to depend on their numbers.
+fn has_strays(pdf: &[u8]) -> bool {
+    use lopdf::xref::XrefEntry;
+    let Ok(doc) = load(pdf) else { return false };
+    let xref = &doc.reference_table;
+    xref.entries.iter().any(|(&n, entry)| {
+        let XrefEntry::Normal { offset, .. } = *entry else {
+            return false;
+        };
+        let rest = pdf.get(offset as usize..).unwrap_or_default();
+        let digits = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+        let Ok(number) = String::from_utf8_lossy(&rest[..digits]).parse::<u32>() else {
+            return false;
+        };
+        number != n
+            && match xref.get(number) {
+                Some(&XrefEntry::Normal { offset: own, .. }) => own != offset,
+                entry => matches!(entry, Some(XrefEntry::Compressed { .. })),
+            }
+    })
 }
 
 /// Whether resolving lengths would go round forever in the loader being

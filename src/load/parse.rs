@@ -6,7 +6,7 @@
 //! reach `endstream` is read as its dictionary alone, nesting deeper than
 //! [`MAX_NESTING`] fails the whole object (an empty array at the limit
 //! included, an empty dictionary not), and a string may nest [`MAX_BRACKET`]
-//! parentheses. Output then stays identical when the loader is swapped.
+//! parentheses. So output stays what it was.
 //!
 //! What differs is that a parse spends a [`Budget`]: every value, every
 //! byte copied out of the input and every byte looked at is counted, and a

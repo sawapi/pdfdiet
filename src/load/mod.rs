@@ -1,7 +1,9 @@
-//! Reading a document, in place of the loader it is replacing. Until that
-//! switch, only the tests use it.
-#![cfg_attr(not(test), allow(dead_code))]
+//! Reading a document from untrusted bytes, within bounds on the work it may
+//! take. What is read, from broken documents too, is what lopdf's loader read
+//! up to version 0.5.2, but for the differences each module lists.
 
+#[cfg(test)]
+pub(crate) mod before;
 pub(crate) mod crypt;
 pub(crate) mod objects;
 pub(crate) mod parse;
@@ -15,8 +17,7 @@ use parse::{Budget, Parser};
 
 use crate::limits::{MAX_INFLATE, predictor_row};
 
-/// Why a document cannot be read. Messages match those of the loader
-/// being replaced, so errors read the same after the switch.
+/// Why a document cannot be read. Messages match those lopdf's loader gave.
 #[derive(Debug)]
 pub(crate) enum LoadError {
     Header,
@@ -55,20 +56,30 @@ impl fmt::Display for LoadError {
     }
 }
 
-/// Values one document's parses may build, dictionary keys included. A
-/// value held costs up to ~380 bytes, so this is about 3 GB at most. Of
-/// 2,328 documents read, the most took 1.21M (a generated test file); the
-/// most of those found in the wild took 184K.
-pub(crate) const MAX_VALUES: u64 = 8_000_000;
-/// Bytes one document's parses may copy into strings, names and streams.
-/// Stream data is most of it, so a document takes about its own size: the
-/// most of 2,328 documents took 40.8 MB.
-pub(crate) const MAX_BYTES: u64 = 1 << 30;
-/// Bytes one document's parses may look at, matching or not. A parse looks
-/// over a stream's data to find its end, so a document takes about its own
-/// size here too (the most of 2,328 documents took 41.0 MB), and this
-/// allows twice [`MAX_BYTES`].
-pub(crate) const MAX_SCANNED: u64 = 2 << 30;
+/// What reading a document of `size` bytes may take: a fixed allowance for
+/// what small files can hold deflated, and as much again as the size can
+/// honestly account for, so that no document is refused for being large.
+///
+/// - Values built, dictionary keys included. A value held costs up to ~380
+///   bytes, and as much again while the output is written, so the allowance
+///   is about 1.5 GB at most. Of 2,311 documents read, the most took 1.21M (a
+///   generated test file); the most of those found in the wild took 184K.
+/// - Bytes copied into strings, names and streams. Stream data is most of
+///   it, so a document takes about its own size: the most was 40.8 MB.
+/// - Bytes looked at, matching or not. A parse looks over a stream's data to
+///   find its end, so this is about the document's size too: 41.0 MB.
+fn allowance(size: usize) -> Budget {
+    let size = size as u64;
+    Budget {
+        values: 3_000_000 + size / 4,
+        bytes: (256 << 20) + 2 * size,
+        scanned: (256 << 20) + 4 * size,
+    }
+}
+
+/// The largest object number read. PDF readers need not take any above
+/// 8,388,607, and writing takes time for every number up to the largest.
+const MAX_NUMBER: u32 = 100_000_000;
 
 /// Read a document from untrusted bytes.
 ///
@@ -76,44 +87,27 @@ pub(crate) const MAX_SCANNED: u64 = 2 << 30;
 /// it has an `encryption_state` (which only says so, and holds nothing) and
 /// no `/Encrypt`. One that does not open keeps its `/Encrypt`, and that
 /// dictionary is the only object read, if it could be.
-pub(crate) fn load(input: &[u8]) -> Result<Document, LoadError> {
-    load_spending(input).map(|(doc, _)| doc)
-}
-
-/// What reading one document took.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Spent {
-    /// Of [`MAX_VALUES`].
-    pub(crate) values: u64,
-    /// Of [`MAX_BYTES`].
-    pub(crate) bytes: u64,
-    /// Of [`MAX_SCANNED`].
-    pub(crate) scanned: u64,
-    /// Of [`objects::MAX_OBJSTM_BYTES`].
-    pub(crate) objstm: usize,
-}
-
-/// [`load`], also saying what it took.
-pub(crate) fn load_spending(input: &[u8]) -> Result<(Document, Spent), LoadError> {
+pub(crate) fn load(input: &[u8]) -> Result<Loaded, LoadError> {
     let buf = &input[xref::document_start(input)..];
-    let mut parser = Parser::new(
-        buf,
-        Budget {
-            values: MAX_VALUES,
-            bytes: MAX_BYTES,
-            scanned: MAX_SCANNED,
-        },
-    );
+    let allowed = allowance(input.len());
+    let mut parser = Parser::new(buf, allowed);
     let mut sections = xref::read(input, &mut parser)?;
+    if sections.xref.size - 1 > MAX_NUMBER {
+        return Err(LoadError::Budget("object numbers"));
+    }
     let mut budget = parser.budget();
     let mut encryption_state = None;
-    let (objects, objstm) = if sections.trailer.get(b"Encrypt").is_ok() {
+    // An entry that is null is as good as none.
+    if let Ok(Object::Null) = sections.trailer.get(b"Encrypt") {
+        sections.trailer.remove(b"Encrypt");
+    }
+    let read = if sections.trailer.get(b"Encrypt").is_ok() {
         let read = objects::read_encrypted(buf, &sections.xref, &sections.trailer, &mut budget)?;
         if read.opened {
             encryption_state = Some(EncryptionState::default());
             sections.trailer.remove(b"Encrypt");
         }
-        (read.objects, read.objstm)
+        read
     } else {
         objects::read(buf, &sections.xref, &mut budget)?
     };
@@ -126,15 +120,45 @@ pub(crate) fn load_spending(input: &[u8]) -> Result<(Document, Spent), LoadError
     doc.max_id = sections.xref.size - 1;
     doc.trailer = sections.trailer;
     doc.reference_table = sections.xref;
-    doc.objects = objects;
+    doc.objects = read.objects;
     doc.encryption_state = encryption_state;
-    let spent = Spent {
-        values: MAX_VALUES - budget.values,
-        bytes: MAX_BYTES - budget.bytes,
-        scanned: MAX_SCANNED - budget.scanned,
-        objstm,
-    };
-    Ok((doc, spent))
+    Ok(Loaded {
+        doc,
+        lost: read.lost,
+        spent: Spent {
+            values: allowed.values - budget.values,
+            bytes: allowed.bytes - budget.bytes,
+            scanned: allowed.scanned - budget.scanned,
+            objstm: read.objstm,
+        },
+    })
+}
+
+/// Whether `doc` is encrypted and was not decrypted. Its `/Encrypt` need not
+/// lead to a dictionary.
+pub(crate) fn is_closed(doc: &Document) -> bool {
+    doc.trailer.get(b"Encrypt").is_ok()
+}
+
+/// A document read by [`load`].
+#[derive(Debug)]
+pub(crate) struct Loaded {
+    pub(crate) doc: Document,
+    /// An object stream not read in full, see [`objects::Read::lost`].
+    pub(crate) lost: Option<u32>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) spent: Spent,
+}
+
+/// What reading one document took: values, bytes copied and bytes looked
+/// at of its [`allowance`], and bytes of [`objects::MAX_OBJSTM_BYTES`].
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct Spent {
+    pub(crate) values: u64,
+    pub(crate) bytes: u64,
+    pub(crate) scanned: u64,
+    pub(crate) objstm: usize,
 }
 
 /// What [`inflate`] names when a document runs out of room.
@@ -144,7 +168,7 @@ pub(crate) struct Limits {
     pub(crate) rows: &'static str,
 }
 
-/// Decode `stream` in place as the loader being replaced did, one filter
+/// Decode `stream` in place as lopdf's loader did, one filter
 /// at a time with the same parameters for each, but charging every layer's
 /// output to `room`, the bytes the document may still inflate. A PNG
 /// predictor applies only after Flate or LZW, so only those layers have its

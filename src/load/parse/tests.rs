@@ -23,7 +23,7 @@ fn document(body: &[u8]) -> (Vec<u8>, usize) {
     (pdf, offset)
 }
 
-/// Object 1 as the loader being replaced reads it.
+/// Object 1 as the loader replaced reads it.
 fn theirs(pdf: &[u8]) -> Option<Object> {
     lopdf::Document::load_mem(pdf).ok()?.objects.remove(&(1, 0))
 }
@@ -153,7 +153,7 @@ fn streams_read_as_before() {
 
 #[test]
 fn nesting_limits_match() {
-    // The loader being replaced needs more than a test thread's stack for
+    // The loader replaced needs more than a test thread's stack for
     // this in a debug build.
     std::thread::Builder::new()
         .stack_size(64 << 20)
@@ -612,7 +612,7 @@ fn objects_of_real_documents_read_as_before() {
                 parser.indirect_object(offset as usize, None, &mut |id, _| length(id))
             else {
                 unread += 1;
-                // Then the loader being replaced could not read it either.
+                // Then the loader replaced could not read it either.
                 if doc.objects.contains_key(&(*number, generation)) {
                     differ.push(format!("{path} {number} unread"));
                 }
