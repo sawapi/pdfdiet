@@ -163,13 +163,19 @@ const MAX_PREDICTOR_ROW: u64 = 16 << 20;
 /// within MAX_PREDICTOR_ROW (computed as lopdf does; only a direct
 /// /DecodeParms dictionary is read).
 pub(crate) fn predictor_rows_bounded(dict: &lopdf::Dictionary) -> bool {
+    predictor_row(dict).is_some()
+}
+
+/// The bytes of such a row, 0 without a PNG predictor; None if they are more
+/// than MAX_PREDICTOR_ROW.
+pub(crate) fn predictor_row(dict: &lopdf::Dictionary) -> Option<usize> {
     let Ok(params) = dict.get(b"DecodeParms").and_then(Object::as_dict) else {
-        return true;
+        return Some(0);
     };
     let get =
         |key: &[u8], default: i64| params.get(key).and_then(Object::as_i64).unwrap_or(default);
     if !(10..=15).contains(&get(b"Predictor", 1)) {
-        return true;
+        return Some(0);
     }
     let columns = get(b"Columns", 1).max(1) as u64;
     let colors = get(b"Colors", 1).max(1) as u64;
@@ -177,7 +183,9 @@ pub(crate) fn predictor_rows_bounded(dict: &lopdf::Dictionary) -> bool {
     columns
         .checked_mul(colors)
         .and_then(|n| n.checked_mul(bits))
-        .is_some_and(|n| n / 8 <= MAX_PREDICTOR_ROW)
+        .map(|n| n / 8)
+        .filter(|&row| row <= MAX_PREDICTOR_ROW)
+        .map(|row| row as usize)
 }
 
 /// Inflate a stream, refusing output beyond `limit` bytes.

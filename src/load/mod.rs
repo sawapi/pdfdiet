@@ -2,17 +2,18 @@
 //! switch, only the tests use it.
 #![cfg_attr(not(test), allow(dead_code))]
 
+pub(crate) mod crypt;
 pub(crate) mod objects;
 pub(crate) mod parse;
 pub(crate) mod xref;
 
 use std::fmt;
 
-use lopdf::{Dictionary, Document, Object, Stream};
+use lopdf::{Dictionary, Document, EncryptionState, Object, Stream};
 
 use parse::{Budget, Parser};
 
-use crate::limits::{MAX_INFLATE, predictor_rows_bounded};
+use crate::limits::{MAX_INFLATE, predictor_row};
 
 /// Why a document cannot be read. Messages match those of the loader
 /// being replaced, so errors read the same after the switch.
@@ -30,8 +31,6 @@ pub(crate) enum LoadError {
     Lopdf(lopdf::Error),
     /// The document needs more work than one document may take.
     Budget(&'static str),
-    /// The document is encrypted, which this loader does not read yet.
-    Encrypted,
 }
 
 impl fmt::Display for LoadError {
@@ -52,7 +51,6 @@ impl fmt::Display for LoadError {
             LoadError::Truncated => f.write_str("IO error: failed to fill whole buffer"),
             LoadError::Lopdf(e) => e.fmt(f),
             LoadError::Budget(what) => write!(f, "too much work reading {what}"),
-            LoadError::Encrypted => f.write_str("encrypted documents are not read yet"),
         }
     }
 }
@@ -73,6 +71,11 @@ pub(crate) const MAX_BYTES: u64 = 1 << 30;
 pub(crate) const MAX_SCANNED: u64 = 2 << 30;
 
 /// Read a document from untrusted bytes.
+///
+/// An encrypted document that opens with the empty password is decrypted:
+/// it has an `encryption_state` (which only says so, and holds nothing) and
+/// no `/Encrypt`. One that does not open keeps its `/Encrypt`, and that
+/// dictionary is the only object read, if it could be.
 pub(crate) fn load(input: &[u8]) -> Result<Document, LoadError> {
     load_spending(input).map(|(doc, _)| doc)
 }
@@ -101,12 +104,19 @@ pub(crate) fn load_spending(input: &[u8]) -> Result<(Document, Spent), LoadError
             scanned: MAX_SCANNED,
         },
     );
-    let sections = xref::read(input, &mut parser)?;
-    if sections.trailer.get(b"Encrypt").is_ok() {
-        return Err(LoadError::Encrypted);
-    }
+    let mut sections = xref::read(input, &mut parser)?;
     let mut budget = parser.budget();
-    let (objects, objstm) = objects::read(buf, &sections.xref, &mut budget)?;
+    let mut encryption_state = None;
+    let (objects, objstm) = if sections.trailer.get(b"Encrypt").is_ok() {
+        let read = objects::read_encrypted(buf, &sections.xref, &sections.trailer, &mut budget)?;
+        if read.opened {
+            encryption_state = Some(EncryptionState::default());
+            sections.trailer.remove(b"Encrypt");
+        }
+        (read.objects, read.objstm)
+    } else {
+        objects::read(buf, &sections.xref, &mut budget)?
+    };
     let mut doc = Document::new();
     doc.version = sections.version;
     if let Some(mark) = sections.binary_mark {
@@ -117,6 +127,7 @@ pub(crate) fn load_spending(input: &[u8]) -> Result<(Document, Spent), LoadError
     doc.trailer = sections.trailer;
     doc.reference_table = sections.xref;
     doc.objects = objects;
+    doc.encryption_state = encryption_state;
     let spent = Spent {
         values: MAX_VALUES - budget.values,
         bytes: MAX_BYTES - budget.bytes,
@@ -137,14 +148,9 @@ pub(crate) struct Limits {
 /// at a time with the same parameters for each, but charging every layer's
 /// output to `room`, the bytes the document may still inflate. A PNG
 /// predictor applies only after Flate or LZW, so only those layers have its
-/// rows checked.
+/// rows checked; a row is charged too, since it is set aside however little
+/// data there is.
 fn inflate(stream: &mut Stream, room: &mut usize, limits: Limits) -> Result<(), LoadError> {
-    let params = stream
-        .dict
-        .get(b"DecodeParms")
-        .and_then(Object::as_dict)
-        .ok()
-        .cloned();
     let filters: Option<Vec<Vec<u8>>> = stream
         .filters()
         .ok()
@@ -168,22 +174,21 @@ fn inflate(stream: &mut Stream, room: &mut usize, limits: Limits) -> Result<(), 
         // No filter at all decodes to nothing.
         Some(filters) if filters.is_empty() => data.clear(),
         Some(filters) => {
+            // One stream for all layers: the parameters may be large, and are
+            // copied once however many filters there are.
+            let mut layer = Stream::new(Dictionary::new(), Vec::new());
+            if let Ok(params @ Object::Dictionary(_)) = stream.dict.get(b"DecodeParms") {
+                layer.dict.set("DecodeParms", params.clone());
+            }
+            let row = predictor_row(&layer.dict);
             for filter in filters {
-                if matches!(&filter[..], b"FlateDecode" | b"LZWDecode")
-                    && let Some(params) = &params
-                {
-                    let mut dict = Dictionary::new();
-                    dict.set("DecodeParms", params.clone());
-                    if !predictor_rows_bounded(&dict) {
-                        return Err(LoadError::Budget(limits.rows));
-                    }
+                if matches!(&filter[..], b"FlateDecode" | b"LZWDecode") {
+                    *room = row
+                        .and_then(|row| room.checked_sub(row))
+                        .ok_or(LoadError::Budget(limits.rows))?;
                 }
-                let mut dict = Dictionary::new();
-                dict.set("Filter", Object::Name(filter));
-                if let Some(params) = &params {
-                    dict.set("DecodeParms", params.clone());
-                }
-                let layer = Stream::new(dict, data);
+                layer.dict.set("Filter", Object::Name(filter));
+                layer.content = data;
                 let limit = MAX_INFLATE.min(*room);
                 data = match layer.decompressed_content_with_limit(limit) {
                     Ok(data) => data,

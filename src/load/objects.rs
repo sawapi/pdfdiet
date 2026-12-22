@@ -27,8 +27,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use lopdf::xref::{Xref, XrefEntry};
-use lopdf::{Object, ObjectId, Stream};
+use lopdf::{Dictionary, Object, ObjectId, Stream};
 
+use super::crypt::Decryptor;
 use super::parse::{Budget, ParseError, Parser};
 use super::{Limits, LoadError, inflate};
 
@@ -54,15 +55,7 @@ pub(crate) fn read(
     xref: &Xref,
     budget: &mut Budget,
 ) -> Result<(BTreeMap<ObjectId, Object>, usize), LoadError> {
-    let mut reader = Reader {
-        buf,
-        xref,
-        objstm_room: MAX_OBJSTM_BYTES,
-        lengths: HashMap::new(),
-        containers: HashMap::new(),
-        open: Vec::new(),
-        failed: None,
-    };
+    let mut reader = Reader::new(buf, xref, None);
     let placed: HashMap<u32, u32> = xref
         .entries
         .iter()
@@ -133,6 +126,149 @@ pub(crate) fn read(
         read_data(buf, &mut objects, id, budget)?;
     }
     Ok((objects, MAX_OBJSTM_BYTES - reader.objstm_room))
+}
+
+/// The objects of an encrypted document.
+pub(crate) struct Encrypted {
+    pub(crate) objects: BTreeMap<ObjectId, Object>,
+    /// Bytes of [`MAX_OBJSTM_BYTES`] taken.
+    pub(crate) objstm: usize,
+    /// Whether the document was decrypted. If not, `objects` holds at most
+    /// its encryption dictionary.
+    pub(crate) opened: bool,
+}
+
+/// [`read`] for a document whose `trailer` has an `/Encrypt`.
+///
+/// Encrypted documents were read by other rules, kept here: of several
+/// copies of an object the last one wins, going by the headers alone; an
+/// object with a comment in its header is not read; an object stream is
+/// read only for the numbers that entries place in it, and its members
+/// replace objects read at offsets; a `/Length` that does not resolve leaves
+/// the stream empty; and an encryption dictionary must be an object of its
+/// own at an offset.
+///
+/// One rule is not kept: an object used to end at the first `endobj` after
+/// its header, which cut off a stream with those bytes in its data.
+pub(crate) fn read_encrypted(
+    buf: &[u8],
+    xref: &Xref,
+    trailer: &Dictionary,
+    budget: &mut Budget,
+) -> Result<Encrypted, LoadError> {
+    let mut offsets = BTreeMap::new();
+    // Numbers wanted from each object stream.
+    let mut wanted: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut parser = Parser::new(buf, *budget);
+    for (&number, entry) in &xref.entries {
+        match *entry {
+            XrefEntry::Normal { offset, .. } if offset as usize <= buf.len() => {
+                match parser.header(offset as usize) {
+                    Ok(Some(id)) => {
+                        offsets.insert(id, offset as usize);
+                    }
+                    Ok(None) => {}
+                    Err(_) => return Err(LoadError::Budget("objects")),
+                }
+            }
+            XrefEntry::Compressed { container, .. } => {
+                wanted.entry(container).or_default().push(number);
+            }
+            _ => {}
+        }
+    }
+    *budget = parser.budget();
+
+    let mut read = Encrypted {
+        objects: BTreeMap::new(),
+        objstm: 0,
+        opened: false,
+    };
+    let Ok(encrypt_id) = trailer.get(b"Encrypt").and_then(Object::as_reference) else {
+        return Ok(read);
+    };
+    if offsets.is_empty() {
+        return Err(LoadError::Lopdf(lopdf::Error::MissingXrefEntry));
+    }
+    let Some(&offset) = offsets.get(&encrypt_id) else {
+        return Ok(read);
+    };
+    let mut parser = Parser::new(buf, *budget);
+    let encrypt = parser.indirect_object(offset, Some(encrypt_id), &mut |_, _| None);
+    *budget = parser.budget();
+    let encrypt = match encrypt {
+        Ok((_, encrypt)) => encrypt,
+        Err(ParseError::Budget) => return Err(LoadError::Budget("objects")),
+        Err(_) => return Ok(read),
+    };
+    let decryptor = match &encrypt {
+        Object::Dictionary(encrypt) => {
+            Decryptor::new(encrypt, trailer).map_err(LoadError::Lopdf)?
+        }
+        _ => None,
+    };
+    let Some(decryptor) = decryptor else {
+        read.objects.insert(encrypt_id, encrypt);
+        return Ok(read);
+    };
+    read.opened = true;
+    offsets.remove(&encrypt_id);
+
+    let mut reader = Reader::new(buf, xref, Some(&decryptor));
+    let objects = &mut read.objects;
+    // Streams to decrypt once the objects that say how are read.
+    let mut waiting = Vec::new();
+    for (id, offset) in offsets {
+        let found = reader.object(offset, Some(id), budget);
+        reader.check()?;
+        match found {
+            Ok((_, mut object)) => {
+                match &object {
+                    Object::Stream(stream)
+                        if !wanted.contains_key(&id.0) && decryptor.needs_lookup(stream) =>
+                    {
+                        waiting.push(id);
+                    }
+                    _ => {
+                        decryptor.decrypt(id, &mut object, &|_| None);
+                    }
+                }
+                objects.insert(id, object);
+            }
+            Err(ParseError::Budget) => return Err(LoadError::Budget("objects")),
+            Err(_) => {}
+        }
+    }
+    for (container, numbers) in wanted {
+        let Some(Object::Stream(stream)) = objects.get_mut(&(container, 0)) else {
+            continue;
+        };
+        // One that does not inflate stays as it is.
+        let mut inflated = stream.clone();
+        if !reader.inflate(&mut inflated)? {
+            continue;
+        }
+        let members = reader.members(&inflated, budget)?;
+        *stream = inflated;
+        let mut members: HashMap<u32, Object> = members.into_iter().flatten().collect();
+        for number in numbers {
+            if let Some(object) = members.remove(&number) {
+                objects.insert((number, 0), object);
+            }
+        }
+    }
+    for id in waiting {
+        // A member may have taken its place, which is never a stream.
+        if let Some(Object::Stream(_)) = objects.get(&id)
+            && let Some(mut object) = objects.remove(&id)
+        {
+            decryptor.decrypt(id, &mut object, &|id| objects.get(&id));
+            objects.insert(id, object);
+        }
+    }
+    objects.remove(&encrypt_id);
+    read.objstm = MAX_OBJSTM_BYTES - reader.objstm_room;
+    Ok(read)
 }
 
 /// Which objects read at offsets are kept, as the reading being replaced
@@ -232,6 +368,8 @@ fn read_data(
 struct Reader<'a> {
     buf: &'a [u8],
     xref: &'a Xref,
+    /// For the object streams of an encrypted document.
+    decryptor: Option<&'a Decryptor>,
     /// What is left of [`MAX_OBJSTM_BYTES`].
     objstm_room: usize,
     /// `/Length` references resolved so far.
@@ -245,7 +383,20 @@ struct Reader<'a> {
     failed: Option<LoadError>,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    fn new(buf: &'a [u8], xref: &'a Xref, decryptor: Option<&'a Decryptor>) -> Self {
+        Reader {
+            buf,
+            xref,
+            decryptor,
+            objstm_room: MAX_OBJSTM_BYTES,
+            lengths: HashMap::new(),
+            containers: HashMap::new(),
+            open: Vec::new(),
+            failed: None,
+        }
+    }
+
     fn check(&mut self) -> Result<(), LoadError> {
         self.failed.take().map_or(Ok(()), Err)
     }
@@ -337,7 +488,13 @@ impl Reader<'_> {
         if let Err(ParseError::Budget) = found {
             self.fail(LoadError::Budget("objects"));
         }
-        let Object::Stream(mut stream) = found.ok()?.1 else {
+        let (id, mut object) = found.ok()?;
+        if let Some(decryptor) = self.decryptor
+            && !decryptor.decrypt(id, &mut object, &|_| None)
+        {
+            return None;
+        }
+        let Object::Stream(mut stream) = object else {
             return None;
         };
         match self.object_stream(&mut stream, budget) {
@@ -362,6 +519,16 @@ impl Reader<'_> {
         stream: &mut Stream,
         budget: &mut Budget,
     ) -> Result<Option<Vec<(u32, Object)>>, LoadError> {
+        if self.inflate(stream)? {
+            self.members(stream, budget)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Inflate an object stream in place; false if it cannot be, which
+    /// leaves it without data.
+    fn inflate(&mut self, stream: &mut Stream) -> Result<bool, LoadError> {
         // The stored bytes count too, so that streams inflating to nothing
         // are not free.
         let stored = stream.content.len();
@@ -376,10 +543,19 @@ impl Reader<'_> {
             inflate(stream, &mut stored.clone(), OBJECT_STREAMS)
         };
         match inflated {
-            Ok(()) => {}
-            Err(why @ LoadError::Budget(_)) => return Err(why),
-            Err(_) => return Ok(None),
+            Ok(()) => Ok(true),
+            Err(why @ LoadError::Budget(_)) => Err(why),
+            Err(_) => Ok(false),
         }
+    }
+
+    /// The members of an inflated object stream, as [`Self::object_stream`]
+    /// gives them.
+    fn members(
+        &self,
+        stream: &Stream,
+        budget: &mut Budget,
+    ) -> Result<Option<Vec<(u32, Object)>>, LoadError> {
         let content = &stream.content;
         if content.is_empty() {
             return Ok(Some(Vec::new()));
@@ -436,4 +612,4 @@ impl Reader<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
