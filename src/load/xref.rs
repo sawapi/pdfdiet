@@ -44,13 +44,20 @@ pub(crate) struct Sections {
 }
 
 /// The work the sections of one document may still do.
-struct Spend {
+pub(crate) struct Spend {
     rows: u64,
     inflated: usize,
 }
 
 impl Spend {
-    fn row(&mut self) -> Result<(), LoadError> {
+    pub(crate) fn new() -> Self {
+        Spend {
+            rows: MAX_ROWS,
+            inflated: MAX_STREAM_BYTES,
+        }
+    }
+
+    pub(crate) fn row(&mut self) -> Result<(), LoadError> {
         self.rows = self
             .rows
             .checked_sub(1)
@@ -69,10 +76,7 @@ pub(crate) fn read(input: &[u8], parser: &mut Parser) -> Result<Sections, LoadEr
     if xref_start > buf.len() {
         return Err(LoadError::Start);
     }
-    let mut spend = Spend {
-        rows: MAX_ROWS,
-        inflated: MAX_STREAM_BYTES,
-    };
+    let mut spend = Spend::new();
 
     let (mut xref, mut trailer) = section(buf, xref_start, parser, &mut spend)?;
     let mut seen = HashSet::new();
@@ -345,7 +349,7 @@ fn table_entry(buf: &[u8], p: usize) -> Option<(Option<(u32, u16)>, usize)> {
 }
 
 /// The rows of a cross-reference stream, and its dictionary as a trailer.
-fn xref_stream(
+pub(crate) fn xref_stream(
     mut stream: lopdf::Stream,
     spend: &mut Spend,
 ) -> Result<(Xref, Dictionary), LoadError> {
@@ -420,6 +424,16 @@ fn xref_stream(
     dict.remove(b"W");
     dict.remove(b"Index");
     Ok((xref, dict))
+}
+
+/// The first number and the count of each range of objects that a
+/// cross-reference stream lists.
+pub(crate) fn ranges(dict: &Dictionary) -> Option<Vec<(i64, i64)>> {
+    let size = dict.get(b"Size").and_then(Object::as_i64).ok()?;
+    let index = dict.get(b"Index").and_then(integers);
+    let index = index.unwrap_or_else(|_| vec![0, size]);
+    let pairs = index.as_chunks::<2>().0.iter();
+    Some(pairs.map(|&[first, count]| (first, count)).collect())
 }
 
 fn integers(array: &Object) -> lopdf::Result<Vec<i64>> {

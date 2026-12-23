@@ -337,9 +337,9 @@ pub(crate) fn member_numbers(
             && reader.inflate(&mut stream)?
             && let Some((_, index)) = member_index(&stream)
         {
-            let words: Vec<&str> = index.split_whitespace().collect();
-            let pairs = words.as_chunks::<2>().0.iter();
-            numbers = Some(pairs.filter_map(|[n, _]| n.parse().ok()).collect());
+            // An index in it has 16 bits; one more shows that there are too many.
+            let words = index.split_whitespace().take((2 << 16) + 1).step_by(2);
+            numbers = words.map(|word| word.parse().ok()).collect();
         }
         reader.check()?;
         all.push(numbers);

@@ -87,7 +87,7 @@ fn is_delimiter(c: u8) -> bool {
     b"()<>[]{}/%".contains(&c)
 }
 
-pub(crate) fn is_regular(c: u8) -> bool {
+fn is_regular(c: u8) -> bool {
     !is_whitespace(c) && !is_delimiter(c)
 }
 
@@ -757,12 +757,6 @@ impl<'a> Parser<'a> {
     /// Where the whitespace and comments at `p` end.
     pub(crate) fn skip_space(&self, p: usize) -> usize {
         self.space(p)
-    }
-
-    /// Where the whitespace at `p` ends.
-    pub(crate) fn skip_blanks(&self, p: usize) -> usize {
-        let rest = self.buf.get(p..).unwrap_or_default();
-        p + rest.iter().take_while(|&&c| is_whitespace(c)).count()
     }
 
     /// A dictionary after any whitespace and comments at `p`, as a trailer is
