@@ -128,6 +128,16 @@ impl Found {
         Ok(())
     }
 
+    /// Take what a section says, and its trailer.
+    fn section(&mut self, rows: Vec<(u32, Claim)>, trailer: Dictionary) {
+        // The word before it may be damaged.
+        self.encrypted |= trailer
+            .iter()
+            .any(|(key, value)| key != b"Encrypt" && value.as_dict().is_ok_and(tells_encryption));
+        self.claims.extend(rows);
+        self.trailers.push(trailer);
+    }
+
     /// Compare what is found with what the sections say.
     fn compare(&self) -> Result<(), LoadError> {
         let found = self.xref.entries.iter().all(|(number, entry)| {
@@ -187,6 +197,7 @@ fn scan(buf: &[u8], budget: &mut Budget) -> Result<Found, LoadError> {
     // Whether the last thing read is a section: `startxref` must follow one,
     // and the file must end after that.
     let mut after_section = false;
+    let mut section = 0;
     let mut ended = false;
     let mut p = 0;
     loop {
@@ -200,7 +211,9 @@ fn scan(buf: &[u8], budget: &mut Budget) -> Result<Found, LoadError> {
             break;
         }
         if after_section {
-            let end = rest.starts_with(b"startxref").then(|| end(buf, p + 9));
+            let end = rest
+                .starts_with(b"startxref")
+                .then(|| end(buf, p + 9, section));
             p = end.flatten().ok_or(DOUBT)?;
             (after_section, ended) = (false, true);
             continue;
@@ -235,9 +248,8 @@ fn scan(buf: &[u8], budget: &mut Budget) -> Result<Found, LoadError> {
             if has_gap(&buf[start..p]) {
                 return Err(DOUBT);
             }
-            found.claims.extend(rows);
-            found.trailers.push(trailer);
-            after_section = true;
+            found.section(rows, trailer);
+            (after_section, section) = (true, start);
             continue;
         }
 
@@ -258,7 +270,7 @@ fn scan(buf: &[u8], budget: &mut Budget) -> Result<Found, LoadError> {
         }
         // What comes before the data, that is, which ends the object but for
         // a line end and `endstream`.
-        if has_gap(&buf[start..p.saturating_sub(data).max(start)]) {
+        if has_gap(&buf[start..p - data]) {
             return Err(DOUBT);
         }
         for keyword in [&b"endstream"[..], b"endobj"] {
@@ -290,9 +302,8 @@ fn scan(buf: &[u8], budget: &mut Budget) -> Result<Found, LoadError> {
         };
         let rows = stream_rows(stream, &mut spend)?.ok_or(DOUBT)?;
         found.lists.push(number);
-        found.claims.extend(rows);
-        found.trailers.push(trailer);
-        after_section = true;
+        found.section(rows, trailer);
+        (after_section, section) = (true, start);
     }
     *budget = parser.budget();
     if out_of_budget {
@@ -301,12 +312,14 @@ fn scan(buf: &[u8], budget: &mut Budget) -> Result<Found, LoadError> {
     if ended { Ok(found) } else { Err(DOUBT) }
 }
 
-/// Where the `%%EOF` after `startxref` ends, whose number is at `p`. One past
-/// the end of the file tells that a part of it is gone.
-fn end(buf: &[u8], p: usize) -> Option<usize> {
-    let (offset, p) = number_at::<usize>(buf, blanks(buf, p))?;
-    let eof = blanks(buf, p);
-    (offset < buf.len() && buf[eof..].starts_with(b"%%EOF")).then_some(eof + 5)
+/// Where the `%%EOF` after `startxref` ends, whose number is at `p`. If that
+/// leads past the section just read, which starts at `section`, something is
+/// gone: maybe an update, with another section.
+fn end(buf: &[u8], p: usize, section: usize) -> Option<usize> {
+    let (offset, q) = number_at::<usize>(buf, blanks(buf, p))?;
+    let end = blanks(buf, q) + 5;
+    let sound = offset <= section && !has_gap(&buf[p..end.min(buf.len())]);
+    (sound && buf[..end.min(buf.len())].ends_with(b"%%EOF")).then_some(end)
 }
 
 /// Whether part of `syntax` seems to have been zeroed. As it is whitespace

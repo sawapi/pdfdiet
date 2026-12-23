@@ -145,9 +145,15 @@ fn offsets_do_not_matter() {
     assert_eq!(read(pdf.replace("trailer", none)).unwrap(), "old");
     let none = none.replace("0000000000", "0000000007");
     assert_eq!(read(pdf.replace("trailer", &none)), None);
-    // But an offset past the end tells that something is gone.
-    let past = format!("startxref\n{}\n", pdf.len() + 9);
-    assert_eq!(read(pdf.replace("startxref\n3\n", &past)), None);
+    // But one after `startxref` that is past the table tells that something
+    // is gone.
+    let at = |offset: usize| {
+        let end = format!("startxref\n{offset}\n");
+        read(pdf.replace("startxref\n3\n", &end))
+    };
+    let table = pdf.find("xref\n0").unwrap();
+    assert_eq!(at(table).unwrap(), "old");
+    assert_eq!(at(table + 1), None);
 }
 
 #[test]
@@ -332,6 +338,7 @@ fn nothing_may_be_left_unexplained() {
     assert_eq!(zeroed("/Count"), None);
     assert_eq!(zeroed("/Length"), None);
     assert_eq!(zeroed("/Root"), None);
+    assert_eq!(zeroed("%%EOF"), None);
     let stream = format!("<< /Length 9 >> stream\n{zeros}x\nendstream");
     assert!(read(first(&[(7, &stream)])).is_some());
 }
@@ -357,6 +364,8 @@ fn signs_of_encryption_are_not_ignored() {
         assert!(!loads(&format!("<< /Filter 12 0 R {keys} >>")), "{keys}");
     }
     assert!(!loads("<< /Encrypt 5 0 R >>"));
+    let trailer = "/Root 1 0 R /Encrxpt << /Filter /Standard /O (o) /U (u) >>";
+    assert_eq!(read(first(&[]).replace(ROOT, trailer)), None);
     let null = first(&[]).replace(ROOT, "/Root 1 0 R /Encrypt null");
     assert_eq!(read(null).unwrap(), "old");
 }
