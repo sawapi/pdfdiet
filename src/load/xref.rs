@@ -44,13 +44,20 @@ pub(crate) struct Sections {
 }
 
 /// The work the sections of one document may still do.
-struct Spend {
+pub(crate) struct Spend {
     rows: u64,
     inflated: usize,
 }
 
 impl Spend {
-    fn row(&mut self) -> Result<(), LoadError> {
+    pub(crate) fn new() -> Self {
+        Spend {
+            rows: MAX_ROWS,
+            inflated: MAX_STREAM_BYTES,
+        }
+    }
+
+    pub(crate) fn row(&mut self) -> Result<(), LoadError> {
         self.rows = self
             .rows
             .checked_sub(1)
@@ -64,20 +71,12 @@ impl Spend {
 pub(crate) fn read(input: &[u8], parser: &mut Parser) -> Result<Sections, LoadError> {
     let start = document_start(input);
     let buf = &input[start..];
-    let version = header(buf).ok_or(LoadError::Header)?;
-    let binary_mark = buf
-        .iter()
-        .position(|&c| c == b'\n')
-        .and_then(|newline| comment_line(&buf[newline + 1..]))
-        .filter(|mark| mark.iter().all(|&c| c >= 128));
+    let (version, binary_mark) = head(buf)?;
     let xref_start = xref_start(buf)?;
     if xref_start > buf.len() {
         return Err(LoadError::Start);
     }
-    let mut spend = Spend {
-        rows: MAX_ROWS,
-        inflated: MAX_STREAM_BYTES,
-    };
+    let mut spend = Spend::new();
 
     let (mut xref, mut trailer) = section(buf, xref_start, parser, &mut spend)?;
     let mut seen = HashSet::new();
@@ -116,6 +115,18 @@ pub(crate) fn read(input: &[u8], parser: &mut Parser) -> Result<Sections, LoadEr
         xref,
         spent: (MAX_ROWS - spend.rows, MAX_STREAM_BYTES - spend.inflated),
     })
+}
+
+/// The version in the header, and the comment after its line when all its
+/// bytes are high.
+pub(crate) fn head(buf: &[u8]) -> Result<(String, Option<Vec<u8>>), LoadError> {
+    let version = header(buf).ok_or(LoadError::Header)?;
+    let binary_mark = buf
+        .iter()
+        .position(|&c| c == b'\n')
+        .and_then(|newline| comment_line(&buf[newline + 1..]))
+        .filter(|mark| mark.iter().all(|&c| c >= 128));
+    Ok((version, binary_mark))
 }
 
 /// Where the document starts: its first `%PDF-`, else 0.
@@ -285,7 +296,7 @@ fn table(
     if !buf[p..].starts_with(b"trailer") {
         return Ok(None);
     }
-    let trailer = match parser.dictionary_at(parser.skip_space(p + 7)) {
+    let trailer = match parser.dictionary_at(p + 7) {
         Ok((trailer, _)) => trailer,
         Err(ParseError::Budget) => return Err(LoadError::Budget("cross-reference objects")),
         Err(_) => return Ok(None),
@@ -338,7 +349,7 @@ fn table_entry(buf: &[u8], p: usize) -> Option<(Option<(u32, u16)>, usize)> {
 }
 
 /// The rows of a cross-reference stream, and its dictionary as a trailer.
-fn xref_stream(
+pub(crate) fn xref_stream(
     mut stream: lopdf::Stream,
     spend: &mut Spend,
 ) -> Result<(Xref, Dictionary), LoadError> {
@@ -413,6 +424,16 @@ fn xref_stream(
     dict.remove(b"W");
     dict.remove(b"Index");
     Ok((xref, dict))
+}
+
+/// The first number and the count of each range of objects that a
+/// cross-reference stream lists.
+pub(crate) fn ranges(dict: &Dictionary) -> Option<Vec<(i64, i64)>> {
+    let size = dict.get(b"Size").and_then(Object::as_i64).ok()?;
+    let index = dict.get(b"Index").and_then(integers);
+    let index = index.unwrap_or_else(|_| vec![0, size]);
+    let pairs = index.as_chunks::<2>().0.iter();
+    Some(pairs.map(|&[first, count]| (first, count)).collect())
 }
 
 fn integers(array: &Object) -> lopdf::Result<Vec<i64>> {

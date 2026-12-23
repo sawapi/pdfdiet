@@ -7,6 +7,7 @@ pub(crate) mod before;
 pub(crate) mod crypt;
 pub(crate) mod objects;
 pub(crate) mod parse;
+mod rebuild;
 pub(crate) mod xref;
 
 use std::fmt;
@@ -91,17 +92,84 @@ pub(crate) fn load(input: &[u8]) -> Result<Loaded, LoadError> {
     load_with(input, true)
 }
 
-/// [`load`], with or without repairing streams (see [`objects::read`]). The
-/// tests compare documents read without to how they were read before.
+/// [`load`], with or without repairs: to streams (see [`objects::read`]), and
+/// to a document whose cross-reference sections cannot be read or lead to no
+/// page (see [`rebuild`]). The tests compare documents read without to how
+/// they were read before.
 fn load_with(input: &[u8], repair: bool) -> Result<Loaded, LoadError> {
+    let first = load_listed(input, repair);
+    let failed = match &first {
+        Ok(loaded) => !is_usable(&loaded.doc),
+        Err(LoadError::Header | LoadError::Budget(_)) => false,
+        Err(_) => true,
+    };
+    if !repair || !failed {
+        return first;
+    }
+    // Not both in memory at once.
+    let first = first.map(drop);
+    if let Ok(loaded) = load_rebuilt(input)
+        && is_usable(&loaded.doc)
+        && (is_closed(&loaded.doc) || rebuild::is_whole(&loaded.doc))
+    {
+        return Ok(loaded);
+    }
+    first.and_then(|()| load_listed(input, repair))
+}
+
+/// Whether anything can be done with `doc`: it has a page, or it needs a
+/// password and says how.
+fn is_usable(doc: &Document) -> bool {
+    if is_closed(doc) {
+        !doc.objects.is_empty()
+    } else {
+        doc.page_iter().next().is_some()
+    }
+}
+
+/// Read a document by its cross-reference sections.
+fn load_listed(input: &[u8], repair: bool) -> Result<Loaded, LoadError> {
     let buf = &input[xref::document_start(input)..];
     let allowed = allowance(input.len());
     let mut parser = Parser::new(buf, allowed);
-    let mut sections = xref::read(input, &mut parser)?;
+    let sections = xref::read(input, &mut parser)?;
     if sections.xref.size - 1 > MAX_NUMBER {
         return Err(LoadError::Budget("object numbers"));
     }
-    let mut budget = parser.budget();
+    load_objects(buf, sections, repair, allowed, parser.budget())
+}
+
+/// Read a document by looking for its objects.
+fn load_rebuilt(input: &[u8]) -> Result<Loaded, LoadError> {
+    let start = xref::document_start(input);
+    let buf = &input[start..];
+    let (version, binary_mark) = xref::head(buf)?;
+    let allowed = allowance(input.len());
+    let mut budget = allowed;
+    let (xref, trailer) = rebuild::rebuild(buf, &mut budget)?;
+    let sections = xref::Sections {
+        start,
+        version,
+        binary_mark,
+        xref_start: 0,
+        trailer,
+        xref,
+        spent: (0, 0),
+    };
+    let mut loaded = load_objects(buf, sections, true, allowed, budget)?;
+    loaded.rebuilt = true;
+    Ok(loaded)
+}
+
+/// Read the objects that `sections` list. `budget` is what is left of
+/// `allowed`.
+fn load_objects(
+    buf: &[u8],
+    mut sections: xref::Sections,
+    repair: bool,
+    allowed: Budget,
+    mut budget: Budget,
+) -> Result<Loaded, LoadError> {
     let mut encryption_state = None;
     // An entry that is null is as good as none.
     if let Ok(Object::Null) = sections.trailer.get(b"Encrypt") {
@@ -133,6 +201,7 @@ fn load_with(input: &[u8], repair: bool) -> Result<Loaded, LoadError> {
         doc,
         lost: read.lost,
         repaired: read.repaired,
+        rebuilt: false,
         spent: Spent {
             values: allowed.values - budget.values,
             bytes: allowed.bytes - budget.bytes,
@@ -156,6 +225,8 @@ pub(crate) struct Loaded {
     pub(crate) lost: Option<u32>,
     /// Streams read up to their end though their `/Length` says otherwise.
     pub(crate) repaired: Vec<lopdf::ObjectId>,
+    /// Whether its objects were looked for, as nothing usable lists them.
+    pub(crate) rebuilt: bool,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) spent: Spent,
 }

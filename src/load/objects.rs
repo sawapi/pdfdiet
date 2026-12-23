@@ -320,6 +320,45 @@ pub(crate) fn read_encrypted(
     Ok(read)
 }
 
+/// The numbers of the objects that each of the object streams `containers`
+/// lists; None for one that cannot be read.
+pub(crate) fn member_numbers(
+    buf: &[u8],
+    xref: &Xref,
+    containers: &[u32],
+    decryptor: Option<&Decryptor>,
+    budget: &mut Budget,
+) -> Result<Vec<Option<Vec<u32>>>, LoadError> {
+    let mut reader = Reader::new(buf, xref, decryptor, true);
+    let mut all = Vec::new();
+    for &container in containers {
+        let mut numbers = None;
+        if let Some(mut stream) = reader.container(container, budget)
+            && reader.inflate(&mut stream)?
+            && let Some((_, index)) = member_index(&stream)
+        {
+            // An index in it has 16 bits; one more shows that there are too
+            // many. Each number comes with an offset.
+            let words = index.split_whitespace().take((2 << 16) + 2);
+            let words: Option<Vec<u32>> = words.map(|word| word.parse().ok()).collect();
+            numbers = words.map(|words| words.into_iter().step_by(2).collect());
+        }
+        reader.check()?;
+        all.push(numbers);
+    }
+    Ok(all)
+}
+
+/// Where the objects of an inflated object stream start, and the index
+/// before them.
+fn member_index(stream: &Stream) -> Option<(usize, &str)> {
+    let first = stream.dict.get(b"First").and_then(Object::as_i64).ok()?;
+    let first = usize::try_from(first).ok()?;
+    let index = std::str::from_utf8(stream.content.get(..first)?).ok()?;
+    stream.dict.get(b"N").and_then(Object::as_i64).ok()?;
+    Some((first, index))
+}
+
 /// Read the data of the stream `id` from where it starts, now that the
 /// objects its `/Length` may name are all read. Whether it was repaired.
 fn read_data(
@@ -541,16 +580,12 @@ impl<'a> Reader<'a> {
         self.containers[&container].as_ref()?.get(&id.0).copied()
     }
 
-    /// The integer members of the object stream `container`.
-    fn integers(&mut self, container: u32, budget: &mut Budget) -> Option<HashMap<u32, i64>> {
-        let &XrefEntry::Normal {
-            offset,
-            generation: 0,
-        } = self.xref.get(container)?
-        else {
+    /// The object stream `container`, decrypted but not inflated.
+    fn container(&mut self, container: u32, budget: &mut Budget) -> Option<Stream> {
+        let &XrefEntry::Normal { offset, generation } = self.xref.get(container)? else {
             return None;
         };
-        if offset as usize > self.buf.len() {
+        if generation != 0 || offset as usize > self.buf.len() {
             return None;
         }
         let found = self.object(offset as usize, Some((container, 0)), budget);
@@ -563,9 +598,15 @@ impl<'a> Reader<'a> {
         {
             return None;
         }
-        let Object::Stream(mut stream) = object else {
-            return None;
-        };
+        match object {
+            Object::Stream(stream) => Some(stream),
+            _ => None,
+        }
+    }
+
+    /// The integer members of the object stream `container`.
+    fn integers(&mut self, container: u32, budget: &mut Budget) -> Option<HashMap<u32, i64>> {
+        let mut stream = self.container(container, budget)?;
         match self.object_stream(&mut stream, budget) {
             Ok(members) => Some(
                 members?
@@ -628,24 +669,9 @@ impl<'a> Reader<'a> {
                 failed: Vec::new(),
             }));
         }
-        let Some(first) = stream
-            .dict
-            .get(b"First")
-            .and_then(Object::as_i64)
-            .ok()
-            .and_then(|first| usize::try_from(first).ok())
-        else {
+        let Some((first, index)) = member_index(stream) else {
             return Ok(None);
         };
-        let Some(index) = content
-            .get(..first)
-            .and_then(|index| std::str::from_utf8(index).ok())
-        else {
-            return Ok(None);
-        };
-        if stream.dict.get(b"N").and_then(Object::as_i64).is_err() {
-            return Ok(None);
-        }
         let last = content.trim_ascii_end().len();
         let mut parser = Parser::new(content, *budget);
         let mut members = Vec::new();

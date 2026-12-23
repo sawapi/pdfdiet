@@ -8,6 +8,11 @@
   to where they end, as PDF viewers do, and the log says so. Their data was
   lost without a word before: a page could come out blank. A
   cross-reference stream must still have the right length.
+- A PDF whose cross-reference table is in the wrong place or has wrong
+  offsets is read by looking for its objects through the whole file, and the
+  log says so. It is still refused if anything else is seen to be wrong with
+  it, or if it was updated by appending to it: compressing it might pass an
+  older or incomplete document off as the whole.
 - `inspect` refuses a document that needs a password, as `compress` does,
   instead of listing no images.
 

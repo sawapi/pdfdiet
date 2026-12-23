@@ -67,9 +67,12 @@ pub(crate) struct Parser<'a> {
     pub(crate) blocks: bool,
     /// Whether the last object read is a stream that `repair` changed.
     pub(crate) repaired: bool,
+    /// Where the last object read ends. One that is a stream whose length is
+    /// not known ends where its data starts.
+    pub(crate) end: usize,
 }
 
-fn is_whitespace(c: u8) -> bool {
+pub(crate) fn is_whitespace(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\0' | b'\x0C')
 }
 
@@ -105,6 +108,7 @@ impl<'a> Parser<'a> {
             repair: false,
             blocks: false,
             repaired: false,
+            end: 0,
         }
     }
 
@@ -713,7 +717,10 @@ impl<'a> Parser<'a> {
             }
         };
         match parsed {
-            Ok((object, _)) => Ok((id, object)),
+            Ok((object, end)) => {
+                self.end = end;
+                Ok((id, object))
+            }
             Err(Stop::Budget) => Err(ParseError::Budget),
             Err(_) => Err(ParseError::Syntax),
         }
@@ -747,12 +754,15 @@ impl<'a> Parser<'a> {
         self.space(p)
     }
 
-    /// A dictionary at `p`, as a trailer is read, and where it ends.
+    /// A dictionary after any whitespace and comments at `p`, as a trailer is
+    /// read, and where it ends.
     pub(crate) fn dictionary_at(&mut self, p: usize) -> Result<(Dictionary, usize), ParseError> {
-        self.scan(p, |parser| match parser.dictionary(p, MAX_NESTING) {
-            Ok(found) => Ok(found),
-            Err(Stop::Budget) => Err(ParseError::Budget),
-            Err(_) => Err(ParseError::Syntax),
+        self.scan(p, |parser| {
+            match parser.dictionary(parser.space(p), MAX_NESTING) {
+                Ok(found) => Ok(found),
+                Err(Stop::Budget) => Err(ParseError::Budget),
+                Err(_) => Err(ParseError::Syntax),
+            }
         })
     }
 
