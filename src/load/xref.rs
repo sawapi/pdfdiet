@@ -81,7 +81,15 @@ pub(crate) fn read(input: &[u8], parser: &mut Parser) -> Result<Sections, LoadEr
     let mut spend = Spend::new();
 
     let (mut xref, mut trailer) = section(buf, xref_start, parser, &mut spend)?;
-    let mut prev = hybrid(buf, &mut xref, &mut trailer, parser, &mut spend)?;
+    let mut streams = HashSet::new();
+    let mut prev = hybrid(
+        buf,
+        &mut xref,
+        &mut trailer,
+        &mut streams,
+        parser,
+        &mut spend,
+    )?;
     let mut seen = HashSet::new();
     while let Some(offset) = prev {
         if !seen.insert(offset) {
@@ -92,7 +100,14 @@ pub(crate) fn read(input: &[u8], parser: &mut Parser) -> Result<Sections, LoadEr
         }
         let (older, mut older_trailer) = section(buf, offset as usize, parser, &mut spend)?;
         xref.merge(older);
-        prev = hybrid(buf, &mut xref, &mut older_trailer, parser, &mut spend)?;
+        prev = hybrid(
+            buf,
+            &mut xref,
+            &mut older_trailer,
+            &mut streams,
+            parser,
+            &mut spend,
+        )?;
     }
 
     let entries = xref.max_id().checked_add(1).ok_or(LoadError::Xref)?;
@@ -110,29 +125,40 @@ pub(crate) fn read(input: &[u8], parser: &mut Parser) -> Result<Sections, LoadEr
 
 /// Add to `xref` what the `/XRefStm` of the section just read lists: objects
 /// that are hidden from readers that do not know object streams. Takes that
-/// and `/Prev` out of its `trailer`, and gives the latter.
+/// and `/Prev` out of its `trailer`, and gives the latter. One of `streams`
+/// was read before: it has nothing to add, and could be named by any number
+/// of sections.
 fn hybrid(
     buf: &[u8],
     xref: &mut Xref,
     trailer: &mut Dictionary,
+    streams: &mut HashSet<i64>,
     parser: &mut Parser,
     spend: &mut Spend,
 ) -> Result<Option<i64>, LoadError> {
-    let mut take = |key| trailer.remove(key).and_then(|value| value.as_i64().ok());
-    let (prev, stream) = (take(b"Prev"), take(b"XRefStm"));
-    let Some(offset) = stream else {
-        return Ok(prev);
+    let prev = trailer.remove(b"Prev");
+    let prev = prev.and_then(|prev| prev.as_i64().ok());
+    let offset = match trailer.remove(b"XRefStm") {
+        None | Some(Object::Null) => return Ok(prev),
+        // Not a number, which leads nowhere either.
+        Some(offset) => offset.as_i64().unwrap_or(-1),
     };
+    if !streams.insert(offset) {
+        return Ok(prev);
+    }
     let listed = if offset < 0 || offset as usize > buf.len() {
         Err(LoadError::StreamStart)
     } else {
         section(buf, offset as usize, parser, spend)
     };
+    // Without it, members of object streams that no section lists are still
+    // read, but not if the document is encrypted; and older sections may
+    // list older copies of them.
+    let is_encrypted = !matches!(trailer.get(b"Encrypt"), Err(_) | Ok(Object::Null));
+    let is_needed = prev.is_some() || is_encrypted;
     match listed {
         Ok((listed, _)) => xref.merge(listed),
-        // Members of object streams are found without it, and there is
-        // nothing older to take for them.
-        Err(error) if prev.is_some() || matches!(error, LoadError::Budget(_)) => return Err(error),
+        Err(error) if is_needed || matches!(error, LoadError::Budget(_)) => return Err(error),
         Err(_) => {}
     }
     Ok(prev)

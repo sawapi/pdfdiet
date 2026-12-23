@@ -9,6 +9,11 @@
   for what they cannot read. If an update put a new copy of an object in an
   object stream, the copy from before the update was used. The stream of
   each section now counts before older sections.
+- **An encrypted hybrid PDF could lose objects without a word**, or be
+  refused as having no pages, if it was not updated.
+- A hybrid PDF is refused if one of these streams cannot be read and objects
+  could be lost or out of date without it. Before, only that of the last
+  update mattered.
 - The output no longer keeps the `/XRefStm` of a hybrid input, which leads
   nowhere in it.
 
