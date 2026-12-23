@@ -64,12 +64,7 @@ impl Spend {
 pub(crate) fn read(input: &[u8], parser: &mut Parser) -> Result<Sections, LoadError> {
     let start = document_start(input);
     let buf = &input[start..];
-    let version = header(buf).ok_or(LoadError::Header)?;
-    let binary_mark = buf
-        .iter()
-        .position(|&c| c == b'\n')
-        .and_then(|newline| comment_line(&buf[newline + 1..]))
-        .filter(|mark| mark.iter().all(|&c| c >= 128));
+    let (version, binary_mark) = head(buf)?;
     let xref_start = xref_start(buf)?;
     if xref_start > buf.len() {
         return Err(LoadError::Start);
@@ -116,6 +111,18 @@ pub(crate) fn read(input: &[u8], parser: &mut Parser) -> Result<Sections, LoadEr
         xref,
         spent: (MAX_ROWS - spend.rows, MAX_STREAM_BYTES - spend.inflated),
     })
+}
+
+/// The version in the header, and the comment after its line when all its
+/// bytes are high.
+pub(crate) fn head(buf: &[u8]) -> Result<(String, Option<Vec<u8>>), LoadError> {
+    let version = header(buf).ok_or(LoadError::Header)?;
+    let binary_mark = buf
+        .iter()
+        .position(|&c| c == b'\n')
+        .and_then(|newline| comment_line(&buf[newline + 1..]))
+        .filter(|mark| mark.iter().all(|&c| c >= 128));
+    Ok((version, binary_mark))
 }
 
 /// Where the document starts: its first `%PDF-`, else 0.

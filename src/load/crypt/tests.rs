@@ -85,7 +85,7 @@ impl Scheme {
     }
 
     /// Revision 4, 5 or 6 with `filter` for strings and streams.
-    fn filtered(
+    pub(in crate::load) fn filtered(
         revision: u8,
         filter: Arc<dyn CryptFilter>,
         encrypt_metadata: bool,
@@ -935,7 +935,7 @@ fn crypt_filters_are_taken_out() {
 
 /// A document of one page showing a black and white image, its palette a
 /// string, with the page tree in an object stream.
-fn page_with_a_palette(scheme: &Scheme) -> Vec<u8> {
+pub(in crate::load) fn page_with_a_palette(scheme: &Scheme) -> Vec<u8> {
     let mut w = Writer::new(Some(scheme));
     w.pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>");
     let members = "2 0 3 40 \

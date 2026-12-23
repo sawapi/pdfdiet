@@ -6,8 +6,11 @@
 
 - Streams whose `/Length` is wrong, missing or cannot be found are read up
   to where they end, as PDF viewers do, and the log says so. Their data was
-  lost without a word before: a page could come out blank. A
-  cross-reference stream must still have the right length.
+  lost without a word before: a page could come out blank.
+- A PDF whose cross-reference table is broken, or leads to no page, is read
+  by looking for its objects through the whole file, and the log says so.
+  It was refused before, and still is if anything it refers to is missing, as
+  in a file cut short.
 - `inspect` refuses a document that needs a password, as `compress` does,
   instead of listing no images.
 

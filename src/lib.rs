@@ -304,6 +304,7 @@ pub fn compress_bytes(
         mut doc,
         lost,
         repaired,
+        rebuilt,
         ..
     } = load::load(input).map_err(load_error)?;
     // Before looking for lost objects: none of its objects were read.
@@ -311,7 +312,11 @@ pub fn compress_bytes(
         return Err(Refusal::Encrypted.into());
     }
     check_object_streams(&doc, lost).map_err(pdf_error)?;
-    let repaired = repairs_to_log(&doc, &repaired);
+    let mut repaired = repairs_to_log(&doc, &repaired);
+    if rebuilt {
+        let line = "rebuilt the cross-reference table: the one in the file is broken";
+        repaired.insert(0, line.into());
+    }
     let mut stats = compress_document(&mut doc, opts)?;
     stats.log.splice(0..0, repaired);
     let mut out = Vec::new();
@@ -981,7 +986,7 @@ fn prune_unreachable(doc: &mut Document) {
 
 /// Every object the trailer reaches: references inside streams'
 /// dictionaries count, inside their data do not.
-fn reachable(doc: &Document) -> std::collections::HashSet<ObjectId> {
+pub(crate) fn reachable(doc: &Document) -> std::collections::HashSet<ObjectId> {
     type Reached = std::collections::HashSet<ObjectId>;
     fn visit(root: &Object, reached: &mut Reached, pending: &mut Vec<ObjectId>) {
         let mut stack = vec![root];
