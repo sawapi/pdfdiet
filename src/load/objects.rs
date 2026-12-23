@@ -321,26 +321,25 @@ pub(crate) fn read_encrypted(
 }
 
 /// The numbers of the objects that each of the object streams `containers`
-/// lists; none for one that cannot be read.
+/// lists; None for one that cannot be read.
 pub(crate) fn member_numbers(
     buf: &[u8],
     xref: &Xref,
     containers: &[u32],
     decryptor: Option<&Decryptor>,
     budget: &mut Budget,
-) -> Result<Vec<Vec<u32>>, LoadError> {
+) -> Result<Vec<Option<Vec<u32>>>, LoadError> {
     let mut reader = Reader::new(buf, xref, decryptor, true);
     let mut all = Vec::new();
     for &container in containers {
-        let mut numbers = Vec::new();
+        let mut numbers = None;
         if let Some(mut stream) = reader.container(container, budget)
             && reader.inflate(&mut stream)?
             && let Some((_, index)) = member_index(&stream)
         {
-            let mut words = index.split_whitespace();
-            while let (Some(number), Some(_)) = (words.next(), words.next()) {
-                numbers.extend(number.parse::<u32>().ok());
-            }
+            let words: Vec<&str> = index.split_whitespace().collect();
+            let pairs = words.as_chunks::<2>().0.iter();
+            numbers = Some(pairs.filter_map(|[n, _]| n.parse().ok()).collect());
         }
         reader.check()?;
         all.push(numbers);

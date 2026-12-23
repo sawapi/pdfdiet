@@ -9,8 +9,9 @@
   lost without a word before: a page could come out blank.
 - A PDF whose cross-reference table is broken, or leads to no page, is read
   by looking for its objects through the whole file, and the log says so.
-  It was refused before, and still is if anything it refers to is missing, as
-  in a file cut short.
+  It was refused before, and still is where what is found may not be the
+  whole document as it was last saved: without a trailer, with an update
+  that is not complete, or with a reference to an object that is not there.
 - `inspect` refuses a document that needs a password, as `compress` does,
   instead of listing no images.
 

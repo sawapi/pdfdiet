@@ -292,7 +292,7 @@ fn table(
     if !buf[p..].starts_with(b"trailer") {
         return Ok(None);
     }
-    let trailer = match parser.dictionary_at(parser.skip_space(p + 7)) {
+    let trailer = match parser.dictionary_at(p + 7) {
         Ok((trailer, _)) => trailer,
         Err(ParseError::Budget) => return Err(LoadError::Budget("cross-reference objects")),
         Err(_) => return Ok(None),

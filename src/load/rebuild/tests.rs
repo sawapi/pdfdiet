@@ -27,6 +27,9 @@ fn lost(mut pdf: Vec<u8>) -> Vec<u8> {
     pdf
 }
 
+/// The end of a revision whose table cannot be found.
+const END: &str = "\ntrailer << /Root 1 0 R >> startxref\n3\n%%EOF\n";
+
 /// `pdf` up to its cross-reference stream, then `end`.
 fn without_table(pdf: Pdf, end: &str) -> Vec<u8> {
     let mut bytes = pdf.bytes;
@@ -106,21 +109,95 @@ fn entries_that_lead_astray_are_not_used() {
 }
 
 #[test]
-fn a_catalog_is_found_without_a_trailer() {
+fn a_trailer_is_needed() {
+    // Nothing else tells whether the document is encrypted, or complete.
+    assert!(load(&without_table(page("q Q"), "")).is_err());
+    let end = "trailer << /Size 5 >> startxref\n3\n%%EOF";
+    assert!(load(&without_table(page("q Q"), end)).is_err());
+    assert!(load(&without_table(page("q Q"), "trailer << /Root 1 0 R")).is_err());
+    // One that leads nowhere is no better than none.
+    assert!(load(&without_table(page("q Q"), &END.replace("1 0", "77 0"))).is_err());
+    // The last one counts.
     let mut pdf = page("q Q");
-    pdf.object(8, b"<< /Type /Catalog >>");
-    let doc = rebuilt(&without_table(pdf, ""));
-    assert_eq!(root(&doc), 1);
-    // The last one, here in an object stream.
-    let mut pdf = page("q Q");
-    let catalog = "<< /Type /Catalog /Pages 2 0 R /Lang (x) >>";
-    pdf.object_stream(9, &[(8, catalog)], true);
-    let doc = rebuilt(&without_table(pdf, ""));
-    assert_eq!(root(&doc), 8);
-    // A trailer that leads nowhere is no better than none.
-    let end = "trailer << /Root 77 0 R >> startxref\n3\n%%EOF\n";
-    let doc = rebuilt(&without_table(page("q Q"), end));
-    assert_eq!(root(&doc), 1);
+    pdf.object(8, b"<< /Type /Catalog /Pages 2 0 R >>");
+    let end = format!("{END}{}", END.replace("1 0", "8 0"));
+    assert_eq!(root(&rebuilt(&without_table(pdf, &end))), 8);
+}
+
+#[test]
+fn updates_count_only_if_they_are_whole() {
+    let with = |update: &str| {
+        let pdf = without_table(page("q Q"), &format!("{END}{update}"));
+        load(&pdf)
+            .ok()
+            .map(|loaded| content(&loaded.doc).trim_ascii().to_vec())
+    };
+    let new = "4 0 obj << /Length 3 >> stream\nnew\nendstream endobj";
+    assert_eq!(with("").unwrap(), b"q Q");
+    assert_eq!(with(&format!("{new}{END}")).unwrap(), b"new");
+    let comment = format!("% 4 0 obj (no) endobj\n{END}");
+    assert_eq!(with(&comment).unwrap(), b"q Q");
+    // Cut short, wherever that is.
+    for cut in 1..=new.len() {
+        assert_eq!(with(&new[..cut]), None, "{}", &new[..cut]);
+    }
+    // The new copy cannot be read, or not be told to be one.
+    for bad in [
+        "4 0 obj endobj",
+        "4 0 obj << /A ) >> endobj",
+        "4 0 %\nobj (new) endobj",
+    ] {
+        assert_eq!(with(&format!("{bad}{END}")), None, "{bad}");
+    }
+    // An object stream that cannot be read may hold a new copy.
+    let bad = "9 0 obj << /Type /ObjStm /N 1 /First 4 /Filter /No /Length 3 >> stream\nnew\nendstream endobj";
+    let end = END.replace("/Root", "/Prev 5 /Root");
+    assert_eq!(with(&format!("{bad}{end}")), None);
+}
+
+#[test]
+fn data_that_may_go_on_is_not_guessed_at() {
+    let with = |length: &str, data: &str| {
+        let mut pdf = page("q Q");
+        pdf.stream(7, &format!("/Length {length}"), data.as_bytes());
+        load(&without_table(pdf, END)).is_ok()
+    };
+    let inner = "4 0 obj << /Length 2 >> stream\nno\nendstream endobj\n8 0 obj (no) endobj\n";
+    assert!(with(&inner.len().to_string(), inner));
+    assert!(with("1", "no objects"));
+    for length in ["1", "99999", "77 0 R", "(x)"] {
+        assert!(!with(length, inner), "{length}");
+    }
+    // The file ends in it, or it does not start as it must.
+    for object in [
+        "8 0 obj << /Length 9 >> stream\nno",
+        "8 0 obj << /Length 2 >> stream no\nendstream endobj",
+    ] {
+        let end = format!("\ntrailer << /Root 1 0 R >>\n{object}");
+        assert!(load(&without_table(page("q Q"), &end)).is_err(), "{object}");
+    }
+}
+
+#[test]
+fn signs_of_encryption_are_not_ignored() {
+    let loads = |object: &str, end: &str| {
+        let mut pdf = page("q Q");
+        pdf.object(7, object.as_bytes());
+        load(&without_table(pdf, end)).is_ok()
+    };
+    assert!(loads("<< /Filter /X /V 1 >>", END));
+    for keys in ["/O (o) /U (u)", "/Recipients [(r)]", "/CF << >>"] {
+        let dict = format!("<< /Filter 12 0 R /V 1 {keys} >>");
+        assert!(!loads(&dict, END), "{keys}");
+    }
+    assert!(!loads("<< /Encrypt 5 0 R >>", END));
+    assert!(!loads("(x)", &format!("\n/Encrypt 5 0 R >>{END}")));
+    // Trailers that do not agree.
+    let encrypted = END.replace("/Root", "/Encrypt 5 0 R /Root");
+    assert!(!loads("(x)", &format!("{encrypted}{END}")));
+    assert!(!loads("(x)", &format!("{END}{encrypted}")));
+    let null = END.replace("/Root", "/Encrypt null /Root");
+    assert!(loads("(x)", &format!("{null}{END}")));
 }
 
 #[test]
@@ -138,6 +215,24 @@ fn object_streams_no_longer_used_are_ignored() {
         let end = format!("trailer << /Root 1 0 R {key} >> startxref\n3\n%%EOF");
         assert!(load(&write(&end)).is_err());
     }
+}
+
+#[test]
+fn object_streams_count_from_where_they_are_written() {
+    let write = |containers: [(u32, u32, &str); 2]| {
+        let mut pdf = page("q Q");
+        pdf.bytes.extend(b"\ntrailer << /Root 1 0 R >>\n");
+        for (container, number, member) in containers {
+            pdf.object_stream(container, &[(number, member)], true);
+        }
+        load(&without_table(pdf, "")).map(|loaded| loaded.doc)
+    };
+    // They are in use if they come after a trailer that leads to none.
+    let doc = write([(9, 6, "(old)"), (8, 6, "(new)")]).unwrap();
+    let string = doc.get_object((6, 0)).unwrap().as_str().unwrap();
+    assert_eq!(string, b"new");
+    // One inside another is not possible.
+    assert!(write([(8, 6, "(x)"), (9, 8, "(x)")]).is_err());
 }
 
 #[test]
@@ -160,8 +255,7 @@ fn errors_stay_when_nothing_is_found() {
 
 #[test]
 fn a_document_with_something_missing_is_refused() {
-    let loads = |pdf: Pdf, end: &str| load(&without_table(pdf, end)).is_ok();
-    let with_font = |font: &str| {
+    let loads = |font: &str| {
         let mut pdf = page("q Q");
         let page = "/Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R";
         let page = format!("<< {page} /Resources << /Font << /F {font} >> >> >>");
@@ -169,18 +263,10 @@ fn a_document_with_something_missing_is_refused() {
         pdf.object(5, b"<< /Type /Font >>");
         // Not used, so what it lacks does not matter.
         pdf.object(6, b"[99 0 R]");
-        pdf
+        load(&without_table(pdf, END)).is_ok()
     };
-    assert!(loads(with_font("5 0 R"), ""));
-    assert!(!loads(with_font("7 0 R"), ""));
-    // The file ends in a stream: a new one, or a new copy.
-    let cut = "0 obj << /Length 9 >> stream\n(cut";
-    assert!(!loads(with_font("7 0 R"), &format!("7 {cut}")));
-    assert!(!loads(with_font("5 0 R"), &format!("5 {cut}")));
-    assert!(loads(with_font("5 0 R"), &format!("7 {cut}")));
-    // Its data is all there, only what follows is not.
-    let whole = "7 0 obj << /Length 4 >> stream\n(cut";
-    assert!(loads(with_font("7 0 R"), whole));
+    assert!(loads("5 0 R"));
+    assert!(!loads("7 0 R"));
 }
 
 #[test]
@@ -196,13 +282,6 @@ fn rebuilt_documents_are_refused_like_others() {
     };
     assert_eq!(refusal(&lost(aes("user"))), Refusal::Encrypted);
     assert_eq!(refusal(&lost(aes(""))), Refusal::Protected);
-    // Without the trailer there is no telling how to decrypt it, but that
-    // it is encrypted.
-    let mut pdf = aes("");
-    let table = pdf.windows(5).rposition(|w| w == b"/XRef").unwrap();
-    let start = pdf[..table].windows(6).rposition(|w| w == b"endobj");
-    pdf.truncate(start.unwrap() + 6);
-    assert_eq!(refusal(&pdf), Refusal::Encrypted);
     // Signed.
     let mut pdf = page("q Q");
     pdf.object(
@@ -226,19 +305,24 @@ fn rebuilding_is_logged() {
 
 #[test]
 fn looking_for_objects_is_bounded() {
-    // Headers whose objects do not end: strings and arrays give up soon, but
-    // a comment is looked at up to the end of the line, here of the file.
-    for (object, fails) in [("(", false), ("[", false), ("<</A(", false), ("%", true)] {
+    // Each could be looked at up to the end of the file, over and over.
+    for (repeated, fails) in [
+        ("7 0 obj(", false),
+        ("7 0 obj[", false),
+        ("7 0 obj<</A(", false),
+        ("7 0 obj%", false),
+        ("trailer%", true),
+    ] {
         let mut pdf = page("q Q").bytes;
-        for n in 10..40_000 {
-            pdf.extend(format!(" {n} 0 obj{object}").bytes());
-        }
+        pdf.extend(END.replace("startxref\n3\n%%EOF", "").bytes());
+        pdf.extend(format!(" {repeated}").repeat(100_000).bytes());
         let start = std::time::Instant::now();
-        assert_eq!(load(&pdf).is_err(), fails, "{object}");
-        assert!(start.elapsed().as_secs() < 20);
+        assert_eq!(load(&pdf).is_err(), fails, "{repeated}");
+        assert!(start.elapsed().as_secs() < 20, "{repeated}");
     }
     // Numbers that would take long to write.
     let mut pdf = page("q Q").bytes;
     pdf.extend(b"4294967294 0 obj (x) endobj");
+    pdf.extend(END.bytes());
     assert_eq!(rebuilt(&pdf).max_id, 4);
 }

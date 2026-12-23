@@ -158,15 +158,6 @@ fn load_rebuilt(input: &[u8]) -> Result<Loaded, LoadError> {
     };
     let mut loaded = load_objects(buf, sections, true, allowed, budget)?;
     loaded.rebuilt = true;
-    let doc = &mut loaded.doc;
-    if !is_closed(doc)
-        && !doc
-            .catalog()
-            .is_ok_and(|catalog| catalog.get(b"Pages").is_ok())
-        && let Some(root) = rebuild::find_root(&doc.reference_table, &doc.objects)
-    {
-        doc.trailer.set("Root", root);
-    }
     Ok(loaded)
 }
 

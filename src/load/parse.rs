@@ -74,7 +74,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) end: usize,
 }
 
-fn is_whitespace(c: u8) -> bool {
+pub(crate) fn is_whitespace(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\0' | b'\x0C')
 }
 
@@ -87,7 +87,7 @@ fn is_delimiter(c: u8) -> bool {
     b"()<>[]{}/%".contains(&c)
 }
 
-fn is_regular(c: u8) -> bool {
+pub(crate) fn is_regular(c: u8) -> bool {
     !is_whitespace(c) && !is_delimiter(c)
 }
 
@@ -759,12 +759,21 @@ impl<'a> Parser<'a> {
         self.space(p)
     }
 
-    /// A dictionary at `p`, as a trailer is read, and where it ends.
+    /// Where the whitespace at `p` ends.
+    pub(crate) fn skip_blanks(&self, p: usize) -> usize {
+        let rest = self.buf.get(p..).unwrap_or_default();
+        p + rest.iter().take_while(|&&c| is_whitespace(c)).count()
+    }
+
+    /// A dictionary after any whitespace and comments at `p`, as a trailer is
+    /// read, and where it ends.
     pub(crate) fn dictionary_at(&mut self, p: usize) -> Result<(Dictionary, usize), ParseError> {
-        self.scan(p, |parser| match parser.dictionary(p, MAX_NESTING) {
-            Ok(found) => Ok(found),
-            Err(Stop::Budget) => Err(ParseError::Budget),
-            Err(_) => Err(ParseError::Syntax),
+        self.scan(p, |parser| {
+            match parser.dictionary(parser.space(p), MAX_NESTING) {
+                Ok(found) => Ok(found),
+                Err(Stop::Budget) => Err(ParseError::Budget),
+                Err(_) => Err(ParseError::Syntax),
+            }
         })
     }
 
