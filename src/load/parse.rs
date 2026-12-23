@@ -67,8 +67,6 @@ pub(crate) struct Parser<'a> {
     pub(crate) blocks: bool,
     /// Whether the last object read is a stream that `repair` changed.
     pub(crate) repaired: bool,
-    /// Whether data searched for its end went on to that of the file.
-    pub(crate) cut: std::cell::Cell<bool>,
     /// Where the last object read ends. One that is a stream whose length is
     /// not known ends where its data starts.
     pub(crate) end: usize,
@@ -110,7 +108,6 @@ impl<'a> Parser<'a> {
             repair: false,
             blocks: false,
             repaired: false,
-            cut: std::cell::Cell::new(false),
             end: 0,
         }
     }
@@ -587,8 +584,7 @@ impl<'a> Parser<'a> {
                 return (end, false);
             }
         }
-        let keyword = self.end_keyword(start);
-        let found = keyword.unwrap_or(self.buf.len());
+        let found = self.end_keyword(start);
         if let Some(end) = declared
             && let Some(between) = self.buf.get(end..found)
             && between.len() <= MAX_BLANKS
@@ -596,7 +592,6 @@ impl<'a> Parser<'a> {
         {
             return (end, false);
         }
-        self.cut.set(keyword.is_none());
         let crlf = self.buf[..start].ends_with(b"\r\n");
         let data = &self.buf[start..found];
         let (usual, most) = match data {
@@ -618,8 +613,9 @@ impl<'a> Parser<'a> {
     /// Data may hold the same letters. So this is the first `endstream` that
     /// stands on a line of its own or that the end of the object follows; or
     /// the first `endobj` that the next object follows, if `endstream` was
-    /// left out. Failing those it is the first of either.
-    fn end_keyword(&self, start: usize) -> Option<usize> {
+    /// left out. Failing those it is the first of either, or the end of the
+    /// file.
+    fn end_keyword(&self, start: usize) -> usize {
         // What follows a keyword, a few bytes at most.
         let after = |p: usize| {
             let rest = self.buf.get(p..).unwrap_or_default();
@@ -662,12 +658,12 @@ impl<'a> Parser<'a> {
             };
             if ends {
                 self.look(start + at);
-                return Some(start + at);
+                return start + at;
             }
             first.get_or_insert(start + at);
         }
         self.look(self.buf.len());
-        first
+        first.unwrap_or(self.buf.len())
     }
 
     /// [`Parser::find_end`] for a stream whose length was not known when it
@@ -690,7 +686,6 @@ impl<'a> Parser<'a> {
         length: &mut dyn FnMut(ObjectId, &mut Budget) -> Option<i64>,
     ) -> Result<(ObjectId, Object), ParseError> {
         self.repaired = false;
-        self.cut.set(false);
         self.scan(offset, |parser| {
             parser.indirect_object_at(offset, expected, length)
         })

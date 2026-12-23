@@ -1,17 +1,17 @@
-//! Finding the objects of a document whose cross-reference sections cannot
-//! be read, or do not lead to a page, by reading the whole file from start to
+//! Finding the objects of a document whose cross-reference table is in the
+//! wrong place or has wrong offsets, by reading the whole file from start to
 //! end.
-//!
-//! Of several copies of an object the last counts, as an update is appended
-//! to the file; an object in an object stream counts as written where that
-//! stream is.
 //!
 //! What is found may be out of date or not the document's own without any
 //! sign of it in the document. Such a file was refused before this existed,
 //! and still is wherever there is doubt ([`DOUBT`]): it is better not read
-//! than read as what it is not. So nothing in the file may be left
-//! unexplained, and what its cross-reference sections say must agree with
-//! what is found. Only the offsets in them are not looked at.
+//! than read as what it is not.
+//!
+//! So only a file that was written in one go is read, with nothing wrong but
+//! where its table is and the offsets in it. A file that was updated holds
+//! older copies of its objects, and damage can remove what tells that they
+//! are old. Every byte outside of streams must make sense, streams must have
+//! the length they say, and the table must list what is found.
 
 use std::collections::{HashMap, HashSet};
 
@@ -28,56 +28,73 @@ const TOO_MUCH: LoadError = LoadError::Budget("a document without its cross-refe
 /// not be read is what gets reported.
 const DOUBT: LoadError = LoadError::Xref;
 
+/// What a cross-reference section says about an object.
+#[derive(Clone, Copy, PartialEq)]
+enum Claim {
+    Free,
+    /// It stands on its own.
+    Own,
+    /// It is in this object stream.
+    In(u32),
+}
+
+/// What is found in a file.
+struct Found {
+    xref: Xref,
+    /// Object streams.
+    containers: Vec<u32>,
+    /// Cross-reference streams, which need not list themselves.
+    lists: Vec<u32>,
+    /// The trailer, or the dictionary of the cross-reference stream, of each
+    /// section.
+    trailers: Vec<Dictionary>,
+    /// What the sections say.
+    claims: HashMap<u32, Claim>,
+    /// Whether the first object says that the file is linearized, which has
+    /// two sections: one for the first page, that leads to the other.
+    linearized: bool,
+    /// Whether anything but a trailer says that the document is encrypted.
+    encrypted: bool,
+}
+
 /// Entries for the objects found in `buf`, and the trailer.
 pub(crate) fn rebuild(buf: &[u8], budget: &mut Budget) -> Result<(Xref, Dictionary), LoadError> {
     let mut found = scan(buf, budget)?;
-    let mut trailer = None;
-    for (index, candidate) in found.trailers.iter().enumerate() {
-        if candidate.has(b"Root") {
-            trailer = Some(candidate);
-        } else if !(found.linearized && index == 1) {
-            // Only the second section of a linearized file may do without.
-            return Err(DOUBT);
+    let mut trailer = match &found.trailers[..] {
+        [only] if !found.linearized && !only.has(b"Prev") => only,
+        [first, second] if found.linearized && first.has(b"Prev") && !second.has(b"Prev") => {
+            // The second need not say much.
+            for key in [&b"Encrypt"[..], b"Root"] {
+                let value = second.get(key).ok();
+                if value.is_some() && value != first.get(key).ok() {
+                    return Err(DOUBT);
+                }
+            }
+            first
         }
+        _ => return Err(DOUBT),
     }
-    let mut trailer = trailer.ok_or(DOUBT)?.clone();
-    // All must agree on whether and how the document is encrypted.
-    let how = |trailer: &Dictionary| {
-        let encrypt = trailer.get(b"Encrypt").ok().cloned();
-        encrypt.filter(|encrypt| !matches!(encrypt, Object::Null))
-    };
-    let first_id = |trailer: &Dictionary| {
-        let id = trailer.get(b"ID").and_then(Object::as_array).ok()?;
-        id.first().cloned()
-    };
-    let encrypted = how(&trailer);
-    for other in &found.trailers {
-        let (rooted, other_how) = (other.has(b"Root"), how(other));
-        if (rooted || other_how.is_some()) && other_how != encrypted
-            || rooted && encrypted.is_some() && first_id(other) != first_id(&trailer)
-        {
-            return Err(DOUBT);
-        }
-    }
-    if encrypted.is_none() && found.encrypted {
+    .clone();
+    if !trailer.has(b"Root") || found.trailers.iter().any(|t| t.has(b"XRefStm")) {
         return Err(DOUBT);
     }
-
-    let decryptor = match &encrypted {
+    let encrypt = trailer.get(b"Encrypt").ok();
+    let encrypt = encrypt.filter(|encrypt| !matches!(encrypt, Object::Null));
+    if encrypt.is_none() && found.encrypted {
+        return Err(DOUBT);
+    }
+    let decryptor = match encrypt {
         Some(Object::Reference(id)) => decryptor(buf, &found.xref, *id, &trailer, budget)?,
         _ => None,
     };
     // The object streams of a document that stays closed cannot be read, and
     // neither can it be used.
-    if decryptor.is_some() || encrypted.is_none() {
-        if found.object_streams {
-            add_members(buf, &mut found, decryptor.as_ref(), budget)?;
-        }
+    if decryptor.is_some() || encrypt.is_none() {
+        add_members(buf, &mut found, decryptor.as_ref(), budget)?;
         found.compare()?;
     }
     for key in [
         &b"Prev"[..],
-        b"XRefStm",
         b"Length",
         b"W",
         b"Index",
@@ -90,126 +107,44 @@ pub(crate) fn rebuild(buf: &[u8], budget: &mut Budget) -> Result<(Xref, Dictiona
     Ok((found.xref, trailer))
 }
 
-/// Whether everything the document refers to is there. A file cut short
-/// misses some, and compressing the rest would pass for the whole.
+/// Whether everything that was found could be read, and is all that the
+/// document refers to.
 pub(crate) fn is_whole(doc: &Document) -> bool {
-    crate::reachable(doc)
-        .iter()
-        .all(|id| doc.objects.contains_key(id))
-}
-
-/// Where an object, or the object stream it is in, is written.
-fn written_at(xref: &Xref, number: u32) -> Option<u32> {
-    match *xref.get(number)? {
-        XrefEntry::Normal { offset, .. } => Some(offset),
-        XrefEntry::Compressed { container, .. } => match *xref.get(container)? {
-            XrefEntry::Normal { offset, .. } => Some(offset),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// What a cross-reference section says about an object.
-#[derive(Clone, Copy)]
-enum Claim {
-    Free,
-    /// It stands on its own.
-    Own,
-    /// It is in this object stream.
-    In(u32),
-}
-
-struct Found {
-    xref: Xref,
-    /// Object streams.
-    containers: Vec<u32>,
-    /// Whether those can be in use. Only a cross-reference stream lists what
-    /// is in them: a document whose last trailer leads to none may still
-    /// carry the object streams of the file it was made from.
-    object_streams: bool,
-    /// Trailers and the dictionaries of cross-reference streams.
-    trailers: Vec<Dictionary>,
-    /// Whether the first object says that the file is linearized: that the
-    /// first of its sections comes before what the second lists.
-    linearized: bool,
-    /// Whether anything but a trailer says that the document is encrypted.
-    encrypted: bool,
-    /// What the sections say, the last one that lists an object counting.
-    claims: HashMap<u32, Claim>,
-    /// Whether every section could be read.
-    all_read: bool,
-    /// Whether an object has several copies.
-    copies: bool,
-    /// The objects written after the first revision.
-    later: Vec<u32>,
-    /// Where the last revision starts.
-    revision: usize,
+    let is_there = |id: &ObjectId| doc.objects.contains_key(id);
+    let numbers: HashSet<u32> = doc.objects.keys().map(|id| id.0).collect();
+    let found = doc.reference_table.entries.keys();
+    let unread = found.filter(|number| !numbers.contains(number)).count();
+    // The encryption dictionary of a decrypted document is left out.
+    unread == usize::from(doc.encryption_state.is_some())
+        && crate::reachable(doc).iter().all(is_there)
 }
 
 impl Found {
-    /// Take what a section says, or that it cannot be read, and its trailer.
-    /// The objects that an update lists must be in it.
-    fn section(
-        &mut self,
-        rows: Option<Vec<(u32, Claim)>>,
-        trailer: Dictionary,
-        classic: bool,
-    ) -> Result<(), LoadError> {
-        let hybrid = trailer.has(b"XRefStm");
-        let updates = trailer.has(b"Prev") && self.revision > 0;
-        if !(self.linearized && self.trailers.len() == 1) {
-            self.object_streams = !classic || hybrid || trailer.has(b"Prev");
+    fn insert(&mut self, number: u32, entry: XrefEntry) -> Result<(), LoadError> {
+        if number == 0 || number > MAX_NUMBER || self.xref.get(number).is_some() {
+            return Err(DOUBT);
         }
-        self.all_read &= rows.is_some();
-        for (number, claim) in rows.unwrap_or_default() {
-            match claim {
-                // Hidden from readers that do not know object streams.
-                Claim::Free if hybrid => continue,
-                Claim::Own if updates => {
-                    let at = written_at(&self.xref, number);
-                    if at.is_some_and(|at| (at as usize) < self.revision) {
-                        return Err(DOUBT);
-                    }
-                }
-                _ => {}
-            }
-            self.claims.insert(number, claim);
-        }
-        self.trailers.push(trailer);
+        self.xref.insert(number, entry);
         Ok(())
     }
 
-    /// Compare what was found with what the sections say.
-    fn compare(&mut self) -> Result<(), LoadError> {
-        // Without that nothing tells which copy counts.
-        if !self.all_read && (self.copies || self.trailers.len() > 1) {
-            return Err(DOUBT);
-        }
-        // Its number may be damaged, and the older copy of another object
-        // pass for it.
-        if self.all_read && self.later.iter().any(|n| !self.claims.contains_key(n)) {
-            return Err(DOUBT);
-        }
-        for (&number, claim) in &self.claims {
-            let agrees = match (self.xref.get(number), claim) {
-                // It does not matter unless something refers to it.
-                (None, _) => true,
-                (Some(_), Claim::Free) => {
-                    self.xref.entries.remove(&number);
-                    true
-                }
-                (Some(XrefEntry::Normal { .. }), Claim::Own) => true,
-                (Some(XrefEntry::Compressed { container, .. }), Claim::In(claimed)) => {
-                    container == claimed
+    /// Compare what is found with what the sections say.
+    fn compare(&self) -> Result<(), LoadError> {
+        let found = self.xref.entries.iter().all(|(number, entry)| {
+            match (entry, self.claims.get(number)) {
+                (XrefEntry::Normal { .. }, Some(Claim::Own)) => true,
+                (XrefEntry::Normal { .. }, _) => self.lists.contains(number),
+                (XrefEntry::Compressed { container, .. }, claim) => {
+                    claim == Some(&Claim::In(*container))
                 }
                 _ => false,
-            };
-            if !agrees {
-                return Err(DOUBT);
             }
-        }
-        Ok(())
+        });
+        let listed = self
+            .claims
+            .iter()
+            .all(|(number, claim)| *claim == Claim::Free || self.xref.get(*number).is_some());
+        if found && listed { Ok(()) } else { Err(DOUBT) }
     }
 }
 
@@ -219,10 +154,9 @@ fn scan(buf: &[u8], budget: &mut Budget) -> Result<Found, LoadError> {
         .scanned
         .checked_sub(buf.len() as u64)
         .ok_or(TOO_MUCH)?;
-    let headers = headers(buf)?;
-    // Where each number is written last, going by the headers alone: enough
-    // to look up lengths, which count only if they lead to `endstream`.
-    let last: HashMap<ObjectId, usize> = headers.iter().map(|&(at, id)| (id, at)).collect();
+    // Going by what looks like a header: enough to look up lengths, which
+    // must lead to `endstream`.
+    let last = headers(buf)?;
     let mut lengths: HashMap<ObjectId, Option<i64>> = HashMap::new();
     let mut out_of_budget = false;
     let mut length = |id: ObjectId, budget: &mut Budget| {
@@ -241,47 +175,55 @@ fn scan(buf: &[u8], budget: &mut Budget) -> Result<Found, LoadError> {
     let mut found = Found {
         xref: Xref::new(0, XrefType::CrossReferenceTable),
         containers: Vec::new(),
-        object_streams: true,
+        lists: Vec::new(),
         trailers: Vec::new(),
+        claims: HashMap::new(),
         linearized: false,
         encrypted: false,
-        claims: HashMap::new(),
-        all_read: true,
-        copies: false,
-        later: Vec::new(),
-        revision: 0,
     };
     let mut parser = Parser::new(buf, *budget);
     parser.repair = true;
     let mut spend = Spend::new();
-    // Whether objects follow the last section: a file, or an update, that was
-    // not written to its end.
-    let mut unfinished = false;
-    let mut rows = None;
+    // Whether the last thing read is a section: `startxref` must follow one,
+    // and the file must end after that.
+    let mut after_section = false;
+    let mut ended = false;
     let mut p = 0;
     loop {
-        p = blanks(buf, p);
+        let start = blanks(buf, p);
+        if has_gap(&buf[p..start]) {
+            return Err(DOUBT);
+        }
+        p = start;
         let rest = &buf[p..];
         if rest.is_empty() {
             break;
         }
-        if rest.starts_with(b"%%EOF") {
-            p += 5;
-        } else if rest[0] == b'%' {
+        if after_section {
+            let end = rest.starts_with(b"startxref").then(|| end(buf, p + 9));
+            p = end.flatten().ok_or(DOUBT)?;
+            (after_section, ended) = (false, true);
+            continue;
+        }
+        if rest[0] == b'%' {
             let line = rest.iter().take_while(|c| !matches!(c, b'\r' | b'\n'));
             let line = &rest[..line.count()];
+            // Another document, or what may have been something else.
             let hides = |word: &[u8]| line.windows(word.len()).any(|w| w == word);
-            // Another document, or what may have been an object.
-            if p > 0 && line.starts_with(b"%PDF-") || hides(b"obj") || hides(b"trailer") {
+            if p > 0 && (hides(b"%PDF-") || hides(b"%%EOF"))
+                || hides(b"obj")
+                || hides(b"trailer")
+                || has_gap(line)
+            {
                 return Err(DOUBT);
             }
             p += line.len();
-        } else if rest.starts_with(b"xref") {
-            (rows, p) = table(buf, p + 4, &mut spend)?;
-            if !buf[p..].starts_with(b"trailer") {
-                return Err(DOUBT);
-            }
-        } else if rest.starts_with(b"trailer") {
+            continue;
+        }
+        ended = false;
+        if rest.starts_with(b"xref") {
+            let rows;
+            (rows, p) = table(buf, p + 4, &mut spend)?.ok_or(DOUBT)?;
             let trailer = match parser.dictionary_at(p + 7) {
                 Ok((trailer, end)) => {
                     p = end;
@@ -290,103 +232,87 @@ fn scan(buf: &[u8], budget: &mut Budget) -> Result<Found, LoadError> {
                 Err(ParseError::Budget) => return Err(TOO_MUCH),
                 Err(_) => return Err(DOUBT),
             };
-            found.section(rows.take(), trailer, true)?;
-            unfinished = false;
-        } else if rest.starts_with(b"startxref") {
-            found.revision = p;
-            p = digits(buf, blanks(buf, p + 9));
-        } else {
-            let ((number, generation), _) = header_at(buf, p).ok_or(DOUBT)?;
-            let offset = u32::try_from(p).map_err(|_| DOUBT)?;
-            if number == 0 || number > MAX_NUMBER {
+            if has_gap(&buf[start..p]) {
                 return Err(DOUBT);
             }
-            // An older copy will not do for one that cannot be read.
-            let object = match parser.indirect_object(p, None, &mut length) {
-                Ok((_, object)) => object,
-                Err(ParseError::Budget) => return Err(TOO_MUCH),
-                Err(_) => return Err(DOUBT),
-            };
-            let mut end = parser.end;
-            let mut data = None;
-            if let Object::Stream(stream) = &object {
-                let mut searched = parser.repaired;
-                let mut start = end;
-                if let Some(from) = stream.start_position {
-                    (end, _) = parser.stream_end(from, None).map_err(|_| TOO_MUCH)?;
-                    data = Some(&buf[from..end]);
-                    (searched, start) = (true, from);
-                } else if searched {
-                    start = end - stream.content.len();
-                }
-                // The file ends in the stream; or its data seems to hold
-                // objects, so that its end may be that of one of them.
-                if parser.cut.get() || searched && holds_objects(&buf[start..end]) {
-                    return Err(DOUBT);
-                }
-            }
-            for keyword in [&b"endstream"[..], b"endobj"] {
-                let next = blanks(buf, end);
-                if buf[next..].starts_with(keyword) {
-                    end = next + keyword.len();
-                }
-            }
-            p = end;
-
-            // One written twice in one go is not an update.
-            if let Some(&XrefEntry::Normal { offset, .. }) = found.xref.get(number) {
-                if offset as usize >= found.revision {
-                    return Err(DOUBT);
-                }
-                found.copies = true;
-            }
-            let entry = XrefEntry::Normal { offset, generation };
-            found.xref.insert(number, entry);
-            unfinished = true;
-            let lists = matches!(&object, Object::Stream(s) if s.dict.has_type(b"XRef"));
-            if found.revision > 0 && !lists {
-                found.later.push(number);
-            }
-            let dict = match &object {
-                Object::Stream(stream) => &stream.dict,
-                Object::Dictionary(dict) => dict,
-                _ => continue,
-            };
-            if headers
-                .first()
-                .is_some_and(|&(at, _)| at == offset as usize)
-            {
-                found.linearized = dict.has(b"Linearized");
-            }
-            if dict.has_type(b"ObjStm") {
-                found.containers.push(number);
-            }
-            if !lists {
-                found.encrypted |= dict.has(b"Encrypt") || tells_encryption(dict);
-                continue;
-            }
-            let trailer = dict.clone();
-            let rows = match object {
-                Object::Stream(mut stream) => {
-                    if let Some(data) = data {
-                        stream.set_content(data.to_vec());
-                    }
-                    stream_rows(stream, &mut spend)?
-                }
-                _ => None,
-            };
-            found.section(rows, trailer, false)?;
-            unfinished = false;
+            found.claims.extend(rows);
+            found.trailers.push(trailer);
+            after_section = true;
+            continue;
         }
+
+        let ((number, generation), _) = header_at(buf, p).ok_or(DOUBT)?;
+        let object = match parser.indirect_object(p, None, &mut length) {
+            Ok((_, object)) => object,
+            Err(ParseError::Budget) => return Err(TOO_MUCH),
+            Err(_) => return Err(DOUBT),
+        };
+        p = parser.end;
+        let mut data = 0;
+        if let Object::Stream(stream) = &object {
+            // The length is wrong or unknown.
+            if parser.repaired || stream.start_position.is_some() {
+                return Err(DOUBT);
+            }
+            data = stream.content.len();
+        }
+        // What comes before the data, that is, which ends the object but for
+        // a line end and `endstream`.
+        if has_gap(&buf[start..p.saturating_sub(data).max(start)]) {
+            return Err(DOUBT);
+        }
+        for keyword in [&b"endstream"[..], b"endobj"] {
+            let next = blanks(buf, p);
+            if buf[next..].starts_with(keyword) {
+                p = next + keyword.len();
+            }
+        }
+
+        let first = found.xref.entries.is_empty();
+        let offset = u32::try_from(start).map_err(|_| DOUBT)?;
+        found.insert(number, XrefEntry::Normal { offset, generation })?;
+        let dict = match &object {
+            Object::Stream(stream) => &stream.dict,
+            Object::Dictionary(dict) => dict,
+            _ => continue,
+        };
+        found.linearized |= first && dict.has(b"Linearized");
+        if dict.has_type(b"ObjStm") {
+            found.containers.push(number);
+        }
+        if !dict.has_type(b"XRef") {
+            found.encrypted |= dict.has(b"Encrypt") || tells_encryption(dict);
+            continue;
+        }
+        let trailer = dict.clone();
+        let Object::Stream(stream) = object else {
+            return Err(DOUBT);
+        };
+        let rows = stream_rows(stream, &mut spend)?.ok_or(DOUBT)?;
+        found.lists.push(number);
+        found.claims.extend(rows);
+        found.trailers.push(trailer);
+        after_section = true;
     }
     *budget = parser.budget();
     if out_of_budget {
         return Err(TOO_MUCH);
     }
-    if unfinished {
-        return Err(DOUBT);
-    }
-    Ok(found)
+    if ended { Ok(found) } else { Err(DOUBT) }
+}
+
+/// Where the `%%EOF` after `startxref` ends, whose number is at `p`. One past
+/// the end of the file tells that a part of it is gone.
+fn end(buf: &[u8], p: usize) -> Option<usize> {
+    let (offset, p) = number_at::<usize>(buf, blanks(buf, p))?;
+    let eof = blanks(buf, p);
+    (offset < buf.len() && buf[eof..].starts_with(b"%%EOF")).then_some(eof + 5)
+}
+
+/// Whether part of `syntax` seems to have been zeroed. As it is whitespace
+/// that would not be noticed.
+fn has_gap(syntax: &[u8]) -> bool {
+    syntax.windows(8).any(|w| w == [0; 8])
 }
 
 /// Where the whitespace at `p` ends.
@@ -415,17 +341,10 @@ fn header_at(buf: &[u8], p: usize) -> Option<(ObjectId, usize)> {
     (p > end && buf[q..].starts_with(b"obj")).then_some(((number, generation), q + 3))
 }
 
-/// Whether there is a trace of an object in `data`, even of a damaged one.
-fn holds_objects(data: &[u8]) -> bool {
-    data.windows(6).any(|w| w == b"stream" || w == b"endobj")
-        || data
-            .windows(4)
-            .any(|w| is_whitespace(w[0]) && &w[1..] == b"obj")
-}
-
-/// Everything in `buf` that looks like the header of an object, wherever.
-fn headers(buf: &[u8]) -> Result<Vec<(usize, ObjectId)>, LoadError> {
-    let mut headers = Vec::new();
+/// Where each object is written last, going by everything that looks like the
+/// header of one.
+fn headers(buf: &[u8]) -> Result<HashMap<ObjectId, usize>, LoadError> {
+    let mut headers = HashMap::new();
     for (at, _) in buf.windows(3).enumerate().filter(|(_, w)| w == b"obj") {
         let Some(start) = header_before(buf, at) else {
             continue;
@@ -434,7 +353,7 @@ fn headers(buf: &[u8]) -> Result<Vec<(usize, ObjectId)>, LoadError> {
             if headers.len() as u64 >= MAX_ROWS {
                 return Err(TOO_MUCH);
             }
-            headers.push((start, id));
+            headers.insert(id, start);
         }
     }
     Ok(headers)
@@ -456,65 +375,51 @@ fn header_before(buf: &[u8], at: usize) -> Option<usize> {
     (generation < end && gap < generation && number < gap).then_some(number)
 }
 
-/// What the table after `xref` says, or none if it is not as it must be, and
-/// where its trailer starts. How lines end does not matter.
+/// What the table after `xref` says, and where its trailer starts; none if it
+/// is not as it must be. How lines end does not matter.
 #[expect(clippy::type_complexity)]
 fn table(
     buf: &[u8],
     start: usize,
     spend: &mut Spend,
-) -> Result<(Option<Vec<(u32, Claim)>>, usize), LoadError> {
+) -> Result<Option<(Vec<(u32, Claim)>, usize)>, LoadError> {
     let mut rows = Vec::new();
     // The number of the next row, and how many are to come.
-    let mut subsection = (0u32, 0u32);
+    let (mut next, mut left) = (0u32, 0u32);
     let mut p = blanks(buf, start);
-    let mut readable = true;
     while !buf[p..].starts_with(b"trailer") {
         let numbers = number_at::<u32>(buf, p).and_then(|(first, end)| {
             let (second, end) = number_at::<u32>(buf, blanks(buf, end))?;
             Some((first, second, blanks(buf, end)))
         });
         let Some((first, second, end)) = numbers else {
-            readable = false;
-            break;
+            return Ok(None);
         };
+        if left == 0 {
+            (next, left) = (first, second);
+            p = end;
+            continue;
+        }
         let claim = match buf.get(end) {
+            // Nothing can be there. Some writers list what they left out so.
+            Some(b'n') if first == 0 => Claim::Free,
             Some(b'n') => Claim::Own,
             Some(b'f') => Claim::Free,
-            _ if subsection.1 == 0 => {
-                subsection = (first, second);
-                p = end;
-                continue;
-            }
-            _ => {
-                readable = false;
-                break;
-            }
+            _ => return Ok(None),
         };
         spend.row()?;
         // Tables that count from 1 though they start with object 0 are common.
-        if rows.is_empty() && subsection.0 == 1 && matches!(claim, Claim::Free) && second == 65535 {
-            subsection.0 = 0;
+        if rows.is_empty() && next == 1 && claim == Claim::Free && second == 65535 {
+            next = 0;
         }
-        let (Some(next), Some(left)) = (subsection.0.checked_add(1), subsection.1.checked_sub(1))
-        else {
-            readable = false;
-            break;
+        rows.push((next, claim));
+        let Some(after) = next.checked_add(1) else {
+            return Ok(None);
         };
-        rows.push((subsection.0, claim));
-        subsection = (next, left);
+        (next, left) = (after, left - 1);
         p = blanks(buf, end + 1);
     }
-    if readable && subsection.1 == 0 {
-        return Ok((Some(rows), p));
-    }
-    // Nothing else may be in what is skipped.
-    let skipped = buf[p..].windows(7).position(|w| w == b"trailer");
-    let end = p + skipped.ok_or(DOUBT)?;
-    if buf[p..end].windows(3).any(|w| w == b"obj") {
-        return Err(DOUBT);
-    }
-    Ok((None, end))
+    Ok((left == 0).then_some((rows, p)))
 }
 
 /// What a cross-reference stream says, or none if it cannot be read.
@@ -532,7 +437,7 @@ fn stream_rows(stream: Stream, spend: &mut Spend) -> Result<Option<Vec<(u32, Cla
         .into_iter()
         .flat_map(|(first, count)| (0..count).map(move |i| first.wrapping_add(i) as u32));
     let claim = |number| match entries.get(number) {
-        Some(XrefEntry::Normal { .. }) => Claim::Own,
+        Some(XrefEntry::Normal { offset: 1.., .. }) => Claim::Own,
         Some(XrefEntry::Compressed { container, .. }) => Claim::In(*container),
         _ => Claim::Free,
     };
@@ -577,33 +482,17 @@ fn add_members(
     decryptor: Option<&Decryptor>,
     budget: &mut Budget,
 ) -> Result<(), LoadError> {
-    // One written twice is listed twice.
-    let mut containers = std::mem::take(&mut found.containers);
-    containers.sort_unstable();
-    containers.dedup();
+    let containers = std::mem::take(&mut found.containers);
     let numbers = objects::member_numbers(buf, &found.xref, &containers, decryptor, budget)?;
-    let own: HashSet<u32> = containers.iter().copied().collect();
     let mut rows = 0;
     for (&container, numbers) in containers.iter().zip(numbers) {
-        let at = written_at(&found.xref, container);
-        // What it holds may be newer than what was found.
         for (index, number) in numbers.ok_or(DOUBT)?.into_iter().enumerate() {
             rows += 1;
             if rows > MAX_ROWS {
                 return Err(TOO_MUCH);
             }
-            if number == 0 || number > MAX_NUMBER || own.contains(&number) {
-                return Err(DOUBT);
-            }
-            let other = written_at(&found.xref, number);
-            found.copies |= other.is_some();
-            if other > at {
-                continue;
-            }
             let index = u16::try_from(index).map_err(|_| DOUBT)?;
-            found
-                .xref
-                .insert(number, XrefEntry::Compressed { container, index });
+            found.insert(number, XrefEntry::Compressed { container, index })?;
         }
     }
     Ok(())

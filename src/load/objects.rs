@@ -337,9 +337,11 @@ pub(crate) fn member_numbers(
             && reader.inflate(&mut stream)?
             && let Some((_, index)) = member_index(&stream)
         {
-            // An index in it has 16 bits; one more shows that there are too many.
-            let words = index.split_whitespace().take((2 << 16) + 1).step_by(2);
-            numbers = words.map(|word| word.parse().ok()).collect();
+            // An index in it has 16 bits; one more shows that there are too
+            // many. Each number comes with an offset.
+            let words = index.split_whitespace().take((2 << 16) + 2);
+            let words: Option<Vec<u32>> = words.map(|word| word.parse().ok()).collect();
+            numbers = words.map(|words| words.into_iter().step_by(2).collect());
         }
         reader.check()?;
         all.push(numbers);
