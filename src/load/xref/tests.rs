@@ -234,22 +234,15 @@ fn tables_read_as_before() {
 /// An update appended to `classic`, with a table or a stream, its `/Prev`
 /// pointing back.
 #[test]
-fn updates_and_hybrids_read_as_before() {
+fn updates_read_as_before() {
     let base = classic("/Size 3 /Root 1 0 R");
     let prev = String::from_utf8_lossy(&base).rfind("xref\n0 3").unwrap();
-    for extra in [
-        "",
-        " /XRefStm STM",
-        " /XRefStm 0",
-        " /XRefStm -5",
-        " /XRefStm 99999999",
-    ] {
+    for extra in ["", " /Size 9", " /Info 2 0 R"] {
         for update_kind in 0..3 {
             let mut pdf = base.clone();
             let three = pdf.len();
             pdf.extend_from_slice(b"3 0 obj\n(three)\nendobj\n");
-            let stm = pdf.len();
-            // Claims object 2 lives in a stream; the older table disagrees.
+            // Claims object 2 lives in a stream, but nothing leads to it.
             pdf.extend_from_slice(&xref_stream_object(
                 4,
                 " /Size 5",
@@ -257,7 +250,6 @@ fn updates_and_hybrids_read_as_before() {
                 &[(1, three as u32, 0), (2, 9, 0)],
                 false,
             ));
-            let extra = extra.replace("STM", &stm.to_string());
             let xref = pdf.len();
             match update_kind {
                 0 => pdf.extend_from_slice(
@@ -287,6 +279,81 @@ fn updates_and_hybrids_read_as_before() {
             );
             same(looped.as_bytes());
         }
+    }
+}
+
+/// A document of one section for each of `revisions`: the rows of a table
+/// and of the cross-reference stream that its `/XRefStm` leads to, as number
+/// and offset or container. The offset of that is `stm` if it is given.
+fn hybrid_of(revisions: &[(&[(u32, u32)], &[(u32, u32)])], stm: Option<i64>) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut prev = None;
+    for (own, hidden) in revisions {
+        let at = pdf.len() as i64;
+        let index: String = hidden.iter().map(|(n, _)| format!("{n} 1 ")).collect();
+        let rows: Vec<_> = hidden.iter().map(|(_, c)| (2, *c, 0)).collect();
+        let dict = format!(" /Size 9 /Index [{index}]");
+        pdf.extend(xref_stream_object(90, &dict, [1, 4, 1], &rows, false));
+        let xref = pdf.len();
+        let mut table = "xref\n0 1\n0000000000 65535 f \n".to_string();
+        for (n, offset) in *own {
+            table += &format!("{n} 1\n{offset:010} 00000 n \n");
+        }
+        for (n, _) in *hidden {
+            table += &format!("{n} 1\n0000000000 00000 f \n");
+        }
+        table += "trailer\n<< /Size 9";
+        if !hidden.is_empty() {
+            table += &format!(" /XRefStm {}", stm.unwrap_or(at));
+        }
+        if let Some(prev) = prev {
+            table += &format!(" /Prev {prev}");
+        }
+        pdf.extend(format!("{table} >>\n").bytes());
+        prev = Some(xref);
+    }
+    tail(&mut pdf, prev.unwrap());
+    pdf
+}
+
+#[test]
+fn hidden_objects_rank_with_the_section_that_lists_them() {
+    // Where object 3 is: at an offset, or in an object stream.
+    let place = |revisions: &[(&[(u32, u32)], &[(u32, u32)])]| {
+        let read = ours(&hybrid_of(revisions, None)).unwrap();
+        assert!(!read.trailer.has(b"XRefStm") && !read.trailer.has(b"Prev"));
+        match read.xref.get(3) {
+            Some(XrefEntry::Normal { offset, .. }) => (Some(*offset), None),
+            Some(XrefEntry::Compressed { container, .. }) => (None, Some(*container)),
+            _ => (None, None),
+        }
+    };
+    let (at, hidden) = (|n| (Some(n), None), |n| (None, Some(n)));
+    assert_eq!(place(&[(&[(1, 9)], &[(3, 20)])]), hidden(20));
+    // The table comes before the stream of the same section.
+    assert_eq!(place(&[(&[(3, 9)], &[(3, 20)])]), at(9));
+    // Updates that move it into an object stream, and out of it.
+    assert_eq!(place(&[(&[(3, 9)], &[]), (&[], &[(3, 20)])]), hidden(20));
+    assert_eq!(place(&[(&[], &[(3, 20)]), (&[(3, 9)], &[])]), at(9));
+    assert_eq!(place(&[(&[], &[(3, 20)]), (&[], &[(3, 21)])]), hidden(21));
+    // Sections in between count too.
+    let other: (&[(u32, u32)], &[(u32, u32)]) = (&[(4, 9)], &[]);
+    assert_eq!(
+        place(&[(&[(3, 9)], &[]), (&[], &[(3, 20)]), other]),
+        hidden(20)
+    );
+    assert_eq!(place(&[(&[], &[(3, 20)]), other]), hidden(20));
+}
+
+#[test]
+fn a_stream_of_hidden_objects_is_needed_if_there_are_older_ones() {
+    for stm in [3, -5, 99_999_999] {
+        let first: (&[(u32, u32)], &[(u32, u32)]) = (&[(3, 9)], &[]);
+        let update: (&[(u32, u32)], &[(u32, u32)]) = (&[], &[(3, 20)]);
+        assert!(ours(&hybrid_of(&[first, update], Some(stm))).is_err());
+        assert!(ours(&hybrid_of(&[first, update, first], Some(stm))).is_err());
+        let only = ours(&hybrid_of(&[update], Some(stm))).unwrap();
+        assert!(only.xref.get(3).is_none() && !only.trailer.has(b"XRefStm"));
     }
 }
 
@@ -511,6 +578,16 @@ fn rows_are_bounded() {
         "too much work reading cross-reference rows"
     );
     assert!(start.elapsed().as_secs() < 5);
+
+    // So it does those of a hybrid file, though they are not needed.
+    pdf.truncate(pdf.windows(9).rposition(|w| w == b"startxref").unwrap());
+    let xref = pdf.len();
+    pdf.extend(b"xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 /XRefStm 9 >>\n");
+    tail(&mut pdf, xref);
+    assert_eq!(
+        ours(&pdf).unwrap_err(),
+        "too much work reading cross-reference rows"
+    );
 
     // A width far past the data allocates nothing.
     let mut pdf = b"%PDF-1.7\n".to_vec();

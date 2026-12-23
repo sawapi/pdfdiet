@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### All builds
+
+- **A hybrid PDF that was updated could come out with old content.** Such a
+  file has a cross-reference table for old readers and a stream (`/XRefStm`)
+  for what they cannot read. If an update put a new copy of an object in an
+  object stream, the copy from before the update was used. The stream of
+  each section now counts before older sections.
+- The output no longer keeps the `/XRefStm` of a hybrid input, which leads
+  nowhere in it.
+
 ## 0.6.0
 
 ### All builds
