@@ -17,6 +17,9 @@
 - The output no longer keeps the `/XRefStm` of a hybrid input, which leads
   nowhere in it.
 
+- Crafted files with very many parentheses in a string, or very many
+  catalogs, no longer take long to write.
+
 ## 0.6.0
 
 ### All builds
