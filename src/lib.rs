@@ -56,6 +56,7 @@ mod parallel;
 mod recompress;
 mod subset;
 mod type1;
+mod write;
 
 pub use images::ImageInfo;
 
@@ -319,9 +320,7 @@ pub fn compress_bytes(
     }
     let mut stats = compress_document(&mut doc, opts)?;
     stats.log.splice(0..0, repaired);
-    let mut out = Vec::new();
-    doc.save_with_options(&mut out, compact_save_options())
-        .map_err(|e| pdf_error(e.into()))?;
+    let out = write::write(&doc).map_err(|write::TooLarge| load_error(load::LoadError::Output))?;
     Ok((out, stats))
 }
 
@@ -351,18 +350,6 @@ fn repairs_to_log(doc: &Document, repaired: &[ObjectId]) -> Vec<String> {
             )
         })
         .collect()
-}
-
-/// Serialization settings for the final write: pack non-stream objects into
-/// object streams and use a cross-reference stream (PDF 1.5). On dictionary-
-/// heavy documents the plain-text structure can be nearly half the file.
-fn compact_save_options() -> lopdf::SaveOptions {
-    lopdf::SaveOptions {
-        use_object_streams: true,
-        use_xref_streams: true,
-        linearize: false,
-        object_stream_config: Default::default(),
-    }
 }
 
 /// List the images embedded in a PDF byte buffer.
@@ -1220,9 +1207,7 @@ mod signature_tests {
         );
         let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
         doc.trailer.set("Root", catalog);
-        let mut bytes = Vec::new();
-        doc.save_with_options(&mut bytes, compact_save_options())
-            .unwrap();
+        let mut bytes = write::write(&doc).unwrap();
         assert!(compress_bytes(&bytes, &CompressOptions::default()).is_ok());
         // Rename the object stream's /First key (same length, so the xref
         // offsets stay valid): the loader can no longer parse that stream.
