@@ -21,7 +21,8 @@ pub(in crate::load) fn difference(pdf: &[u8]) -> Option<String> {
     if let Ok((_, Some(_))) = theirs {
         return None;
     }
-    match (load(pdf), theirs) {
+    let ours = crate::load::load_with(pdf, false).map(|loaded| loaded.doc);
+    match (ours, theirs) {
         (Ok(mut ours), Ok((mut doc, _))) => {
             // In an encrypted document this used to count from the object,
             // and strings in stream dictionaries were not decrypted.
@@ -543,6 +544,158 @@ fn objects_lost_in_object_streams_are_reported() {
     };
     assert_eq!(lost(&[(2, ")")], &updated), None);
     assert_eq!(lost(&[(2, "(two)"), (3, " ")], &unlisted), None);
+}
+
+#[test]
+fn streams_with_a_wrong_length_are_read_to_their_end() {
+    let read = |body: &[u8]| {
+        let mut pdf = Pdf::new();
+        pdf.object(3, body);
+        pdf.object(4, b"(next)");
+        pdf.object(5, b"6 0 R");
+        pdf.object(6, b"3");
+        let loaded = crate::load::load(&pdf.finish()).unwrap();
+        assert_eq!(
+            loaded.doc.objects[&(4, 0)].as_str().unwrap(),
+            b"next".as_slice()
+        );
+        let stream = loaded.doc.objects[&(3, 0)].as_stream().unwrap();
+        let length = stream.dict.get(b"Length").unwrap().as_i64().unwrap();
+        assert_eq!(length as usize, stream.content.len());
+        assert!(loaded.repaired.iter().all(|&id| id == (3, 0)));
+        (stream.content.clone(), loaded.repaired.len())
+    };
+    // Right ones, with `endstream` where it should be, after more
+    // whitespace, or left out; also through a reference to a reference.
+    for body in [
+        &b"<< /Length 3 >> stream\nabc\nendstream"[..],
+        b"<< /Length 3 >> stream\nabcendstream",
+        b"<< /Length 3 >> stream\nabc \r\n\nendstream",
+        b"<< /Length 3 >> stream\nabc",
+        b"<< /Length 6 0 R >> stream\nabc\nendstream",
+        b"<< /Length 5 0 R >> stream\nabc\nendstream",
+    ] {
+        let expected = (b"abc".to_vec(), 0);
+        assert_eq!(read(body), expected, "{}", String::from_utf8_lossy(body));
+    }
+    // Wrong, missing, of another type, or leading nowhere.
+    for length in [
+        "/Length 1",
+        "/Length 2",
+        "/Length 4",
+        "/Length 5",
+        "/Length 99999",
+        "/Length -1",
+        "/Length 9223372036854775807",
+        "",
+        "/Length /x",
+        "/Length 3.0",
+        "/Length 99 0 R",
+        "/Length 3 0 R",
+        "/Length 4 0 R",
+    ] {
+        for eol in ["\n", "\r\n", "\r", ""] {
+            for end in ["endstream", ""] {
+                let after = if eol == "\r\n" { eol } else { "\n" };
+                let body = format!("<< {length} >> stream{after}abc{eol}{end}");
+                if (length, eol, end) == ("/Length 4", "\n", "endstream")
+                    || (length, eol, end) == ("/Length 4", "\r", "endstream")
+                    || (length, eol, end) == ("/Length 4", "\r\n", "endstream")
+                    || (length, eol, end) == ("/Length 5", "\r\n", "endstream")
+                    || (end.is_empty() && length.starts_with("/Length") && length.len() == 9)
+                {
+                    // The length takes in the end of line, which is right.
+                    continue;
+                }
+                let (content, repaired) = read(body.as_bytes());
+                // Without `endstream` the end of line is that of `endobj`.
+                let content = content.strip_suffix(eol.as_bytes()).unwrap_or(&content);
+                assert_eq!((content, repaired), (&b"abc"[..], 1), "{body}");
+            }
+        }
+    }
+    assert_eq!(read(b"<< /Length 9 >> stream\nendstream"), (vec![], 1));
+    // The last byte of the data is a CR.
+    let body = b"<< /Length 1 >> stream\nabc\r\nendstream";
+    assert_eq!(read(body), (b"abc\r".to_vec(), 1));
+    // Data that could pass for whitespace.
+    for data in [[0; 40], [b' '; 40]] {
+        let body = [&b"<< /Length 1 >> stream\n"[..], &data, b"\nendstream"].concat();
+        assert_eq!(read(&body), (data.to_vec(), 1));
+    }
+}
+
+#[test]
+fn an_object_stream_with_a_wrong_length_keeps_its_objects() {
+    let mut pdf = Pdf::new();
+    let (first, data) = object_stream_data(&[(6, "(six)")]);
+    let dict = format!("/Type /ObjStm /N 1 /First {first} /Length 2");
+    pdf.stream(9, &dict, &data);
+    pdf.entries.insert(6, (2, 9, 0));
+    let loaded = crate::load::load(&pdf.finish()).unwrap();
+    assert_eq!(loaded.doc.objects[&(6, 0)].as_str().unwrap(), b"six");
+    assert_eq!((loaded.lost, loaded.repaired), (None, vec![(9, 0)]));
+}
+
+#[test]
+fn a_page_with_a_wrong_length_keeps_its_content() {
+    let mut pdf = Pdf::new();
+    pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>");
+    pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    let page = "/Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R";
+    pdf.object(3, format!("<< {page} >>").as_bytes());
+    pdf.stream(4, "/Length 7", b"1 0 0 rg 1 2 3 4 re f");
+    pdf.trailer = "/Root 1 0 R".into();
+    let (out, stats) = crate::compress_bytes(&pdf.finish(), &Default::default()).unwrap();
+    assert_eq!(
+        stats.log,
+        ["repaired obj 4 0: its stream does not end where /Length says"]
+    );
+    let out = lopdf::Document::load_mem(&out).unwrap();
+    let page = *out.get_pages().values().next().unwrap();
+    let content = out.get_page_content(page);
+    assert!(content.starts_with(b"1 0 0 rg 1 2 3 4 re f"), "{content:?}");
+}
+
+#[test]
+fn repairs_change_nothing_else() {
+    let mut rng = Rng(0x4e9a_12d5);
+    let mut whole = 0;
+    for _ in 0..10_000 {
+        let pdf = random_document(&mut rng, None);
+        let (Ok(repaired), Ok(before)) =
+            (crate::load::load(&pdf), crate::load::load_with(&pdf, false))
+        else {
+            continue;
+        };
+        if repaired.repaired.is_empty() && repaired.lost.is_none() {
+            for (id, object) in &before.doc.objects {
+                if !matches!(object, Object::Dictionary(_)) {
+                    assert_eq!(repaired.doc.objects.get(id), Some(object));
+                    whole += 1;
+                }
+            }
+        }
+    }
+    assert!(whole > 10_000, "{whole}");
+}
+
+#[test]
+fn searches_for_the_end_of_streams_spend_the_budget() {
+    // Many headers in one long run without an end.
+    let mut pdf = Pdf::new();
+    let mut body = Vec::new();
+    let mut starts = Vec::new();
+    for n in 10..20_000 {
+        starts.push((n, body.len() as u32));
+        body.extend(format!("{n} 0 obj<<>>stream\n").bytes());
+    }
+    let at = pdf.object(1, &body) + "1 0 obj\n".len() as u32;
+    for (n, start) in starts {
+        pdf.entries.insert(n, (1, at + start, 0));
+    }
+    let err = load(&pdf.finish()).unwrap_err().to_string();
+    assert_eq!(err, "too much work reading objects");
 }
 
 #[test]

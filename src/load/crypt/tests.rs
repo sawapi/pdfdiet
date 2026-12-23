@@ -740,17 +740,34 @@ fn lengths_in_object_streams_read_as_before() {
         w.pdf.entries.insert(20, (2, 9, 0));
         let pdf = w.pdf.finish();
         assert_eq!(difference(&pdf), None);
-        load(&pdf).unwrap().objects[&(1, 0)]
-            .as_stream()
-            .unwrap()
-            .content
-            .clone()
+        let loaded = crate::load::load(&pdf).unwrap();
+        let stream = loaded.doc.objects[&(1, 0)].as_stream().unwrap();
+        assert_eq!(stream.content, b"data");
+        loaded.repaired
     };
-    assert_eq!(write("", true), b"data");
+    assert_eq!(write("", true), []);
     // A string in its dictionary that does not decrypt does not matter.
-    assert_eq!(write("/X (bad)", true), b"data");
-    // Its data not decrypting does.
-    assert_eq!(write("", false), b"");
+    assert_eq!(write("/X (bad)", true), []);
+    // Its data not decrypting does: the length is not known.
+    assert_eq!(write("", false), [(1, 0)]);
+}
+
+#[test]
+fn streams_with_a_wrong_length_decrypt() {
+    let schemes = [
+        Scheme::rc4(128),
+        Scheme::filtered(4, Arc::new(Aes128CryptFilter), true, "owner", ""),
+    ];
+    for scheme in &schemes {
+        for length in ["1", "99999", "-1", "/x", "99 0 R"] {
+            let mut w = Writer::new(Some(scheme));
+            w.stream(1, "", b"some data", Some(length));
+            let loaded = crate::load::load(&w.pdf.finish()).unwrap();
+            let stream = loaded.doc.objects[&(1, 0)].as_stream().unwrap();
+            assert_eq!(stream.content, b"some data", "{length}");
+            assert_eq!(loaded.repaired, [(1, 0)]);
+        }
+    }
 }
 
 #[test]
@@ -900,15 +917,20 @@ fn page_with_a_palette(scheme: &Scheme) -> Vec<u8> {
 
 #[test]
 fn protected_documents_compress_or_are_refused() {
-    use crate::{CompressOptions, Error, Refusal, compress_bytes};
+    use crate::{CompressOptions, Error, Refusal, compress_bytes, inspect_bytes};
     let aes = |user| Scheme::filtered(4, Arc::new(Aes128CryptFilter), true, "owner", user);
     let options = CompressOptions::default;
 
     // One that needs a password says so, not that objects were lost.
     let closed = compress_bytes(&page_with_a_palette(&aes("user")), &options());
     assert!(matches!(closed, Err(Error::Refused(Refusal::Encrypted))));
+    // Nor does it have no images.
+    let closed = inspect_bytes(&page_with_a_palette(&aes("user")));
+    assert!(matches!(closed, Err(Error::Refused(Refusal::Encrypted))));
+    let images = inspect_bytes(&page_with_a_palette(&aes(""))).unwrap();
+    assert_eq!(images.len(), 1);
 
-    // Nor one whose encryption dictionary cannot be found.
+    // Nor can one whose encryption dictionary cannot be found be read.
     for encrypt in ["/Encrypt 99 0 R", "/Encrypt << /V 9 >>"] {
         let mut w = Writer::new(Some(&aes("")));
         w.pdf.object(1, b"<< /Type /Catalog >>");

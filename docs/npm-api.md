@@ -76,7 +76,8 @@ Returns:
 
 ## `inspect(input)`
 
-Lists the images in a PDF:
+Lists the images in a PDF. A document that needs a password is refused
+(`"encrypted"`):
 
 ```js
 for (const img of inspect(bytes)) {

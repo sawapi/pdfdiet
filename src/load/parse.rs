@@ -6,7 +6,9 @@
 //! reach `endstream` is read as its dictionary alone, nesting deeper than
 //! [`MAX_NESTING`] fails the whole object (an empty array at the limit
 //! included, an empty dictionary not), and a string may nest [`MAX_BRACKET`]
-//! parentheses. So output stays what it was.
+//! parentheses. So output stays what it was. [`Parser::repair`] turns off
+//! one of these rules: with it, a stream whose length is wrong ends where
+//! [`Parser::stream_end`] finds its end, as PDF viewers read it.
 //!
 //! What differs is that a parse spends a [`Budget`]: every value, every
 //! byte copied out of the input and every byte looked at is counted, and a
@@ -16,6 +18,9 @@ use lopdf::{Dictionary, Object, ObjectId, Stream, StringFormat};
 
 /// How deep arrays and dictionaries may nest in an object.
 pub(crate) const MAX_NESTING: usize = 100;
+/// How many blanks may lie between where a stream's `/Length` ends and its
+/// `endstream` for the length to count. Data of nothing but blanks is longer.
+const MAX_BLANKS: usize = 4;
 /// How deep parentheses may nest in a literal string.
 const MAX_BRACKET: usize = 100;
 
@@ -56,10 +61,19 @@ pub(crate) struct Parser<'a> {
     budget: Budget,
     /// The furthest byte looked at since the current parse started.
     reach: std::cell::Cell<usize>,
+    /// Find the end of a stream whose `/Length` does not lead there.
+    pub(crate) repair: bool,
+    /// Whether the last object read is a stream that `repair` changed.
+    pub(crate) repaired: bool,
 }
 
 fn is_whitespace(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\0' | b'\x0C')
+}
+
+/// Whitespace other than NUL and form feed, which are likelier to be data.
+fn is_blank(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r')
 }
 
 fn is_delimiter(c: u8) -> bool {
@@ -86,6 +100,8 @@ impl<'a> Parser<'a> {
             buf,
             budget,
             reach: std::cell::Cell::new(0),
+            repair: false,
+            repaired: false,
         }
     }
 
@@ -518,6 +534,12 @@ impl<'a> Parser<'a> {
         let Some(declared) = declared else {
             return Ok((Object::Stream(Stream::with_position(dict, start)), start));
         };
+        if self.repair {
+            let (end, repaired) = self.find_end(start, Some(declared));
+            self.repaired = repaired;
+            let content = self.copy(&self.buf[start..end])?;
+            return Ok((Object::Stream(Stream::new(dict, content)), end));
+        }
         if declared < 0 {
             return Err(Stop::Fatal);
         }
@@ -534,6 +556,64 @@ impl<'a> Parser<'a> {
         Ok((Object::Stream(Stream::new(dict, content)), after + 9))
     }
 
+    /// Where the data starting at `start` ends, and whether that is not what
+    /// its `declared` length says.
+    ///
+    /// The length counts if `endstream` follows, after a few blanks if any.
+    /// Otherwise the data ends at the first `endstream` or `endobj`, or with
+    /// the file: where the length says if there are only a few blanks
+    /// between, else less an end of line. That takes CR LF for one only if
+    /// `stream` is followed by one too; the CR may be data.
+    fn find_end(&self, start: usize, declared: Option<i64>) -> (usize, bool) {
+        let declared = declared
+            .and_then(|length| usize::try_from(length).ok())
+            .and_then(|length| start.checked_add(length))
+            .filter(|&end| end <= self.buf.len());
+        if let Some(end) = declared {
+            let mut p = end;
+            while p < end + MAX_BLANKS && self.at(p).is_some_and(is_blank) {
+                p += 1;
+            }
+            if self.starts(p, b"endstream") {
+                return (end, false);
+            }
+        }
+        let rest = self.buf.get(start..).unwrap_or_default();
+        let length = rest
+            .windows(3)
+            .enumerate()
+            .find(|&(at, tag)| {
+                tag == b"end"
+                    && (self.starts(start + at, b"endstream") || self.starts(start + at, b"endobj"))
+            })
+            .map_or(rest.len(), |(at, _)| at);
+        self.look(start + length);
+        if let Some(end) = declared
+            && let Some(between) = self.buf.get(end..start + length)
+            && between.len() <= MAX_BLANKS
+            && between.iter().all(|&c| is_blank(c))
+        {
+            return (end, false);
+        }
+        let crlf = self.buf[..start].ends_with(b"\r\n");
+        let eol = match &rest[..length] {
+            [.., b'\r', b'\n'] if crlf => 2,
+            [.., b'\r' | b'\n'] => 1,
+            _ => 0,
+        };
+        (start + length - eol, true)
+    }
+
+    /// [`Parser::find_end`] for a stream whose length was not known when it
+    /// was read.
+    pub(crate) fn stream_end(
+        &mut self,
+        start: usize,
+        declared: Option<i64>,
+    ) -> Result<(usize, bool), ParseError> {
+        self.scan(start, |parser| Ok(parser.find_end(start, declared)))
+    }
+
     /// The object at `offset`: `N G obj`, then the object. `length` gives
     /// the value of a stream's `/Length` when it is a reference, spending from
     /// the budget it is handed.
@@ -543,6 +623,7 @@ impl<'a> Parser<'a> {
         expected: Option<ObjectId>,
         length: &mut dyn FnMut(ObjectId, &mut Budget) -> Option<i64>,
     ) -> Result<(ObjectId, Object), ParseError> {
+        self.repaired = false;
         self.scan(offset, |parser| {
             parser.indirect_object_at(offset, expected, length)
         })

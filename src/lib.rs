@@ -300,13 +300,26 @@ pub fn compress_bytes(
     input: &[u8],
     opts: &CompressOptions,
 ) -> Result<(Vec<u8>, CompressStats), Error> {
-    let load::Loaded { mut doc, lost, .. } = load::load(input).map_err(load_error)?;
+    let load::Loaded {
+        mut doc,
+        lost,
+        repaired,
+        ..
+    } = load::load(input).map_err(load_error)?;
     // Before looking for lost objects: none of its objects were read.
     if load::is_closed(&doc) {
         return Err(Refusal::Encrypted.into());
     }
     check_object_streams(&doc, lost).map_err(pdf_error)?;
-    let stats = compress_document(&mut doc, opts)?;
+    let mut stats = compress_document(&mut doc, opts)?;
+    stats.log.splice(
+        0..0,
+        repaired.iter().map(|(number, generation)| {
+            format!(
+                "repaired obj {number} {generation}: its stream does not end where /Length says"
+            )
+        }),
+    );
     let mut out = Vec::new();
     doc.save_with_options(&mut out, compact_save_options())
         .map_err(|e| pdf_error(e.into()))?;
@@ -328,6 +341,9 @@ fn compact_save_options() -> lopdf::SaveOptions {
 /// List the images embedded in a PDF byte buffer.
 pub fn inspect_bytes(input: &[u8]) -> Result<Vec<ImageInfo>, Error> {
     let doc = load::load(input).map_err(load_error)?.doc;
+    if load::is_closed(&doc) {
+        return Err(Refusal::Encrypted.into());
+    }
     Ok(collect_images(&doc))
 }
 

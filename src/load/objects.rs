@@ -60,12 +60,23 @@ pub(crate) struct Read {
     /// Whether an encrypted document was decrypted. If not, `objects` holds
     /// at most its encryption dictionary.
     pub(crate) opened: bool,
+    /// Streams whose `/Length` does not lead to their end, read up to it.
+    pub(crate) repaired: Vec<ObjectId>,
 }
 
 /// The objects of a document whose sections are `xref`, read from `buf`
 /// (which starts at the document's `%PDF-`) within `budget`.
-pub(crate) fn read(buf: &[u8], xref: &Xref, budget: &mut Budget) -> Result<Read, LoadError> {
-    let mut reader = Reader::new(buf, xref, None);
+///
+/// With `repair`, a stream whose `/Length` is wrong, missing or cannot be
+/// found is read up to its `endstream`. Without, as before: wrong, it becomes
+/// its dictionary alone, else it is empty.
+pub(crate) fn read(
+    buf: &[u8],
+    xref: &Xref,
+    repair: bool,
+    budget: &mut Budget,
+) -> Result<Read, LoadError> {
+    let mut reader = Reader::new(buf, xref, None, repair);
     let mut read = Read::default();
     let mut unread = Vec::new();
     let mut seen = HashSet::new();
@@ -91,6 +102,7 @@ pub(crate) fn read(buf: &[u8], xref: &Xref, budget: &mut Budget) -> Result<Read,
                 Err(ParseError::Budget) => return Err(LoadError::Budget("objects")),
                 Err(_) => continue,
             };
+            let repaired = reader.repaired;
             if read.objects.contains_key(&id) {
                 continue;
             }
@@ -128,6 +140,9 @@ pub(crate) fn read(buf: &[u8], xref: &Xref, budget: &mut Budget) -> Result<Read,
                     unread.push(id);
                 }
             }
+            if repaired {
+                read.repaired.push(id);
+            }
             read.objects.insert(id, object);
         }
         for (number, object) in members {
@@ -137,7 +152,9 @@ pub(crate) fn read(buf: &[u8], xref: &Xref, budget: &mut Budget) -> Result<Read,
         offsets = strays.iter().map(|&(_, offset)| offset).collect();
     }
     for id in unread {
-        read_data(buf, &mut read.objects, id, budget)?;
+        if read_data(buf, &mut read.objects, id, repair, budget)? {
+            read.repaired.push(id);
+        }
     }
     read.objstm = MAX_OBJSTM_BYTES - reader.objstm_room;
     Ok(read)
@@ -151,7 +168,7 @@ pub(crate) fn read(buf: &[u8], xref: &Xref, budget: &mut Budget) -> Result<Read,
 /// object with a comment in its header is not read; an object stream is
 /// read only for the numbers that entries place in it, and its members
 /// replace objects read at offsets; a `/Length` that does not resolve leaves
-/// the stream empty; and an encryption dictionary must be an object of its
+/// the stream empty (without `repair`); and an encryption dictionary must be an object of its
 /// own at an offset.
 ///
 /// One rule is not kept: an object used to end at the first `endobj` after
@@ -160,6 +177,7 @@ pub(crate) fn read_encrypted(
     buf: &[u8],
     xref: &Xref,
     trailer: &Dictionary,
+    repair: bool,
     budget: &mut Budget,
 ) -> Result<Read, LoadError> {
     let mut offsets = BTreeMap::new();
@@ -223,7 +241,7 @@ pub(crate) fn read_encrypted(
     read.opened = true;
     offsets.remove(&encrypt_id);
 
-    let mut reader = Reader::new(buf, xref, Some(&decryptor));
+    let mut reader = Reader::new(buf, xref, Some(&decryptor), repair);
     let objects = &mut read.objects;
     // Streams to decrypt once the objects that say how are read.
     let mut waiting = Vec::new();
@@ -232,6 +250,13 @@ pub(crate) fn read_encrypted(
         reader.check()?;
         match found {
             Ok((_, mut object)) => {
+                let mut repaired = reader.repaired;
+                if repair && let Object::Stream(stream) = &mut object {
+                    repaired |= fill(buf, stream, None, budget)?;
+                }
+                if repaired {
+                    read.repaired.push(id);
+                }
                 match &object {
                     Object::Stream(stream)
                         if !wanted.contains_key(&id.0) && decryptor.needs_lookup(stream) =>
@@ -287,47 +312,75 @@ pub(crate) fn read_encrypted(
 }
 
 /// Read the data of the stream `id` from where it starts, now that the
-/// objects its `/Length` may name are all read.
+/// objects its `/Length` may name are all read. Whether it was repaired.
 fn read_data(
     buf: &[u8],
     objects: &mut BTreeMap<ObjectId, Object>,
     id: ObjectId,
+    repair: bool,
     budget: &mut Budget,
-) -> Result<(), LoadError> {
+) -> Result<bool, LoadError> {
     let Some(Object::Stream(stream)) = objects.get(&id) else {
-        return Ok(());
+        return Ok(false);
     };
-    let Ok(mut length) = stream.dict.get(b"Length") else {
-        return Ok(());
-    };
+    let mut length = stream.dict.get(b"Length").ok();
     let mut followed = 0;
-    while let Object::Reference(target) = length {
-        let Some(object) = objects.get(target) else {
-            return Ok(());
-        };
-        length = object;
+    while let Some(Object::Reference(target)) = length {
+        length = objects.get(target).filter(|_| followed < MAX_REFERENCES);
         followed += 1;
-        if followed > MAX_REFERENCES {
-            return Ok(());
-        }
     }
-    let (Ok(length), Some(start)) = (length.as_i64(), stream.start_position) else {
-        return Ok(());
+    let length = length.and_then(|length| length.as_i64().ok());
+    let Some(Object::Stream(stream)) = objects.get_mut(&id) else {
+        return Ok(false);
+    };
+    if repair {
+        return fill(buf, stream, length, budget);
+    }
+    let (Some(length), Some(start)) = (length, stream.start_position) else {
+        return Ok(false);
     };
     let Some(end) = usize::try_from(length)
         .ok()
         .and_then(|length| start.checked_add(length))
         .filter(|&end| end <= buf.len())
     else {
-        return Ok(());
+        return Ok(false);
     };
+    set_data(buf, stream, start, end, budget)?;
+    Ok(false)
+}
+
+/// Read the data of a stream that has only where it starts, up to its end.
+/// Whether `length` did not lead there.
+fn fill(
+    buf: &[u8],
+    stream: &mut Stream,
+    length: Option<i64>,
+    budget: &mut Budget,
+) -> Result<bool, LoadError> {
+    let Some(start) = stream.start_position else {
+        return Ok(false);
+    };
+    let mut parser = Parser::new(buf, *budget);
+    let found = parser.stream_end(start, length);
+    *budget = parser.budget();
+    let (end, repaired) = found.map_err(|_| LoadError::Budget("objects"))?;
+    set_data(buf, stream, start, end, budget)?;
+    Ok(repaired)
+}
+
+fn set_data(
+    buf: &[u8],
+    stream: &mut Stream,
+    start: usize,
+    end: usize,
+    budget: &mut Budget,
+) -> Result<(), LoadError> {
     budget.bytes = budget
         .bytes
         .checked_sub((end - start) as u64)
         .ok_or(LoadError::Budget("objects"))?;
-    if let Some(Object::Stream(stream)) = objects.get_mut(&id) {
-        stream.set_content(buf[start..end].to_vec());
-    }
+    stream.set_content(buf[start..end].to_vec());
     Ok(())
 }
 
@@ -356,10 +409,14 @@ struct Reader<'a> {
     open: Vec<u32>,
     /// Why the document cannot be read, found while resolving a length.
     failed: Option<LoadError>,
+    /// See [`Parser::repair`].
+    repair: bool,
+    /// Whether the last object read is a stream that was repaired.
+    repaired: bool,
 }
 
 impl<'a> Reader<'a> {
-    fn new(buf: &'a [u8], xref: &'a Xref, decryptor: Option<&'a Decryptor>) -> Self {
+    fn new(buf: &'a [u8], xref: &'a Xref, decryptor: Option<&'a Decryptor>, repair: bool) -> Self {
         Reader {
             buf,
             xref,
@@ -369,6 +426,8 @@ impl<'a> Reader<'a> {
             containers: HashMap::new(),
             open: Vec::new(),
             failed: None,
+            repair,
+            repaired: false,
         }
     }
 
@@ -388,9 +447,11 @@ impl<'a> Reader<'a> {
         budget: &mut Budget,
     ) -> Result<(ObjectId, Object), ParseError> {
         let mut parser = Parser::new(self.buf, *budget);
+        parser.repair = self.repair;
         let found =
             parser.indirect_object(offset, expected, &mut |id, budget| self.length(id, budget));
         *budget = parser.budget();
+        self.repaired = parser.repaired;
         found
     }
 
