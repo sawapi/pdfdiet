@@ -373,8 +373,9 @@ fn a_length_in_its_own_object_stream_does_not_recurse() {
         &data,
     );
     pdf.entries.insert(6, (2, 9, 0));
+    // The end of its data is found without the length.
     let doc = load(&pdf.finish()).unwrap();
-    assert!(!doc.objects.contains_key(&(6, 0)));
+    assert_eq!(doc.objects[&(6, 0)].as_i64().unwrap(), 40);
     // Nor through a ring of object streams.
     let mut pdf = Pdf::new();
     for n in 1..=40u32 {
@@ -619,22 +620,57 @@ fn streams_with_a_wrong_length_are_read_to_their_end() {
     let body = b"<< /Length 1 >> stream\nabc\r\nendstream";
     assert_eq!(read(body), (b"abc\r".to_vec(), 1));
     // Data that could pass for whitespace.
-    for data in [[0; 40], [b' '; 40]] {
-        let body = [&b"<< /Length 1 >> stream\n"[..], &data, b"\nendstream"].concat();
+    for data in [&[0; 4][..], &[b' '; 40]] {
+        let body = [&b"<< /Length 1 >> stream\n"[..], data, b"\nendstream"].concat();
         assert_eq!(read(&body), (data.to_vec(), 1));
+    }
+    // Data with the keywords in it, whose own end is told apart.
+    for data in [
+        "(endstream) x",
+        "(endobj) x",
+        "/endstreamGS gs",
+        "a\nendstreams b",
+        "endobj endobj x",
+        "a endstream b",
+    ] {
+        for length in ["3", "9999", "99 0 R"] {
+            for end in ["\nendstream", "endstream", "\nendstream % x", ""] {
+                let body = format!("<< /Length {length} >> stream\n{data}{end}");
+                assert_eq!(read(body.as_bytes()), (data.into(), 1), "{body}");
+            }
+        }
+    }
+    // Right lengths found late, then more than a few blanks or a comment.
+    for (gap, extra) in [("     ", "     "), (" %x\n", " %x")] {
+        let body = format!("<< /Length 5 0 R >> stream\n(ee)endstream) x{gap}endstream");
+        let (content, _) = read(body.as_bytes());
+        assert_eq!(content, format!("(ee)endstream) x{extra}").as_bytes());
     }
 }
 
 #[test]
 fn an_object_stream_with_a_wrong_length_keeps_its_objects() {
-    let mut pdf = Pdf::new();
-    let (first, data) = object_stream_data(&[(6, "(six)")]);
-    let dict = format!("/Type /ObjStm /N 1 /First {first} /Length 2");
-    pdf.stream(9, &dict, &data);
-    pdf.entries.insert(6, (2, 9, 0));
-    let loaded = crate::load::load(&pdf.finish()).unwrap();
-    assert_eq!(loaded.doc.objects[&(6, 0)].as_str().unwrap(), b"six");
-    assert_eq!((loaded.lost, loaded.repaired), (None, vec![(9, 0)]));
+    let (first, data) = object_stream_data(&[(6, "3"), (7, ")")]);
+    let load = |length: &str, entries: &[u32]| {
+        let mut pdf = Pdf::new();
+        let dict = format!("/Type /ObjStm /N 2 /First {first} {length}");
+        pdf.stream(9, &dict, &data);
+        for &n in entries {
+            pdf.entries.insert(n, (2, 9, 0));
+        }
+        pdf.stream(1, "/Length 6 0 R", b"abc");
+        crate::load::load(&pdf.finish()).unwrap()
+    };
+    for length in ["/Length 2", "", "/Length /x", "/Length 99 0 R"] {
+        // One that does not parse only matters if an entry names it.
+        let loaded = load(length, &[6]);
+        assert_eq!((loaded.lost, loaded.repaired), (None, vec![(9, 0)]));
+        let object = |n| &loaded.doc.objects[&(n, 0)];
+        assert_eq!(object(6).as_i64().unwrap(), 3);
+        // A length in it is found too.
+        assert_eq!(object(1).as_stream().unwrap().content, b"abc");
+        assert_eq!(load(length, &[6, 7]).lost, Some(9));
+    }
 }
 
 #[test]
@@ -649,12 +685,37 @@ fn a_page_with_a_wrong_length_keeps_its_content() {
     let (out, stats) = crate::compress_bytes(&pdf.finish(), &Default::default()).unwrap();
     assert_eq!(
         stats.log,
-        ["repaired obj 4 0: its stream does not end where /Length says"]
+        ["repaired obj 4 0: end of its stream found without its /Length"]
     );
     let out = lopdf::Document::load_mem(&out).unwrap();
     let page = *out.get_pages().values().next().unwrap();
     let content = out.get_page_content(page);
     assert!(content.starts_with(b"1 0 0 rg 1 2 3 4 re f"), "{content:?}");
+}
+
+#[test]
+fn repairs_of_object_streams_are_logged_if_used() {
+    let log = |used: bool| {
+        let mut pdf = Pdf::new();
+        let pages = "<< /Type /Pages /Kids [3 0 R] /Count 1 >>";
+        let (first, data) = object_stream_data(&[(2, pages)]);
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>");
+        pdf.object(2, pages.as_bytes());
+        pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] >>");
+        let dict = format!("/Type /ObjStm /N 1 /First {first} /Length 2");
+        pdf.stream(9, &dict, &data);
+        if used {
+            pdf.entries.insert(2, (2, 9, 0));
+        }
+        pdf.trailer = "/Root 1 0 R".into();
+        let (_, stats) = crate::compress_bytes(&pdf.finish(), &Default::default()).unwrap();
+        stats.log
+    };
+    assert_eq!(
+        log(true),
+        ["repaired obj 9 0: end of its stream found without its /Length"]
+    );
+    assert!(log(false).is_empty());
 }
 
 #[test]
@@ -678,6 +739,58 @@ fn repairs_change_nothing_else() {
         }
     }
     assert!(whole > 10_000, "{whole}");
+}
+
+#[test]
+fn lengths_through_many_references_are_followed() {
+    let mut pdf = Pdf::new();
+    pdf.stream(1, "/Length 10 0 R", b"a\nendstream b");
+    for n in 10..60 {
+        pdf.object(n, format!("{} 0 R", n + 1).as_bytes());
+    }
+    pdf.object(60, b"13");
+    let loaded = crate::load::load(&pdf.finish()).unwrap();
+    let stream = loaded.doc.objects[&(1, 0)].as_stream().unwrap();
+    assert_eq!(stream.content, b"a\nendstream b");
+    assert_eq!(loaded.repaired, []);
+}
+
+#[test]
+fn repaired_streams_spend_what_they_copy() {
+    let data = vec![b'x'; 100_000];
+    for length in ["/Length 1", "", "/Length 99 0 R"] {
+        let mut pdf = Pdf::new();
+        pdf.stream(1, length, &data);
+        let (_, spent) = load_spending(&pdf.finish()).unwrap();
+        assert!(
+            spent.bytes >= 100_000 && spent.scanned >= 100_000,
+            "{spent:?}"
+        );
+        // Without an end at all, up to that of the file.
+        let mut bytes = format!("%PDF-1.5\n1 0 obj << {length} >> stream\n").into_bytes();
+        let start = bytes.len();
+        bytes.extend(&data);
+        let at = bytes.len() + 1;
+        bytes.extend(b"\nxref\n0 2\n0000000000 65535 f \n0000000009 00000 n \n");
+        bytes.extend(format!("trailer << /Size 2 >>\nstartxref\n{at}\n%%EOF").bytes());
+        let (doc, spent) = load_spending(&bytes).unwrap();
+        let stream = doc.objects[&(1, 0)].as_stream().unwrap();
+        assert_eq!(stream.content, bytes[start..]);
+        assert!(
+            spent.bytes >= 100_000 && spent.scanned >= 100_000,
+            "{spent:?}"
+        );
+    }
+}
+
+#[test]
+fn wrong_lengths_do_not_spend_what_they_skip() {
+    let mut pdf = Pdf::new();
+    for n in 1..2_000 {
+        pdf.stream(n, "/Length 999999", &[b'x'; 1000]);
+    }
+    let (_, spent) = load_spending(&pdf.finish()).unwrap();
+    assert!(spent.scanned < 10_000_000, "{spent:?}");
 }
 
 #[test]

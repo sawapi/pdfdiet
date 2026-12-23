@@ -311,19 +311,41 @@ pub fn compress_bytes(
         return Err(Refusal::Encrypted.into());
     }
     check_object_streams(&doc, lost).map_err(pdf_error)?;
+    let repaired = repairs_to_log(&doc, &repaired);
     let mut stats = compress_document(&mut doc, opts)?;
-    stats.log.splice(
-        0..0,
-        repaired.iter().map(|(number, generation)| {
-            format!(
-                "repaired obj {number} {generation}: its stream does not end where /Length says"
-            )
-        }),
-    );
+    stats.log.splice(0..0, repaired);
     let mut out = Vec::new();
     doc.save_with_options(&mut out, compact_save_options())
         .map_err(|e| pdf_error(e.into()))?;
     Ok((out, stats))
+}
+
+/// Log lines for the streams `repaired` while loading, without those that
+/// nothing uses.
+fn repairs_to_log(doc: &Document, repaired: &[ObjectId]) -> Vec<String> {
+    if repaired.is_empty() {
+        return Vec::new();
+    }
+    let mut used = reachable(doc);
+    // Nothing refers to an object stream, only to the objects in it.
+    used.extend(
+        doc.reference_table
+            .entries
+            .values()
+            .filter_map(|entry| match entry {
+                lopdf::xref::XrefEntry::Compressed { container, .. } => Some((*container, 0)),
+                _ => None,
+            }),
+    );
+    repaired
+        .iter()
+        .filter(|id| used.contains(id))
+        .map(|(number, generation)| {
+            format!(
+                "repaired obj {number} {generation}: end of its stream found without its /Length"
+            )
+        })
+        .collect()
 }
 
 /// Serialization settings for the final write: pack non-stream objects into
@@ -950,10 +972,16 @@ fn check_object_streams(doc: &Document, lost_in: Option<u32>) -> Result<(), lopd
 }
 
 /// Remove every object the trailer does not reach, as lopdf's
-/// `prune_objects` does (references inside streams' dictionaries count,
-/// inside their data do not), with sets instead of its list searches, which
-/// took a minute on half a million objects.
+/// `prune_objects` does, with sets instead of its list searches, which took
+/// a minute on half a million objects.
 fn prune_unreachable(doc: &mut Document) {
+    let reached = reachable(doc);
+    doc.objects.retain(|id, _| reached.contains(id));
+}
+
+/// Every object the trailer reaches: references inside streams'
+/// dictionaries count, inside their data do not.
+fn reachable(doc: &Document) -> std::collections::HashSet<ObjectId> {
     type Reached = std::collections::HashSet<ObjectId>;
     fn visit(root: &Object, reached: &mut Reached, pending: &mut Vec<ObjectId>) {
         let mut stack = vec![root];
@@ -977,7 +1005,7 @@ fn prune_unreachable(doc: &mut Document) {
             visit(object, &mut reached, &mut pending);
         }
     }
-    doc.objects.retain(|id, _| reached.contains(id));
+    reached
 }
 
 /// Whether the document carries digital signatures (which any rewrite would

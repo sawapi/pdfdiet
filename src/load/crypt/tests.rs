@@ -748,8 +748,8 @@ fn lengths_in_object_streams_read_as_before() {
     assert_eq!(write("", true), []);
     // A string in its dictionary that does not decrypt does not matter.
     assert_eq!(write("/X (bad)", true), []);
-    // Its data not decrypting does: the length is not known.
-    assert_eq!(write("", false), [(1, 0)]);
+    // Its data not decrypting does, until its members are read as they are.
+    assert_eq!(write("", false), []);
 }
 
 #[test]
@@ -768,6 +768,55 @@ fn streams_with_a_wrong_length_decrypt() {
             assert_eq!(loaded.repaired, [(1, 0)]);
         }
     }
+}
+
+#[test]
+fn encrypted_data_that_ends_like_a_line_is_whole() {
+    let scheme = Scheme::filtered(4, Arc::new(Aes128CryptFilter), true, "owner", "");
+    let mut ends = [0; 2];
+    for n in 0..3_000 {
+        let text = format!("some data {n}");
+        let data = scheme.stream_data(1, text.as_bytes());
+        let end = match data.last() {
+            Some(b'\n') => 0,
+            Some(b'\r') => 1,
+            _ => continue,
+        };
+        ends[end] += 1;
+        for (before, after) in [("\n", ""), ("\n", "\n"), ("\r\n", "\n"), ("\r\n", "\r\n")] {
+            for length in ["", "/Length 9999"] {
+                let mut w = Writer::new(Some(&scheme));
+                let mut body = format!("<< {length} >> stream{before}").into_bytes();
+                body.extend(&data);
+                body.extend(format!("{after}endstream").bytes());
+                w.pdf.object(1, &body);
+                let doc = load(&w.pdf.finish()).unwrap();
+                let stream = doc.objects[&(1, 0)].as_stream().unwrap();
+                assert_eq!(stream.content, text.as_bytes(), "{before:?} {after:?}");
+            }
+        }
+    }
+    assert!(ends[0] > 0 && ends[1] > 0, "{ends:?}");
+}
+
+#[test]
+fn encrypted_streams_find_lengths_through_references() {
+    let scheme = Scheme::rc4(128);
+    let mut w = Writer::new(Some(&scheme));
+    let length = w.stream(1, "", b"some data", Some("2 0 R"));
+    w.pdf.object(2, b"3 0 R");
+    w.pdf.object(3, length.to_string().as_bytes());
+    // Replaced by a member of an object stream, so its repair is no news.
+    w.stream(5, "", b"old", Some("1"));
+    let old = w.pdf.entries[&5];
+    w.stream(9, "/Type /ObjStm /N 1 /First 4", b"5 0 (new)", None);
+    w.pdf.entries.insert(5, (2, 9, 0));
+    w.pdf.entries.insert(6, old);
+    let loaded = crate::load::load(&w.pdf.finish()).unwrap();
+    let object = |n| &loaded.doc.objects[&(n, 0)];
+    assert_eq!(object(1).as_stream().unwrap().content, b"some data");
+    assert_eq!(object(5).as_str().unwrap(), b"new");
+    assert_eq!(loaded.repaired, []);
 }
 
 #[test]

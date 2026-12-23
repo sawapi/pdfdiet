@@ -126,7 +126,9 @@ pub(crate) fn read(
                             Some(XrefEntry::Compressed { container, .. }) => *container == id.0,
                             entry => entry.is_none(),
                         };
-                        if current {
+                        // What a repaired one holds that no entry names was
+                        // never read.
+                        if current && !(repaired && xref.get(number).is_none()) {
                             read.lost.get_or_insert(id.0);
                         }
                     }
@@ -152,7 +154,7 @@ pub(crate) fn read(
         offsets = strays.iter().map(|&(_, offset)| offset).collect();
     }
     for id in unread {
-        if read_data(buf, &mut read.objects, id, repair, budget)? {
+        if read_data(buf, &mut read.objects, id, repair, false, budget)? {
             read.repaired.push(id);
         }
     }
@@ -250,14 +252,12 @@ pub(crate) fn read_encrypted(
         reader.check()?;
         match found {
             Ok((_, mut object)) => {
-                let mut repaired = reader.repaired;
-                if repair && let Object::Stream(stream) = &mut object {
-                    repaired |= fill(buf, stream, None, budget)?;
-                }
-                if repaired {
+                if reader.repaired {
                     read.repaired.push(id);
                 }
                 match &object {
+                    // Its length may be among the objects not read yet.
+                    Object::Stream(stream) if repair && is_unread(stream) => waiting.push(id),
                     Object::Stream(stream)
                         if !wanted.contains_key(&id.0) && decryptor.needs_lookup(stream) =>
                     {
@@ -273,6 +273,7 @@ pub(crate) fn read_encrypted(
             Err(_) => {}
         }
     }
+    let mut replaced = HashSet::new();
     for (container, numbers) in wanted {
         let Some(Object::Stream(stream)) = objects.get_mut(&(container, 0)) else {
             continue;
@@ -290,6 +291,7 @@ pub(crate) fn read_encrypted(
             match members.remove(&number) {
                 Some(object) => {
                     objects.insert((number, 0), object);
+                    replaced.insert((number, 0));
                 }
                 None => {
                     read.lost.get_or_insert(container);
@@ -297,7 +299,14 @@ pub(crate) fn read_encrypted(
             }
         }
     }
+    read.repaired.retain(|id| !replaced.contains(id));
     for id in waiting {
+        if let Some(Object::Stream(stream)) = objects.get(&id)
+            && is_unread(stream)
+            && read_data(buf, objects, id, repair, decryptor.in_blocks(), budget)?
+        {
+            read.repaired.push(id);
+        }
         // A member may have taken its place, which is never a stream.
         if let Some(Object::Stream(_)) = objects.get(&id)
             && let Some(mut object) = objects.remove(&id)
@@ -318,6 +327,7 @@ fn read_data(
     objects: &mut BTreeMap<ObjectId, Object>,
     id: ObjectId,
     repair: bool,
+    blocks: bool,
     budget: &mut Budget,
 ) -> Result<bool, LoadError> {
     let Some(Object::Stream(stream)) = objects.get(&id) else {
@@ -334,7 +344,7 @@ fn read_data(
         return Ok(false);
     };
     if repair {
-        return fill(buf, stream, length, budget);
+        return fill(buf, stream, length, blocks, budget);
     }
     let (Some(length), Some(start)) = (length, stream.start_position) else {
         return Ok(false);
@@ -350,18 +360,25 @@ fn read_data(
     Ok(false)
 }
 
+/// Whether a stream has only where its data starts.
+fn is_unread(stream: &Stream) -> bool {
+    stream.content.is_empty() && stream.start_position.is_some()
+}
+
 /// Read the data of a stream that has only where it starts, up to its end.
 /// Whether `length` did not lead there.
 fn fill(
     buf: &[u8],
     stream: &mut Stream,
     length: Option<i64>,
+    blocks: bool,
     budget: &mut Budget,
 ) -> Result<bool, LoadError> {
-    let Some(start) = stream.start_position else {
+    let Some(start) = stream.start_position.filter(|_| is_unread(stream)) else {
         return Ok(false);
     };
     let mut parser = Parser::new(buf, *budget);
+    parser.blocks = blocks;
     let found = parser.stream_end(start, length);
     *budget = parser.budget();
     let (end, repaired) = found.map_err(|_| LoadError::Budget("objects"))?;
@@ -448,11 +465,27 @@ impl<'a> Reader<'a> {
     ) -> Result<(ObjectId, Object), ParseError> {
         let mut parser = Parser::new(self.buf, *budget);
         parser.repair = self.repair;
-        let found =
+        parser.blocks = self.in_blocks();
+        let mut found =
             parser.indirect_object(offset, expected, &mut |id, budget| self.length(id, budget));
         *budget = parser.budget();
         self.repaired = parser.repaired;
+        // The objects in an object stream are wanted before every length can
+        // be known.
+        if self.repair
+            && let Ok((_, Object::Stream(stream))) = &mut found
+            && stream.dict.has_type(b"ObjStm")
+        {
+            match fill(self.buf, stream, None, self.in_blocks(), budget) {
+                Ok(repaired) => self.repaired |= repaired,
+                Err(_) => return Err(ParseError::Budget),
+            }
+        }
         found
+    }
+
+    fn in_blocks(&self) -> bool {
+        self.decryptor.is_some_and(Decryptor::in_blocks)
     }
 
     /// The value of `id` if it is an integer.

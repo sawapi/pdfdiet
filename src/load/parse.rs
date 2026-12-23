@@ -63,6 +63,8 @@ pub(crate) struct Parser<'a> {
     reach: std::cell::Cell<usize>,
     /// Find the end of a stream whose `/Length` does not lead there.
     pub(crate) repair: bool,
+    /// Whether streams are encrypted with AES, in blocks of 16 bytes.
+    pub(crate) blocks: bool,
     /// Whether the last object read is a stream that `repair` changed.
     pub(crate) repaired: bool,
 }
@@ -101,6 +103,7 @@ impl<'a> Parser<'a> {
             budget,
             reach: std::cell::Cell::new(0),
             repair: false,
+            blocks: false,
             repaired: false,
         }
     }
@@ -560,48 +563,103 @@ impl<'a> Parser<'a> {
     /// its `declared` length says.
     ///
     /// The length counts if `endstream` follows, after a few blanks if any.
-    /// Otherwise the data ends at the first `endstream` or `endobj`, or with
-    /// the file: where the length says if there are only a few blanks
-    /// between, else less an end of line. That takes CR LF for one only if
-    /// `stream` is followed by one too; the CR may be data.
+    /// Otherwise the data ends at [`Parser::end_keyword`]: where the length
+    /// says if there are only a few blanks between, else less an end of
+    /// line. That takes CR LF for one only if `stream` is followed by one
+    /// too; the CR may be data.
     fn find_end(&self, start: usize, declared: Option<i64>) -> (usize, bool) {
         let declared = declared
             .and_then(|length| usize::try_from(length).ok())
             .and_then(|length| start.checked_add(length))
             .filter(|&end| end <= self.buf.len());
+        // A few bytes, wherever they are: not worth charging all before them.
         if let Some(end) = declared {
-            let mut p = end;
-            while p < end + MAX_BLANKS && self.at(p).is_some_and(is_blank) {
-                p += 1;
-            }
-            if self.starts(p, b"endstream") {
+            let rest = &self.buf[end..];
+            let blanks = rest.iter().take(MAX_BLANKS).take_while(|&&c| is_blank(c));
+            if rest[blanks.count()..].starts_with(b"endstream") {
                 return (end, false);
             }
         }
-        let rest = self.buf.get(start..).unwrap_or_default();
-        let length = rest
-            .windows(3)
-            .enumerate()
-            .find(|&(at, tag)| {
-                tag == b"end"
-                    && (self.starts(start + at, b"endstream") || self.starts(start + at, b"endobj"))
-            })
-            .map_or(rest.len(), |(at, _)| at);
-        self.look(start + length);
+        let found = self.end_keyword(start);
         if let Some(end) = declared
-            && let Some(between) = self.buf.get(end..start + length)
+            && let Some(between) = self.buf.get(end..found)
             && between.len() <= MAX_BLANKS
             && between.iter().all(|&c| is_blank(c))
         {
             return (end, false);
         }
         let crlf = self.buf[..start].ends_with(b"\r\n");
-        let eol = match &rest[..length] {
-            [.., b'\r', b'\n'] if crlf => 2,
-            [.., b'\r' | b'\n'] => 1,
-            _ => 0,
+        let data = &self.buf[start..found];
+        let (usual, most) = match data {
+            [.., b'\r', b'\n'] => (if crlf { 2 } else { 1 }, 2),
+            [.., b'\r' | b'\n'] => (1, 1),
+            _ => (0, 0),
         };
-        (start + length - eol, true)
+        let whole = |eol: &usize| (data.len() - eol).is_multiple_of(16);
+        let eol = if self.blocks && !whole(&usual) {
+            (0..=most).find(whole).unwrap_or(usual)
+        } else {
+            usual
+        };
+        (found - eol, true)
+    }
+
+    /// Where the keyword is that ends the data starting at `start`.
+    ///
+    /// Data may hold the same letters. So this is the first `endstream` that
+    /// stands on a line of its own or that the end of the object follows; or
+    /// the first `endobj` that the next object follows, if `endstream` was
+    /// left out. Failing those it is the first of either, or the end of the
+    /// file.
+    fn end_keyword(&self, start: usize) -> usize {
+        // What follows a keyword, a few bytes at most.
+        let after = |p: usize| {
+            let rest = self.buf.get(p..).unwrap_or_default();
+            let rest = &rest[..rest.len().min(48)];
+            let blanks = rest.iter().take_while(|&&c| is_whitespace(c)).count();
+            (blanks, &rest[blanks..])
+        };
+        let object_ends = |(blanks, next): (usize, &[u8])| {
+            let mut words = next.split(|&c| is_whitespace(c));
+            let mut number = || {
+                words
+                    .next()
+                    .is_some_and(|w| !w.is_empty() && w.iter().all(u8::is_ascii_digit))
+            };
+            next.is_empty()
+                || blanks > 0
+                    && (next.starts_with(b"xref")
+                        || next.starts_with(b"trailer")
+                        || next.starts_with(b"startxref")
+                        || next.starts_with(b"%")
+                        || number()
+                            && number()
+                            && words.next().is_some_and(|w| w.starts_with(b"obj")))
+        };
+        let rest = self.buf.get(start..).unwrap_or_default();
+        let mut first = None;
+        let mut p = 0;
+        while let Some(at) = rest[p..].windows(3).position(|tag| tag == b"end") {
+            let at = p + at;
+            p = at + 3;
+            let ends = if rest[at..].starts_with(b"endstream") {
+                let own_line = at == 0 || matches!(rest[at - 1], b'\r' | b'\n');
+                let follows = after(start + at + 9);
+                let delimited = follows.0 > 0 || !follows.1.first().is_some_and(|&c| is_regular(c));
+                own_line && delimited || follows.1.starts_with(b"endobj") || object_ends(follows)
+            } else if rest[at..].starts_with(b"endobj") {
+                object_ends(after(start + at + 6))
+            } else {
+                continue;
+            };
+            if ends {
+                self.look(start + at);
+                return start + at;
+            }
+            first.get_or_insert(start + at);
+        }
+        self.look(self.buf.len());
+        first.unwrap_or(self.buf.len())
     }
 
     /// [`Parser::find_end`] for a stream whose length was not known when it
