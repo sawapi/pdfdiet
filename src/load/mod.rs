@@ -88,6 +88,12 @@ const MAX_NUMBER: u32 = 100_000_000;
 /// no `/Encrypt`. One that does not open keeps its `/Encrypt`, and that
 /// dictionary is the only object read, if it could be.
 pub(crate) fn load(input: &[u8]) -> Result<Loaded, LoadError> {
+    load_with(input, true)
+}
+
+/// [`load`], with or without repairing streams (see [`objects::read`]). The
+/// tests compare documents read without to how they were read before.
+fn load_with(input: &[u8], repair: bool) -> Result<Loaded, LoadError> {
     let buf = &input[xref::document_start(input)..];
     let allowed = allowance(input.len());
     let mut parser = Parser::new(buf, allowed);
@@ -102,14 +108,15 @@ pub(crate) fn load(input: &[u8]) -> Result<Loaded, LoadError> {
         sections.trailer.remove(b"Encrypt");
     }
     let read = if sections.trailer.get(b"Encrypt").is_ok() {
-        let read = objects::read_encrypted(buf, &sections.xref, &sections.trailer, &mut budget)?;
+        let read =
+            objects::read_encrypted(buf, &sections.xref, &sections.trailer, repair, &mut budget)?;
         if read.opened {
             encryption_state = Some(EncryptionState::default());
             sections.trailer.remove(b"Encrypt");
         }
         read
     } else {
-        objects::read(buf, &sections.xref, &mut budget)?
+        objects::read(buf, &sections.xref, repair, &mut budget)?
     };
     let mut doc = Document::new();
     doc.version = sections.version;
@@ -125,6 +132,7 @@ pub(crate) fn load(input: &[u8]) -> Result<Loaded, LoadError> {
     Ok(Loaded {
         doc,
         lost: read.lost,
+        repaired: read.repaired,
         spent: Spent {
             values: allowed.values - budget.values,
             bytes: allowed.bytes - budget.bytes,
@@ -146,6 +154,8 @@ pub(crate) struct Loaded {
     pub(crate) doc: Document,
     /// An object stream not read in full, see [`objects::Read::lost`].
     pub(crate) lost: Option<u32>,
+    /// Streams read up to their end though their `/Length` says otherwise.
+    pub(crate) repaired: Vec<lopdf::ObjectId>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) spent: Spent,
 }

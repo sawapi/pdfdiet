@@ -6,7 +6,9 @@
 //! reach `endstream` is read as its dictionary alone, nesting deeper than
 //! [`MAX_NESTING`] fails the whole object (an empty array at the limit
 //! included, an empty dictionary not), and a string may nest [`MAX_BRACKET`]
-//! parentheses. So output stays what it was.
+//! parentheses. So output stays what it was. [`Parser::repair`] turns off
+//! one of these rules: with it, a stream whose length is wrong ends where
+//! [`Parser::stream_end`] finds its end, as PDF viewers read it.
 //!
 //! What differs is that a parse spends a [`Budget`]: every value, every
 //! byte copied out of the input and every byte looked at is counted, and a
@@ -16,6 +18,9 @@ use lopdf::{Dictionary, Object, ObjectId, Stream, StringFormat};
 
 /// How deep arrays and dictionaries may nest in an object.
 pub(crate) const MAX_NESTING: usize = 100;
+/// How many blanks may lie between where a stream's `/Length` ends and its
+/// `endstream` for the length to count. Data of nothing but blanks is longer.
+const MAX_BLANKS: usize = 4;
 /// How deep parentheses may nest in a literal string.
 const MAX_BRACKET: usize = 100;
 
@@ -56,10 +61,21 @@ pub(crate) struct Parser<'a> {
     budget: Budget,
     /// The furthest byte looked at since the current parse started.
     reach: std::cell::Cell<usize>,
+    /// Find the end of a stream whose `/Length` does not lead there.
+    pub(crate) repair: bool,
+    /// Whether streams are encrypted with AES, in blocks of 16 bytes.
+    pub(crate) blocks: bool,
+    /// Whether the last object read is a stream that `repair` changed.
+    pub(crate) repaired: bool,
 }
 
 fn is_whitespace(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\0' | b'\x0C')
+}
+
+/// Whitespace other than NUL and form feed, which are likelier to be data.
+fn is_blank(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r')
 }
 
 fn is_delimiter(c: u8) -> bool {
@@ -86,6 +102,9 @@ impl<'a> Parser<'a> {
             buf,
             budget,
             reach: std::cell::Cell::new(0),
+            repair: false,
+            blocks: false,
+            repaired: false,
         }
     }
 
@@ -518,6 +537,12 @@ impl<'a> Parser<'a> {
         let Some(declared) = declared else {
             return Ok((Object::Stream(Stream::with_position(dict, start)), start));
         };
+        if self.repair {
+            let (end, repaired) = self.find_end(start, Some(declared));
+            self.repaired = repaired;
+            let content = self.copy(&self.buf[start..end])?;
+            return Ok((Object::Stream(Stream::new(dict, content)), end));
+        }
         if declared < 0 {
             return Err(Stop::Fatal);
         }
@@ -534,6 +559,119 @@ impl<'a> Parser<'a> {
         Ok((Object::Stream(Stream::new(dict, content)), after + 9))
     }
 
+    /// Where the data starting at `start` ends, and whether that is not what
+    /// its `declared` length says.
+    ///
+    /// The length counts if `endstream` follows, after a few blanks if any.
+    /// Otherwise the data ends at [`Parser::end_keyword`]: where the length
+    /// says if there are only a few blanks between, else less an end of
+    /// line. That takes CR LF for one only if `stream` is followed by one
+    /// too; the CR may be data.
+    fn find_end(&self, start: usize, declared: Option<i64>) -> (usize, bool) {
+        let declared = declared
+            .and_then(|length| usize::try_from(length).ok())
+            .and_then(|length| start.checked_add(length))
+            .filter(|&end| end <= self.buf.len());
+        // A few bytes, wherever they are: not worth charging all before them.
+        if let Some(end) = declared {
+            let rest = &self.buf[end..];
+            let blanks = rest.iter().take(MAX_BLANKS).take_while(|&&c| is_blank(c));
+            if rest[blanks.count()..].starts_with(b"endstream") {
+                return (end, false);
+            }
+        }
+        let found = self.end_keyword(start);
+        if let Some(end) = declared
+            && let Some(between) = self.buf.get(end..found)
+            && between.len() <= MAX_BLANKS
+            && between.iter().all(|&c| is_blank(c))
+        {
+            return (end, false);
+        }
+        let crlf = self.buf[..start].ends_with(b"\r\n");
+        let data = &self.buf[start..found];
+        let (usual, most) = match data {
+            [.., b'\r', b'\n'] => (if crlf { 2 } else { 1 }, 2),
+            [.., b'\r' | b'\n'] => (1, 1),
+            _ => (0, 0),
+        };
+        let whole = |eol: &usize| (data.len() - eol).is_multiple_of(16);
+        let eol = if self.blocks && !whole(&usual) {
+            (0..=most).find(whole).unwrap_or(usual)
+        } else {
+            usual
+        };
+        (found - eol, true)
+    }
+
+    /// Where the keyword is that ends the data starting at `start`.
+    ///
+    /// Data may hold the same letters. So this is the first `endstream` that
+    /// stands on a line of its own or that the end of the object follows; or
+    /// the first `endobj` that the next object follows, if `endstream` was
+    /// left out. Failing those it is the first of either, or the end of the
+    /// file.
+    fn end_keyword(&self, start: usize) -> usize {
+        // What follows a keyword, a few bytes at most.
+        let after = |p: usize| {
+            let rest = self.buf.get(p..).unwrap_or_default();
+            let rest = &rest[..rest.len().min(48)];
+            let blanks = rest.iter().take_while(|&&c| is_whitespace(c)).count();
+            (blanks, &rest[blanks..])
+        };
+        let object_ends = |(blanks, next): (usize, &[u8])| {
+            let mut words = next.split(|&c| is_whitespace(c));
+            let mut number = || {
+                words
+                    .next()
+                    .is_some_and(|w| !w.is_empty() && w.iter().all(u8::is_ascii_digit))
+            };
+            next.is_empty()
+                || blanks > 0
+                    && (next.starts_with(b"xref")
+                        || next.starts_with(b"trailer")
+                        || next.starts_with(b"startxref")
+                        || next.starts_with(b"%")
+                        || number()
+                            && number()
+                            && words.next().is_some_and(|w| w.starts_with(b"obj")))
+        };
+        let rest = self.buf.get(start..).unwrap_or_default();
+        let mut first = None;
+        let mut p = 0;
+        while let Some(at) = rest[p..].windows(3).position(|tag| tag == b"end") {
+            let at = p + at;
+            p = at + 3;
+            let ends = if rest[at..].starts_with(b"endstream") {
+                let own_line = at == 0 || matches!(rest[at - 1], b'\r' | b'\n');
+                let follows = after(start + at + 9);
+                let delimited = follows.0 > 0 || !follows.1.first().is_some_and(|&c| is_regular(c));
+                own_line && delimited || follows.1.starts_with(b"endobj") || object_ends(follows)
+            } else if rest[at..].starts_with(b"endobj") {
+                object_ends(after(start + at + 6))
+            } else {
+                continue;
+            };
+            if ends {
+                self.look(start + at);
+                return start + at;
+            }
+            first.get_or_insert(start + at);
+        }
+        self.look(self.buf.len());
+        first.unwrap_or(self.buf.len())
+    }
+
+    /// [`Parser::find_end`] for a stream whose length was not known when it
+    /// was read.
+    pub(crate) fn stream_end(
+        &mut self,
+        start: usize,
+        declared: Option<i64>,
+    ) -> Result<(usize, bool), ParseError> {
+        self.scan(start, |parser| Ok(parser.find_end(start, declared)))
+    }
+
     /// The object at `offset`: `N G obj`, then the object. `length` gives
     /// the value of a stream's `/Length` when it is a reference, spending from
     /// the budget it is handed.
@@ -543,6 +681,7 @@ impl<'a> Parser<'a> {
         expected: Option<ObjectId>,
         length: &mut dyn FnMut(ObjectId, &mut Budget) -> Option<i64>,
     ) -> Result<(ObjectId, Object), ParseError> {
+        self.repaired = false;
         self.scan(offset, |parser| {
             parser.indirect_object_at(offset, expected, length)
         })

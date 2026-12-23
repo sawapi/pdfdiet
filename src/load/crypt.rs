@@ -284,6 +284,12 @@ pub(crate) struct Decryptor {
 }
 
 impl Decryptor {
+    /// Whether streams are encrypted in blocks of 16 bytes, unless their
+    /// filters say otherwise.
+    pub(crate) fn in_blocks(&self) -> bool {
+        matches!(self.streams, Method::Aes128 | Method::Aes256)
+    }
+
     /// None if the document does not open with the empty password.
     pub(crate) fn new(
         encrypt: &Dictionary,

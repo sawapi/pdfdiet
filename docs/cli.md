@@ -6,7 +6,8 @@ build prints a few more counts in its summary.
 
 ## `pdfdiet inspect <in.pdf>`
 
-Lists the images in a document, with the resolution each is drawn at:
+Lists the images in a document, with the resolution each is drawn at. A
+document that needs a password is refused:
 
 ```
      obj     size(px)   bpc  colorspace      filters                      bytes        dpi

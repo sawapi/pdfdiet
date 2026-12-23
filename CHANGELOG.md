@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### All builds
+
+- Streams whose `/Length` is wrong, missing or cannot be found are read up
+  to where they end, as PDF viewers do, and the log says so. Their data was
+  lost without a word before: a page could come out blank. A
+  cross-reference stream must still have the right length.
+- `inspect` refuses a document that needs a password, as `compress` does,
+  instead of listing no images.
+
 ## 0.5.3
 
 ### All builds
