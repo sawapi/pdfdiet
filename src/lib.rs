@@ -53,6 +53,7 @@ mod jpeg;
 mod limits;
 mod load;
 mod parallel;
+mod predict;
 mod recompress;
 mod subset;
 mod type1;
