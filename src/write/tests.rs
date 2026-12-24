@@ -28,8 +28,13 @@ fn same(doc: &Document) -> Vec<u8> {
             continue;
         };
         for read in [&mut a, &mut b] {
-            // Those of the file itself.
-            read.objects.retain(|id, _| id.0 <= doc.max_id);
+            // Without those of the file itself, and number 0, which is never in
+            // use: some readers find it in an object stream.
+            read.objects.retain(|id, object| {
+                let is_own = !doc.objects.contains_key(id);
+                assert!(!is_own || matches!(object, Object::Stream(_)));
+                !is_own && id.0 != 0
+            });
             for key in [
                 "Type",
                 "Size",
@@ -44,7 +49,10 @@ fn same(doc: &Document) -> Vec<u8> {
         }
         assert_eq!((&a.version, &a.binary_mark), (&b.version, &b.binary_mark));
         assert_eq!(a.trailer, b.trailer);
-        assert!(a.objects == b.objects, "{}", String::from_utf8_lossy(&ours));
+        for (id, object) in &a.objects {
+            assert_eq!(Some(object), b.objects.get(id), "{id:?}");
+        }
+        assert_eq!(a.objects.len(), b.objects.len());
     }
     ours
 }
@@ -126,7 +134,13 @@ impl Rng {
             } else {
                 self.object(0)
             };
-            doc.objects.insert((number, generation), object);
+            // One that is used twice goes to the one in an object stream, where
+            // mere references were too.
+            let is_reference = |object: &Object| matches!(object, Object::Reference(_));
+            let mut others = doc.objects.range((number, 0)..=(number, u16::MAX));
+            if others.all(|(_, other)| !is_reference(other) && !is_reference(&object)) {
+                doc.objects.insert((number, generation), object);
+            }
         }
         let last = doc.objects.keys().next_back().map_or(0, |id| id.0);
         doc.max_id = last + self.below(3) as u32;
@@ -301,26 +315,72 @@ fn time_grows_with_the_size_only() {
     for text in [b"(".repeat(4 << 20), b")".repeat(4 << 20)] {
         doc.add_object(Object::String(text, StringFormat::Literal));
     }
-    doc.max_id = u32::MAX - 5000;
+    doc.objects.insert((u32::MAX, 0), Object::Null);
     assert!(write(&doc).is_ok());
     assert!(start.elapsed().as_secs() < 5);
 }
 
 #[test]
-fn numbers_and_offsets_do_not_wrap() {
-    let mut doc = Document::with_version("1.7");
-    doc.objects.insert((1, 0), Object::Null);
-    for (last, fits) in [
-        (u32::MAX, false),
-        (u32::MAX - 1, false),
-        (u32::MAX - 2, true),
-    ] {
-        doc.max_id = last;
-        assert_eq!(write(&doc).is_ok(), fits, "{last}");
-    }
+fn offsets_do_not_wrap() {
     assert_eq!(offset(u32::MAX as usize), Ok(u32::MAX));
     #[cfg(target_pointer_width = "64")]
     assert_eq!(offset(1 << 32), Err(TooLarge));
+}
+
+/// Object streams and the cross-reference stream get low numbers.
+#[test]
+fn numbers_are_free_ones() {
+    let mut doc = Document::with_version("1.7");
+    doc.max_id = 99_000_000;
+    let mut dict = Dictionary::new();
+    dict.set("A", (3, 0));
+    let mut inner = Dictionary::new();
+    inner.set("B", vec![Object::Null, (5, 7).into()]);
+    dict.set("C", inner);
+    doc.objects.insert((2, 0), dict.into());
+    doc.objects.insert((4, 1), Object::Null);
+    let mut dict = Dictionary::new();
+    dict.set("D", (6, 0));
+    let stream = Stream::new(dict, Vec::new());
+    doc.objects.insert((9, 0), stream.into());
+    doc.trailer.set("E", (8, 0));
+    doc.objects.insert((0, 0), Object::Null);
+    let free: Vec<u32> = free_numbers(&doc).take(5).collect();
+    assert_eq!(free, [1, 7, 10, 11, 12]);
+    let out = String::from_utf8_lossy(&same(&doc)).into_owned();
+    assert!(out.contains("\n1 0 obj\n<</Type/ObjStm"), "{out}");
+    assert!(out.contains("\n7 0 obj\n<<"), "{out}");
+    assert!(out.contains("/Size 10"), "{out}");
+    // Two in object stream 1, then 4, 7 and 9.
+    assert!(out.contains("/Index[1 2 4 1 7 1 9 1]"), "{out}");
+
+    doc.objects.insert((u32::MAX, 0), Object::Null);
+    let out = String::from_utf8_lossy(&write(&doc).unwrap()).into_owned();
+    assert!(out.contains("/Size 4294967296"), "{out}");
+}
+
+#[test]
+fn mere_references_stay_out_of_object_streams() {
+    let mut doc = Document::with_version("1.7");
+    let one = doc.add_object(1);
+    doc.add_object(one);
+    let out = String::from_utf8_lossy(&same(&doc)).into_owned();
+    assert!(out.contains("\n2 0 obj\n 1 0 R \nendobj\n"), "{out}");
+}
+
+#[test]
+fn reals_are_finite() {
+    let mut out = Vec::new();
+    write_object(&mut out, &Object::Real(f32::NEG_INFINITY));
+    assert_eq!(out, format!("{}", f32::MIN).as_bytes());
+}
+
+#[test]
+fn large_data_is_not_compressed_at_the_best_level() {
+    let mut rng = Rng(1);
+    let data: Vec<u8> = (0..LARGE + 1).map(|_| b"ab"[rng.below(2)]).collect();
+    assert!(deflate(&data) == compress_to_vec_zlib(&data, 6));
+    assert!(deflate(&data[1..]) == compress_to_vec_zlib(&data[1..], 9));
 }
 
 /// Set PDFDIET_PDF_LIST to a file with a path on each line.
@@ -336,7 +396,10 @@ fn real_documents_read_as_before() {
         if let Ok(loaded) = crate::load::load(&input) {
             println!("{path}");
             let ours = same(&loaded.doc).len();
-            assert!(ours <= before(&loaded.doc).len());
+            // Mere references take more room out of object streams.
+            let is_reference = |object: &Object| matches!(object, Object::Reference(_));
+            let references = loaded.doc.objects.values().filter(|o| is_reference(o));
+            assert!(ours <= before(&loaded.doc).len() + 40 * references.count());
             written += 1;
         }
     }

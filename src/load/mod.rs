@@ -65,8 +65,9 @@ impl fmt::Display for LoadError {
 /// honestly account for, so that no document is refused for being large.
 ///
 /// - Values built, dictionary keys included. A value held costs up to ~380
-///   bytes, so the allowance is about 1.1 GB at most. Of 2,311 documents read, the most took 1.21M (a
-///   generated test file); the most of those found in the wild took 184K.
+///   bytes, so the allowance is about 1.1 GB for a small file, before what
+///   writing adds. Of 2,311 documents read, the most took 1.21M (a generated
+///   test file); the most of those found in the wild took 184K.
 /// - Bytes copied into strings, names and streams. Stream data is most of
 ///   it, so a document takes about its own size: the most was 40.8 MB.
 /// - Bytes looked at, matching or not. A parse looks over a stream's data to
