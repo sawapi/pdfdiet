@@ -20,8 +20,11 @@ use miniz_oxide::deflate::compress_to_vec_zlib;
 /// and their index fits a byte.
 const PACKED: usize = 256;
 
-/// Zlib level.
+/// The best zlib level, and the one for more than `LARGE` bytes, where the
+/// best can take four times as long.
 const LEVEL: u8 = 9;
+const LEVEL_LARGE: u8 = 6;
+const LARGE: usize = 1 << 20;
 
 /// The filter type of a PNG row that holds the differences to the row above.
 const PNG_UP: u8 = 2;
@@ -60,7 +63,8 @@ pub(crate) fn write(doc: &Document) -> Result<Vec<u8>, TooLarge> {
     for (&id, object) in &doc.objects {
         let stays_out = match object {
             Object::Stream(stream) if stream.dict.has_type(b"ObjStm") => continue,
-            Object::Stream(_) => true,
+            // The specification does not want a mere reference in there.
+            Object::Stream(_) | Object::Reference(_) => true,
             Object::Dictionary(dict) => {
                 dict.has_type(b"XRef")
                     || dict.has_type(b"ObjStm")
@@ -75,23 +79,23 @@ pub(crate) fn write(doc: &Document) -> Result<Vec<u8>, TooLarge> {
         }
     }
 
-    let mut last = doc.max_id;
+    let mut free = free_numbers(doc);
     for objects in packed.chunks(PACKED) {
-        last = last.checked_add(1).ok_or(TooLarge)?;
+        let own = free.next().ok_or(TooLarge)?;
         // A row from above for the same number and another generation gives
         // way.
         for (index, (number, _)) in objects.iter().enumerate() {
-            rows.insert(*number, (2, last, index as u16));
+            rows.insert(*number, (2, own, index as u16));
         }
         let stream = Object::Stream(object_stream(objects));
-        write_indirect(&mut out, (last, 0), &stream, &mut rows)?;
+        write_indirect(&mut out, (own, 0), &stream, &mut rows)?;
     }
 
-    last = last.checked_add(1).ok_or(TooLarge)?;
+    let own = free.next().ok_or(TooLarge)?;
     let start = out.len();
-    rows.insert(last, (1, offset(start)?, 0));
-    let stream = Object::Stream(xref_stream(doc.trailer.clone(), last, &rows));
-    write_indirect(&mut out, (last, 0), &stream, &mut rows)?;
+    rows.insert(own, (1, offset(start)?, 0));
+    let stream = Object::Stream(xref_stream(doc.trailer.clone(), &rows));
+    write_indirect(&mut out, (own, 0), &stream, &mut rows)?;
     put(&mut out, format_args!("\nstartxref\n{start}\n%%EOF"));
     Ok(out)
 }
@@ -99,6 +103,47 @@ pub(crate) fn write(doc: &Document) -> Result<Vec<u8>, TooLarge> {
 /// `at` as an offset in the cross-reference stream.
 fn offset(at: usize) -> Result<u32, TooLarge> {
     u32::try_from(at).map_err(|_| TooLarge)
+}
+
+fn deflate(data: &[u8]) -> Vec<u8> {
+    let level = if data.len() > LARGE {
+        LEVEL_LARGE
+    } else {
+        LEVEL
+    };
+    compress_to_vec_zlib(data, level)
+}
+
+/// The lowest numbers that `doc` neither has an object for nor refers to: a
+/// reference that leads nowhere must not lead to an object of ours. Readers
+/// do not take numbers over some millions, so these are not counted on from
+/// the largest.
+fn free_numbers(doc: &Document) -> impl Iterator<Item = u32> {
+    fn visit(object: &Object, taken: &mut Vec<u32>) {
+        match object {
+            Object::Reference((number, _)) => taken.push(*number),
+            Object::Array(items) => items.iter().for_each(|item| visit(item, taken)),
+            Object::Dictionary(dict) => dict.iter().for_each(|(_, value)| visit(value, taken)),
+            Object::Stream(stream) => stream
+                .dict
+                .iter()
+                .for_each(|(_, value)| visit(value, taken)),
+            _ => {}
+        }
+    }
+    let mut taken: Vec<u32> = doc.objects.keys().map(|id| id.0).collect();
+    doc.trailer
+        .iter()
+        .for_each(|(_, value)| visit(value, &mut taken));
+    doc.objects
+        .values()
+        .for_each(|object| visit(object, &mut taken));
+    taken.sort_unstable();
+    let mut taken = taken.into_iter().peekable();
+    (1..=u32::MAX).filter(move |number| {
+        while taken.next_if(|t| t < number).is_some() {}
+        taken.next_if_eq(number).is_none()
+    })
 }
 
 /// The object stream that holds `objects`, by number.
@@ -116,15 +161,14 @@ fn object_stream(objects: &[(u32, &Object)]) -> Stream {
     dict.set("Type", "ObjStm");
     dict.set("N", objects.len() as i64);
     dict.set("First", first as i64);
-    let compressed = compress_to_vec_zlib(&content, LEVEL);
-    let mut stream = Stream::new(dict, compressed);
+    let mut stream = Stream::new(dict, deflate(&content));
     stream.dict.set("Filter", "FlateDecode");
     stream
 }
 
-/// The cross-reference stream with these `rows`, itself number `last`. Its
+/// The cross-reference stream with these `rows`, its own included. Its
 /// dictionary is the `trailer` too.
-fn xref_stream(mut trailer: Dictionary, last: u32, rows: &BTreeMap<u32, Row>) -> Stream {
+fn xref_stream(mut trailer: Dictionary, rows: &BTreeMap<u32, Row>) -> Stream {
     // Bytes for the second and the third field. Every row has a third, though
     // it could be left out if all are zero: readers may not expect that.
     let fields = rows.range(1..).map(|(_, row)| row);
@@ -147,6 +191,7 @@ fn xref_stream(mut trailer: Dictionary, last: u32, rows: &BTreeMap<u32, Row>) ->
         content.extend_from_slice(&last_field.to_be_bytes()[2 - third..]);
     }
     trailer.set("Type", "XRef");
+    let last = rows.last_key_value().map_or(0, |(number, _)| *number);
     trailer.set("Size", i64::from(last) + 1);
     trailer.set(
         "W",
@@ -161,7 +206,7 @@ fn xref_stream(mut trailer: Dictionary, last: u32, rows: &BTreeMap<u32, Row>) ->
     trailer.remove(b"DecodeParms");
 
     // Rows that differ little from the one before compress far better as
-    // the differences. What a few rows save is less than the entries take.
+    // the differences.
     let mut differences = Vec::with_capacity(content.len() + rows.len());
     let mut before = &vec![0; width][..];
     for row in content.chunks_exact(width) {
@@ -169,19 +214,26 @@ fn xref_stream(mut trailer: Dictionary, last: u32, rows: &BTreeMap<u32, Row>) ->
         differences.extend(row.iter().zip(before).map(|(a, b)| a.wrapping_sub(*b)));
         before = row;
     }
+    let deflated = deflate(&differences);
+    drop(differences);
+
+    // What a few rows save is less than the entries take. The dictionary can
+    // be large, so there is one only.
+    let mut stream = Stream::new(trailer, content);
+    let plain_size = size(&stream);
     let mut parms = Dictionary::new();
     parms.set("Predictor", 12);
     parms.set("Columns", width as i64);
-    let mut deflated = trailer.clone();
-    deflated.set("Filter", "FlateDecode");
-    deflated.set("DecodeParms", parms);
-    let deflated = Stream::new(deflated, compress_to_vec_zlib(&differences, LEVEL));
-    let plain = Stream::new(trailer, content);
-    if size(&deflated) < size(&plain) {
-        deflated
-    } else {
-        plain
+    stream.dict.set("Filter", "FlateDecode");
+    stream.dict.set("DecodeParms", parms);
+    let content = std::mem::take(&mut stream.content);
+    stream.set_content(deflated);
+    if size(&stream) >= plain_size {
+        stream.dict.remove(b"DecodeParms");
+        stream.dict.remove(b"Filter");
+        stream.set_content(content);
     }
+    stream
 }
 
 /// The bytes `stream` takes, but for what is the same for all.
@@ -232,7 +284,8 @@ fn write_object(out: &mut Vec<u8>, object: &Object) {
         Object::Null => out.extend_from_slice(b"null"),
         Object::Boolean(value) => put(out, format_args!("{value}")),
         Object::Integer(value) => put(out, format_args!("{value}")),
-        Object::Real(value) => put(out, format_args!("{value}")),
+        // One too large was read as infinite.
+        Object::Real(value) => put(out, format_args!("{}", value.clamp(f32::MIN, f32::MAX))),
         Object::Name(name) => write_name(out, name),
         Object::String(text, StringFormat::Literal) => write_literal(out, text),
         Object::String(text, StringFormat::Hexadecimal) => {

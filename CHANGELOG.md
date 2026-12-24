@@ -20,6 +20,10 @@
 - Slightly smaller output, most of all for small files and files with many
   objects: the cross-reference stream is compressed, and object streams
   hold more objects.
+- A document with an unused object of a very large number no longer comes
+  out unreadable for some viewers.
+- A reference to an object that does not exist could lead to one that the
+  output has for itself, and show its data as page content.
 - Crafted files with very many parentheses in a string, or very many
   catalogs, no longer take long to write.
 
