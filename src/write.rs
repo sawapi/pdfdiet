@@ -2,21 +2,29 @@
 //! streams, and a cross-reference stream (PDF 1.5). On dictionary-heavy
 //! documents the plain-text structure can be nearly half the file.
 //!
-//! The output is byte for byte what it was up to version 0.6.0. What
-//! differs is the work it takes: the time for a string does not grow with
-//! the square of the parentheses in it, nor that for a document with its
-//! catalogs times its objects, or with its largest object number.
+//! Objects are written as they were up to version 0.6.0. There is more of
+//! them in each object stream now, and the cross-reference stream, which
+//! was not compressed, is.
+//!
+//! The time it takes does not grow with the square of the parentheses in a
+//! string, nor with a document's catalogs times its objects, nor with its
+//! largest object number.
 
 use std::collections::BTreeMap;
 use std::io::Write;
 
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
+use miniz_oxide::deflate::compress_to_vec_zlib;
 
-/// Objects in one object stream.
-const PACKED: usize = 100;
+/// Objects in one object stream. A reader has to inflate all of them for one,
+/// and their index fits a byte.
+const PACKED: usize = 256;
 
-/// Zlib level for object streams.
-const LEVEL: u8 = 6;
+/// Zlib level.
+const LEVEL: u8 = 9;
+
+/// The filter type of a PNG row that holds the differences to the row above.
+const PNG_UP: u8 = 2;
 
 /// The output does not fit the four bytes an offset is written in.
 #[derive(Debug, PartialEq)]
@@ -108,7 +116,7 @@ fn object_stream(objects: &[(u32, &Object)]) -> Stream {
     dict.set("Type", "ObjStm");
     dict.set("N", objects.len() as i64);
     dict.set("First", first as i64);
-    let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&content, LEVEL);
+    let compressed = compress_to_vec_zlib(&content, LEVEL);
     let mut stream = Stream::new(dict, compressed);
     stream.dict.set("Filter", "FlateDecode");
     stream
@@ -117,7 +125,15 @@ fn object_stream(objects: &[(u32, &Object)]) -> Stream {
 /// The cross-reference stream with these `rows`, itself number `last`. Its
 /// dictionary is the `trailer` too.
 fn xref_stream(mut trailer: Dictionary, last: u32, rows: &BTreeMap<u32, Row>) -> Stream {
-    let mut content = Vec::with_capacity(rows.len() * 7);
+    // Bytes for the second and the third field. Every row has a third, though
+    // it could be left out if all are zero: readers may not expect that.
+    let fields = rows.range(1..).map(|(_, row)| row);
+    let (second, third) = fields.fold((0, 0), |(a, b), row| (a.max(row.1), b.max(row.2)));
+    let second = (4 - second.leading_zeros() as usize / 8).max(1);
+    let third = if third > 0xff { 2 } else { 1 };
+    let width = 1 + second + third;
+
+    let mut content = Vec::with_capacity(rows.len() * width);
     // Pairs of the first number of a run and how many it has.
     let mut index: Vec<(u32, i64)> = Vec::new();
     // Number 0 is never in use.
@@ -127,18 +143,52 @@ fn xref_stream(mut trailer: Dictionary, last: u32, rows: &BTreeMap<u32, Row>) ->
             _ => index.push((number, 1)),
         }
         content.push(kind);
-        content.extend_from_slice(&field.to_be_bytes());
-        content.extend_from_slice(&last_field.to_be_bytes());
+        content.extend_from_slice(&field.to_be_bytes()[4 - second..]);
+        content.extend_from_slice(&last_field.to_be_bytes()[2 - third..]);
     }
     trailer.set("Type", "XRef");
     trailer.set("Size", i64::from(last) + 1);
-    trailer.set("W", vec![1.into(), 4.into(), 2.into()]);
+    trailer.set(
+        "W",
+        vec![1.into(), (second as i64).into(), (third as i64).into()],
+    );
     let index = index
         .into_iter()
         .flat_map(|(first, count)| [i64::from(first).into(), count.into()]);
     trailer.set("Index", index.collect::<Vec<Object>>());
+    // Of the stream the trailer was read from.
     trailer.remove(b"Filter");
-    Stream::new(trailer, content)
+    trailer.remove(b"DecodeParms");
+
+    // Rows that differ little from the one before compress far better as
+    // the differences. What a few rows save is less than the entries take.
+    let mut differences = Vec::with_capacity(content.len() + rows.len());
+    let mut before = &vec![0; width][..];
+    for row in content.chunks_exact(width) {
+        differences.push(PNG_UP);
+        differences.extend(row.iter().zip(before).map(|(a, b)| a.wrapping_sub(*b)));
+        before = row;
+    }
+    let mut parms = Dictionary::new();
+    parms.set("Predictor", 12);
+    parms.set("Columns", width as i64);
+    let mut deflated = trailer.clone();
+    deflated.set("Filter", "FlateDecode");
+    deflated.set("DecodeParms", parms);
+    let deflated = Stream::new(deflated, compress_to_vec_zlib(&differences, LEVEL));
+    let plain = Stream::new(trailer, content);
+    if size(&deflated) < size(&plain) {
+        deflated
+    } else {
+        plain
+    }
+}
+
+/// The bytes `stream` takes, but for what is the same for all.
+fn size(stream: &Stream) -> usize {
+    let mut dict = Vec::new();
+    write_dictionary(&mut dict, &stream.dict);
+    dict.len() + stream.content.len()
 }
 
 fn put(out: &mut Vec<u8>, text: std::fmt::Arguments) {

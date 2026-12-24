@@ -17,6 +17,9 @@
 - The output no longer keeps the `/XRefStm` of a hybrid input, which leads
   nowhere in it.
 
+- Slightly smaller output, most of all for small files and files with many
+  objects: the cross-reference stream is compressed, and object streams
+  hold more objects.
 - Crafted files with very many parentheses in a string, or very many
   catalogs, no longer take long to write.
 
