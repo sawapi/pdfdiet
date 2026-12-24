@@ -205,7 +205,6 @@ fn ascii85(data: &[u8], limit: usize) -> lopdf::Result<Vec<u8>> {
         let group = group.checked_mul(85);
         group.and_then(|group| group.checked_add(digit.into()))
     };
-    let data = data.strip_suffix(b"~>").unwrap_or(data);
     let mut out = Vec::new();
     let (mut group, mut digits) = (0u32, 0);
     for &byte in data {
@@ -226,6 +225,7 @@ fn ascii85(data: &[u8], limit: usize) -> lopdf::Result<Vec<u8>> {
                 }
             }
             _ if byte.is_ascii_whitespace() => {}
+            // The end is marked with `~>`.
             _ => break,
         }
     }

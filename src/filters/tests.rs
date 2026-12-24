@@ -139,6 +139,11 @@ fn everything_else_is_decoded_as_before() {
 
 /// LZW as the PDF specification describes it, a clear code first.
 fn lzw(data: &[u8], early: usize) -> Vec<u8> {
+    lzw_with(data, early, true)
+}
+
+/// The same, but if not `clears`, a full table stays in use to the end.
+fn lzw_with(data: &[u8], early: usize, clears: bool) -> Vec<u8> {
     use std::collections::HashMap;
     let start =
         || -> HashMap<Vec<u8>, usize> { (0..=255u8).map(|b| (vec![b], b.into())).collect() };
@@ -157,12 +162,14 @@ fn lzw(data: &[u8], early: usize) -> Vec<u8> {
             continue;
         }
         put(table[&run], width);
-        table.insert(longer, next);
-        next += 1;
+        if next < 4096 {
+            table.insert(longer, next);
+            next += 1;
+        }
         if next + early > 1 << width && width < 12 {
             width += 1;
         }
-        if next == 4095 {
+        if clears && next == 4095 {
             put(256, width);
             (table, next, width) = (start(), 258, 9);
         }
@@ -362,4 +369,45 @@ fn streams_are_compressed_as_before() {
         compress(&mut kept);
         assert_eq!(kept.content, data);
     }
+}
+
+#[test]
+fn a_full_lzw_table_stays_in_use() {
+    let mut seed = 3;
+    let data: Vec<u8> = (0..60_000).map(|_| noise(&mut seed) % 5).collect();
+    for early in [0, 1] {
+        let coded = lzw_with(&data, early, false);
+        assert_eq!(unlzw(&coded, early == 1, data.len()), data, "{early}");
+    }
+}
+
+#[test]
+fn content_without_known_filters_stays() {
+    let mut stream = Stream::new(Dictionary::new(), vec![7; 20]);
+    // None, and one that is not made of names.
+    for _ in 0..2 {
+        assert_eq!(decode(&stream, 20).unwrap(), [7; 20]);
+        assert!(decode(&stream, 19).is_err());
+        let mixed = vec!["FlateDecode".into(), 1.into()];
+        stream.dict.set("Filter", Object::Array(mixed));
+    }
+}
+
+#[test]
+fn only_streams_that_allow_it_are_compressed_at_the_end() {
+    let mut doc = lopdf::Document::with_version("1.5");
+    let mut stream = Stream::new(Dictionary::new(), vec![b' '; 5000]);
+    let free = doc.add_object(stream.clone());
+    stream.allows_compression = false;
+    let kept = doc.add_object(stream);
+    crate::compress_streams(&mut doc);
+    let filtered = |id| {
+        doc.get_object(id)
+            .unwrap()
+            .as_stream()
+            .unwrap()
+            .dict
+            .has(b"Filter")
+    };
+    assert!(filtered(free) && !filtered(kept));
 }

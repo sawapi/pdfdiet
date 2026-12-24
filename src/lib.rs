@@ -531,6 +531,16 @@ pub(crate) fn compress_document(
 
     // Drop objects orphaned by the merges above, then recompress streams.
     prune_unreachable(doc);
+    compress_streams(doc);
+    // Cross-reference streams require PDF 1.5.
+    if doc.version.parse::<f32>().unwrap_or(1.5) < 1.5 {
+        doc.version = "1.5".into();
+    }
+    Ok(stats)
+}
+
+/// Compress every stream that has no filter yet, if it may be.
+fn compress_streams(doc: &mut Document) {
     for object in doc.objects.values_mut() {
         if let Object::Stream(stream) = object
             && stream.allows_compression
@@ -538,11 +548,6 @@ pub(crate) fn compress_document(
             filters::compress(stream);
         }
     }
-    // Cross-reference streams require PDF 1.5.
-    if doc.version.parse::<f32>().unwrap_or(1.5) < 1.5 {
-        doc.version = "1.5".into();
-    }
-    Ok(stats)
 }
 
 /// What processing one image produced: its log lines and savings, and the
