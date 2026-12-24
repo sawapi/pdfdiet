@@ -586,6 +586,7 @@ dependencies = [
  "clap",
  "image",
  "lopdf",
+ "miniz_oxide",
  "smallpeg",
 ]
 

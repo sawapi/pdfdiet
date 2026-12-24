@@ -33,6 +33,8 @@ pub(crate) enum LoadError {
     Lopdf(lopdf::Error),
     /// The document needs more work than one document may take.
     Budget(&'static str),
+    /// The document was read, but the result is too large to write.
+    Output,
 }
 
 impl fmt::Display for LoadError {
@@ -53,6 +55,7 @@ impl fmt::Display for LoadError {
             LoadError::Truncated => f.write_str("IO error: failed to fill whole buffer"),
             LoadError::Lopdf(e) => e.fmt(f),
             LoadError::Budget(what) => write!(f, "too much work reading {what}"),
+            LoadError::Output => f.write_str("the output would be larger than 4 GiB"),
         }
     }
 }
@@ -62,9 +65,9 @@ impl fmt::Display for LoadError {
 /// honestly account for, so that no document is refused for being large.
 ///
 /// - Values built, dictionary keys included. A value held costs up to ~380
-///   bytes, and as much again while the output is written, so the allowance
-///   is about 1.5 GB at most. Of 2,311 documents read, the most took 1.21M (a
-///   generated test file); the most of those found in the wild took 184K.
+///   bytes, so the allowance is about 1.1 GB for a small file, before what
+///   writing adds. Of 2,311 documents read, the most took 1.21M (a generated
+///   test file); the most of those found in the wild took 184K.
 /// - Bytes copied into strings, names and streams. Stream data is most of
 ///   it, so a document takes about its own size: the most was 40.8 MB.
 /// - Bytes looked at, matching or not. A parse looks over a stream's data to
@@ -79,7 +82,7 @@ fn allowance(size: usize) -> Budget {
 }
 
 /// The largest object number read. PDF readers need not take any above
-/// 8,388,607, and writing takes time for every number up to the largest.
+/// 8,388,607.
 const MAX_NUMBER: u32 = 100_000_000;
 
 /// Read a document from untrusted bytes.
