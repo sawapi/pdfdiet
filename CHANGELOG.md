@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### All builds
+
+- **Some images came out as colored noise.** Images stored without loss can
+  have their rows predicted as in PNG files, as programs that put PNG files
+  into a PDF often do. Rows that use the Average filter were read wrong, so
+  an image with such rows was garbled if it was recompressed. All versions
+  before this one are affected.
+
 ## 0.7.0
 
 ### All builds

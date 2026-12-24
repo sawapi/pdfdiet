@@ -376,19 +376,19 @@ pub(crate) fn decode_is_default(doc: &Document, dict: &Dictionary) -> bool {
     values == expected
 }
 
-/// Are /DecodeParms absent, or fully accounted for by the Flate decoding
-/// lopdf does (`decompressed_content`)? Accepted only on a Flate-only (or
+/// Are /DecodeParms absent, or fully accounted for by
+/// `limits::inflate`? Accepted only on a Flate-only (or
 /// unfiltered) stream:
 ///
 /// - null, or dictionaries with no Predictor or Predictor 1: the other
 ///   Flate parameters (Colors, BitsPerComponent, Columns) only matter to a
 ///   predictor, so these change nothing;
-/// - a PNG predictor (10..=15), which lopdf undoes, but only for 8-bit
-///   samples (lopdf assumes at least 8 bits per component) whose Colors and
+/// - a PNG predictor (10..=15), which it undoes, but only for 8-bit
+///   samples (it assumes at least 8 bits per component) whose Colors and
 ///   Columns match the image itself, so the undone rows are exactly the
 ///   image's rows. Callers still require the exact sample length.
 ///
-/// TIFF predictor 2 (which lopdf leaves in place) and DCT parameters
+/// TIFF predictor 2 (which it leaves in place) and DCT parameters
 /// (/ColorTransform) always count as not understood. Writers that replace
 /// the samples must remove /DecodeParms.
 pub(crate) fn decode_parms_understood(doc: &Document, dict: &Dictionary) -> bool {

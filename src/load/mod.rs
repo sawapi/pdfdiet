@@ -298,7 +298,7 @@ fn inflate(stream: &mut Stream, room: &mut usize, limits: Limits) -> Result<(), 
                 layer.dict.set("Filter", Object::Name(filter));
                 layer.content = data;
                 let limit = MAX_INFLATE.min(*room);
-                data = match layer.decompressed_content_with_limit(limit) {
+                data = match crate::predict::decode(&layer, limit) {
                     Ok(data) => data,
                     Err(lopdf::Error::Decompress(
                         lopdf::DecompressError::MemoryLimitExceeded { .. },
