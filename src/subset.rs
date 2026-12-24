@@ -1299,7 +1299,7 @@ fn subset_truetype_fonts_in(
             })
             .unzip();
         let compressed = crate::parallel::compress_streams(streams);
-        for ((program_id, old_stored, old_slots, count, emptied), (new_stream, _)) in
+        for ((program_id, old_stored, old_slots, count, emptied), new_stream) in
             meta.into_iter().zip(compressed)
         {
             let new_stored = new_stream.content.len();

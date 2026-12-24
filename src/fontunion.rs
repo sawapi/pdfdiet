@@ -186,10 +186,7 @@ fn union_cid_truetype_subsets_in(
                     ..
                 } => (name, ids, before, raw_len),
             };
-            let (stream, ok) = compressed.next().expect("one stream per union");
-            if !ok {
-                continue;
-            }
+            let stream = compressed.next().expect("one stream per union");
             let after = stream.content.len();
             if after >= before {
                 continue;
@@ -308,8 +305,8 @@ fn metric_compatible_subgroups(
 }
 
 /// Store a rebuilt program of `raw_len` bytes in `target`, from `packed`,
-/// the result of `Stream::compress` on it: Flate-compressed when that
-/// compressed it, and without a filter when it did not (lopdf leaves the
+/// the result of `filters::compress` on it: Flate-compressed when that
+/// compressed it, and without a filter when it did not (that leaves the
 /// bytes as they are when deflate saves too little).
 fn store_program(target: &mut lopdf::Stream, packed: lopdf::Stream, raw_len: usize) {
     target.dict.set("Length1", raw_len as i64);
@@ -430,8 +427,8 @@ fn strip_unused_font_tables_in(
             .map(|r| ((r.id, r.before, r.raw_len, r.dropped), r.stream))
             .unzip();
         let compressed = crate::parallel::compress_streams(streams);
-        for ((id, before, raw_len, dropped), (stream, ok)) in meta.into_iter().zip(compressed) {
-            if !ok || stream.content.len() >= before {
+        for ((id, before, raw_len, dropped), stream) in meta.into_iter().zip(compressed) {
+            if stream.content.len() >= before {
                 continue;
             }
             let after = stream.content.len();
@@ -1363,7 +1360,7 @@ mod tests {
         );
         let mut doc = Document::with_version("1.5");
         let mut st = lopdf::Stream::new(Dictionary::new(), f.clone());
-        st.compress().unwrap();
+        crate::filters::compress(&mut st);
         let program = doc.add_object(st);
         let mut desc = Dictionary::new();
         desc.set("FontFile2", Object::Reference(program));
@@ -1373,7 +1370,7 @@ mod tests {
         let Ok(Object::Stream(s)) = doc.get_object(program) else {
             panic!()
         };
-        let out = s.decompressed_content().unwrap();
+        let out = crate::filters::decode(s, usize::MAX).unwrap();
         let t = tags(&out).unwrap();
         assert!(!t.contains(b"GPOS") && !t.contains(b"GSUB") && t.contains(b"fpgm"));
         assert_eq!(table(&out, b"glyf"), table(&f, b"glyf"));
@@ -1446,7 +1443,7 @@ mod tests {
 
     fn compressed(content: Vec<u8>) -> lopdf::Stream {
         let mut st = lopdf::Stream::new(Dictionary::new(), content);
-        st.compress().unwrap();
+        crate::filters::compress(&mut st);
         st
     }
 

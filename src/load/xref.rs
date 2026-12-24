@@ -400,7 +400,7 @@ pub(crate) fn xref_stream(
     mut stream: lopdf::Stream,
     spend: &mut Spend,
 ) -> Result<(Xref, Dictionary), LoadError> {
-    if stream.is_compressed() {
+    if stream.dict.has(b"Filter") {
         inflate(
             &mut stream,
             &mut spend.inflated,

@@ -1371,7 +1371,7 @@ pub(crate) fn convert_type1_fonts(doc: &mut Document, log: &mut Vec<String>) -> 
         new_stream.dict.set("Length", cff.len() as i64);
         new_stream.set_content(cff);
         new_stream.allows_compression = true;
-        let _ = new_stream.compress();
+        crate::filters::compress(&mut new_stream);
         let new_stored = new_stream.content.len();
         if new_stored >= old_stored {
             log.push(format!(

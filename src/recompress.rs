@@ -333,7 +333,7 @@ fn lossless_encoding(img: &DynamicImage) -> Option<(Vec<u8>, Option<&'static [u8
         DynamicImage::ImageRgb8(rgb) => rgb.as_raw().clone(),
         _ => return None,
     };
-    flate_or_raw(raw)
+    Some(flate_or_raw(raw))
 }
 
 /// Lanczos3 downsampling via smallpeg's zero-dependency resampler (kept in
@@ -451,9 +451,7 @@ pub(crate) fn recompress_two_color(
         ]);
         (indices, cs)
     };
-    let Some((data, filter)) = flate_or_raw(samples) else {
-        return TwoColor::MoreColors;
-    };
+    let (data, filter) = flate_or_raw(samples);
     if data.len() >= info.stream_len {
         return TwoColor::Larger { to: data.len() };
     }
@@ -480,11 +478,11 @@ pub(crate) fn recompress_two_color(
 
 /// Flate-compress samples (or leave them unfiltered when Flate does not
 /// help), with the /Filter they need.
-fn flate_or_raw(samples: Vec<u8>) -> Option<(Vec<u8>, Option<&'static [u8]>)> {
+fn flate_or_raw(samples: Vec<u8>) -> (Vec<u8>, Option<&'static [u8]>) {
     let mut flate = lopdf::Stream::new(Dictionary::new(), samples);
-    flate.compress().ok()?;
+    crate::filters::compress(&mut flate);
     let filter: Option<&'static [u8]> = flate.dict.get(b"Filter").is_ok().then_some(b"FlateDecode");
-    Some((flate.content, filter))
+    (flate.content, filter)
 }
 
 /// Replace the colors of an image's fully transparent pixels (soft-mask
@@ -920,7 +918,7 @@ mod tests {
             (comps, palette.clone()),
             (3, vec![255, 0, 0, 255, 255, 255])
         );
-        let indices = s.decompressed_content().unwrap();
+        let indices = crate::filters::decode(s, usize::MAX).unwrap();
         let back = expand_indices(&indices, n as u32, n as u32, 8, 3, &palette).unwrap();
         assert_eq!(back, rgb);
         // A third color anywhere disqualifies.

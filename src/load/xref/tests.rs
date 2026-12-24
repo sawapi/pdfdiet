@@ -100,7 +100,7 @@ fn xref_stream_object(
     let mut filter = "";
     if deflate {
         let mut stream = lopdf::Stream::new(Dictionary::new(), data.clone());
-        stream.compress().unwrap();
+        crate::filters::compress(&mut stream);
         if stream.dict.has(b"Filter") {
             data = stream.content;
             filter = " /Filter /FlateDecode";
@@ -659,7 +659,7 @@ fn rows_are_bounded() {
 fn inflated_bytes_are_bounded_per_document() {
     // A chain of streams that each inflate to 40 MB of free rows.
     let mut stream = lopdf::Stream::new(Dictionary::new(), vec![0; 40 << 20]);
-    stream.compress().unwrap();
+    crate::filters::compress(&mut stream);
     let mut pdf = b"%PDF-1.7\n".to_vec();
     let mut prev = None;
     for id in 1..=8 {
@@ -737,7 +737,7 @@ fn empty_stream(dict: &str, data: &[u8]) -> Vec<u8> {
 
 fn deflate(data: &[u8]) -> Vec<u8> {
     let mut stream = lopdf::Stream::new(Dictionary::new(), data.to_vec());
-    stream.compress().unwrap();
+    crate::filters::compress(&mut stream);
     assert!(stream.dict.has(b"Filter"));
     stream.content
 }
