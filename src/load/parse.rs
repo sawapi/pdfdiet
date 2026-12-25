@@ -81,11 +81,11 @@ fn is_blank(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\r')
 }
 
-fn is_delimiter(c: u8) -> bool {
+pub(crate) fn is_delimiter(c: u8) -> bool {
     b"()<>[]{}/%".contains(&c)
 }
 
-fn is_regular(c: u8) -> bool {
+pub(crate) fn is_regular(c: u8) -> bool {
     !is_whitespace(c) && !is_delimiter(c)
 }
 
@@ -247,6 +247,11 @@ impl<'a> Parser<'a> {
         {
             return Some((Object::Reference(id), q + 1));
         }
+        self.plain_number(p)
+    }
+
+    /// A real or an integer.
+    fn plain_number(&self, p: usize) -> Option<(Object, usize)> {
         let signed = p + usize::from(matches!(self.at(p), Some(b'+' | b'-')));
         let whole = self.digits(signed);
         let real_end = if whole > signed && self.at(whole) == Some(b'.') {
@@ -776,6 +781,16 @@ impl<'a> Parser<'a> {
             }
             parser.element_at(p)
         })
+    }
+
+    /// The operand at `p` in a content stream, and where it ends: an object
+    /// but a reference, which only stands there as a number.
+    pub(crate) fn operand(&mut self, p: usize) -> Option<(Object, usize)> {
+        let found = match self.at(p) {
+            Some(b'0'..=b'9' | b'+' | b'-' | b'.') => self.plain_number(p),
+            _ => self.direct(p, MAX_NESTING).ok(),
+        };
+        found.filter(|(object, _)| !matches!(object, Object::Reference(_)))
     }
 
     fn element_at(&mut self, p: usize) -> Result<Object, ParseError> {

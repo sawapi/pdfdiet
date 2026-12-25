@@ -42,6 +42,7 @@ use lopdf::{Dictionary, Document, Object, ObjectId};
 mod ccitt;
 mod cffsubrs;
 mod cffsubset;
+mod content;
 mod decode;
 mod dedup;
 mod filters;

@@ -444,6 +444,7 @@ fn rebuilt_documents_are_refused_like_others() {
 #[test]
 fn rebuilding_is_logged() {
     let pdf = first(&[]).replace("/Contents", "/MediaBox [0 0 9 9] /Contents");
+    let pdf = pdf.replace("\nold\n", "\nq Q\n");
     let (out, stats) = compress_bytes(pdf.as_bytes(), &Default::default()).unwrap();
     assert_eq!(
         stats.log,

@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use lopdf::{Dictionary, Document, Object, ObjectId};
 
+use crate::content::Operation;
 use crate::decode::{colorspace_components, colorspace_name};
 use crate::limits::{Walk, page_content_bounded};
 use crate::{CompressOptions, as_f64, dict_int, filter_names, resolve, resolve_dict};
@@ -255,18 +256,16 @@ fn walk_page(
 ) -> Result<(), lopdf::Error> {
     const OVER: lopdf::Error = lopdf::Error::Unimplemented("unreadable or oversized page content");
     let content = page_content_bounded(doc, page_id).ok_or(OVER)?;
-    // Strict: Content::decode stops at the first token it cannot parse and
-    // returns what came before as a success, while viewers skip the bad
-    // token and keep drawing. A partial parse would miss later draws, so a
-    // page that does not parse to the end takes the full-page fallback
-    // (as does one past the walk's parse budget).
+    // Viewers skip a token they cannot read and keep drawing. A page that
+    // does not parse to the end takes the full-page fallback (as does one
+    // past the walk's parse budget).
     walk.page();
     let (content, _) = walk.parse(&content).ok_or(OVER)?;
     // Form-invocation budget per page: nested forms re-invoking each other
     // multiply exponentially; a page that exhausts this is treated like an
     // unparseable one (fall back to full-page usage, which shrinks less).
     walk.forms = 100_000;
-    if !walk_ops(doc, &content.operations, res_dicts, Mat::ID, usage, 0, walk) {
+    if !walk_ops(doc, &content, res_dicts, Mat::ID, usage, 0, walk) {
         return Err(lopdf::Error::PageNumberNotFound(0));
     }
     Ok(())
@@ -276,7 +275,7 @@ fn walk_page(
 #[allow(clippy::too_many_arguments)]
 fn walk_ops(
     doc: &Document,
-    ops: &[lopdf::content::Operation],
+    ops: &[Operation],
     res_dicts: &[&Dictionary],
     base_ctm: Mat,
     usage: &mut HashMap<ObjectId, Extent>,
@@ -286,7 +285,7 @@ fn walk_ops(
     let mut ctm = base_ctm;
     let mut stack: Vec<Mat> = Vec::new();
     for op in ops {
-        match op.operator.as_str() {
+        match op.operator {
             "q" => stack.push(ctm),
             "Q" => {
                 if let Some(m) = stack.pop() {
@@ -349,15 +348,7 @@ fn walk_ops(
                         let Some((c, opened)) = walk.parse_stream(stream) else {
                             return false;
                         };
-                        if !walk_ops(
-                            doc,
-                            &c.operations,
-                            &inner_res,
-                            inner_ctm,
-                            usage,
-                            depth + 1,
-                            walk,
-                        ) {
+                        if !walk_ops(doc, &c, &inner_res, inner_ctm, usage, depth + 1, walk) {
                             return false;
                         }
                         walk.close(opened);
