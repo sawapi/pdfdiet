@@ -292,8 +292,6 @@ impl Stream {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Xref {
     pub(crate) entries: BTreeMap<u32, XrefEntry>,
-    /// One more than the largest number, or what a section says.
-    pub(crate) size: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,7 +314,6 @@ impl Xref {
 
     pub(crate) fn insert(&mut self, number: u32, entry: XrefEntry) {
         self.entries.insert(number, entry);
-        self.size = self.size.max(number.saturating_add(1));
     }
 
     /// Add the entries of an older section. Those here win.
@@ -469,8 +466,7 @@ impl Document {
             let is_page = node.has_type(b"Page") || !node.has(b"Kids");
             // Some readers look for what a page inherits on the way down, and
             // we on the way up.
-            let inherits = !is_page || !node.has(b"Resources");
-            if inherits && node.get(b"Parent") != Ok(&Object::Reference(parent)) {
+            if !node.has(b"Resources") && node.get(b"Parent") != Ok(&Object::Reference(parent)) {
                 pages.is_sure = false;
             }
             if is_page {

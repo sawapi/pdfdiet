@@ -36,8 +36,7 @@ fn difference(pdf: &[u8]) -> Option<String> {
                 ("xref start", ours.xref_start == xref_start),
                 ("trailer", ours.trailer == doc.trailer),
                 ("entries", ours.xref.entries == doc.reference_table.entries),
-                ("size", ours.xref.size == doc.reference_table.size),
-                ("max id", ours.xref.size.wrapping_sub(1) == max_id),
+                ("max id", ours.xref.max_id() == max_id),
             ];
             let wrong: Vec<_> = checks
                 .iter()

@@ -109,8 +109,9 @@ pub(crate) fn read(input: &[u8], parser: &mut Parser) -> Result<Sections, LoadEr
         )?;
     }
 
-    let entries = xref.max_id().checked_add(1).ok_or(LoadError::Xref)?;
-    xref.size = entries;
+    if xref.max_id() == u32::MAX {
+        return Err(LoadError::Xref);
+    }
     Ok(Sections {
         start,
         version,
@@ -347,11 +348,9 @@ fn table(
         Err(ParseError::Budget) => return Err(LoadError::Budget("cross-reference objects")),
         Err(_) => return Ok(None),
     };
-    let size = trailer
-        .get(b"Size")
-        .and_then(Object::as_i64)
-        .map_err(|_| LoadError::Trailer)?;
-    xref.size = size as u32;
+    if trailer.get(b"Size").and_then(Object::as_i64).is_err() {
+        return Err(LoadError::Trailer);
+    }
     Ok(Some((xref, trailer)))
 }
 
@@ -415,10 +414,7 @@ pub(crate) fn xref_stream(
         .get(b"Size")
         .and_then(Object::as_i64)
         .map_err(|_| LoadError::Xref)?;
-    let mut xref = Xref {
-        size: size as u32,
-        ..Xref::default()
-    };
+    let mut xref = Xref::default();
     let index = dict
         .get(b"Index")
         .and_then(integers)

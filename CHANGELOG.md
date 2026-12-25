@@ -27,7 +27,7 @@
 ### Rust crate
 
 - **Far fewer dependencies.** The PDF object model is pdfdiet's own now, so
-  the library needs 12 other crates, not 63.
+  the library needs 11 other crates, not 62.
 - `ImageInfo::drawn_size` is also `None` if the page tree is broken.
 
 ## 0.7.1

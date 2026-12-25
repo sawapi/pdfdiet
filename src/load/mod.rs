@@ -156,7 +156,7 @@ fn load_listed(input: &[u8], repair: bool) -> Result<Loaded, LoadError> {
     let allowed = allowance(input.len());
     let mut parser = Parser::new(buf, allowed);
     let sections = xref::read(input, &mut parser)?;
-    if sections.xref.size - 1 > MAX_NUMBER {
+    if sections.xref.max_id() > MAX_NUMBER {
         return Err(LoadError::Budget("object numbers"));
     }
     load_objects(buf, sections, repair, allowed, parser.budget())

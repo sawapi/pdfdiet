@@ -102,7 +102,6 @@ pub(crate) fn rebuild(buf: &[u8], budget: &mut Budget) -> Result<(Xref, Dictiona
     ] {
         trailer.remove(key);
     }
-    found.xref.size = found.xref.max_id() + 1;
     Ok((found.xref, trailer))
 }
 

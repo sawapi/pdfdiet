@@ -47,10 +47,6 @@ pub(in crate::load) fn difference(pdf: &[u8]) -> Option<String> {
                     "entries",
                     ours.reference_table.entries == doc.reference_table.entries,
                 ),
-                (
-                    "size",
-                    ours.reference_table.size == doc.reference_table.size,
-                ),
                 ("objects", ours.objects == doc.objects),
             ];
             let wrong: Vec<_> = checks.iter().filter(|c| !c.1).map(|c| c.0).collect();

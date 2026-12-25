@@ -69,7 +69,6 @@ impl From<lopdf::Document> for Document {
             trailer: doc.trailer.into(),
             reference_table: Xref {
                 entries: entries.collect(),
-                size: doc.reference_table.size,
             },
             objects: doc
                 .objects
@@ -332,7 +331,7 @@ fn entry(doc: &mut Document, number: u32) -> &mut Dictionary {
 fn pages_need_not_say_what_they_are() {
     let whole = [(5, 0), (6, 0)];
     type Change = fn(&mut Document);
-    let cases: [(Change, &[ObjectId], bool); 15] = [
+    let cases: [(Change, &[ObjectId], bool); 18] = [
         (|_| {}, &whole, true),
         (|doc| _ = entry(doc, 5).remove(b"Type"), &whole, true),
         (|doc| entry(doc, 5).set("Type", "Pgae"), &whole, true),
@@ -378,6 +377,21 @@ fn pages_need_not_say_what_they_are() {
             },
             &whole,
             true,
+        ),
+        (
+            |doc| {
+                entry(doc, 3).set("Parent", (4, 0));
+                entry(doc, 3).set("Resources", Dictionary::new());
+            },
+            &whole,
+            true,
+        ),
+        (|doc| _ = entry(doc, 2).remove(b"Kids"), &[], false),
+        // More of them than there are objects.
+        (
+            |doc| entry(doc, 4).set("Kids", vec![(6, 0).into(); 5]),
+            &[(5, 0), (6, 0), (6, 0), (6, 0)],
+            false,
         ),
         // One in itself.
         (
@@ -459,6 +473,13 @@ fn images_are_measured_on_pages_of_any_kind() {
     assert_eq!(width(&doc), Some(10.0));
     entry(&mut doc, 5).remove(b"Parent");
     assert_eq!(width(&doc), None);
+}
+
+#[test]
+fn fonts_are_only_subset_if_all_pages_are_found() {
+    let mut doc = two_pages();
+    assert!(crate::subset::collect_font_usage(&doc).is_some());
+    entry(&mut doc, 5).remove(b"Parent");
     assert!(crate::subset::collect_font_usage(&doc).is_none());
 }
 
