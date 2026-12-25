@@ -21,6 +21,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use lopdf::{Dictionary, Document, Object, ObjectId};
 
+use crate::content::Operation;
 use crate::{
     MAX_INFLATE, Walk, dict_int, filter_names, inflate, page_content_bounded, page_resource_dicts,
     resolve, resolve_dict,
@@ -34,11 +35,9 @@ pub(crate) struct FontUsage {
     pub(crate) tainted: HashSet<ObjectId>,
 }
 
-/// Content streams are parsed strictly (to the last byte): lopdf's lenient
-/// decode returns the operators before the first unparsable token as a
-/// success, while viewers skip that token and keep drawing, so a lenient
-/// parse could miss glyphs that are shown. Anything not parsed to the end
-/// disables subsetting.
+/// Content streams are parsed to the last byte: viewers skip a token they
+/// cannot read and keep drawing, so glyphs may be shown after it. Anything
+/// not parsed to the end disables subsetting.
 ///
 /// Walk every content stream that can mark glyphs as used: page contents,
 /// Form XObjects (which inherit the text state of their invoker), tiling
@@ -87,15 +86,7 @@ pub(crate) fn collect_font_usage(doc: &Document) -> Option<FontUsage> {
         let data = page_content_bounded(doc, page_id)?;
         budget.page();
         let (content, _) = budget.parse(&data)?;
-        walk_ops(
-            doc,
-            &content.operations,
-            &res_stack,
-            None,
-            &mut usage,
-            0,
-            &mut budget,
-        )?;
+        walk_ops(doc, &content, &res_stack, None, &mut usage, 0, &mut budget)?;
 
         // Annotation appearance streams.
         let page = doc.get_dictionary(page_id).ok()?;
@@ -183,7 +174,7 @@ fn walk_form<'a>(
     let (content, opened) = budget.parse_stream(stream)?;
     walk_ops(
         doc,
-        &content.operations,
+        &content,
         &res_stack,
         cur_font,
         usage,
@@ -213,7 +204,7 @@ fn lookup_resource<'a>(
 #[allow(clippy::too_many_arguments)]
 fn walk_ops<'a>(
     doc: &'a Document,
-    ops: &[lopdf::content::Operation],
+    ops: &[Operation],
     res_stack: &[&'a Dictionary],
     start_font: Option<ObjectId>,
     usage: &mut FontUsage,
@@ -226,7 +217,7 @@ fn walk_ops<'a>(
     let mut cur_font = start_font;
     let mut gs_stack: Vec<Option<ObjectId>> = Vec::new();
     for op in ops {
-        match op.operator.as_str() {
+        match op.operator {
             "q" => gs_stack.push(cur_font),
             "Q" => {
                 if let Some(f) = gs_stack.pop() {
@@ -359,15 +350,7 @@ fn walk_type3<'a>(
         }
         budget.forms -= 1;
         let (content, opened) = budget.parse_stream(s)?;
-        walk_ops(
-            doc,
-            &content.operations,
-            &res_stack,
-            None,
-            usage,
-            depth + 1,
-            budget,
-        )?;
+        walk_ops(doc, &content, &res_stack, None, usage, depth + 1, budget)?;
         budget.close(opened);
     }
     Some(())

@@ -7,6 +7,15 @@
 - Streams whose compressed data is damaged are read up to the damage. Before,
   a part of what comes ahead of it was dropped too, so an image that only has
   a wrong checksum was left as it is; now it is recompressed.
+- **Content streams are read more strictly.** An image drawn on a page after an
+  inline image whose data contains ` EI ` could be taken for much smaller than
+  it is and lose its detail. Pages with operators or numbers that viewers read
+  in different ways are now treated with care: their images are not made
+  smaller than a full page needs, and fonts are not subset.
+- Comments and whitespace are read wherever they may be, and so are the glyphs
+  of Type 3 fonts, so more fonts can be subset.
+- An inline image without a color space no longer ends in a panic.
+- Reading pages takes less memory.
 
 ## 0.7.1
 

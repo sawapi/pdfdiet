@@ -1,9 +1,9 @@
 //! Bounds on the work done for untrusted input: stream inflation, content
 //! parsing and form recursion.
 
-use lopdf::content::Content;
 use lopdf::{Document, Object, ObjectId};
 
+use crate::content::{self, Operation};
 use crate::resolve;
 
 /// Upper bound for inflating any one stream whose expected size is not
@@ -21,11 +21,10 @@ pub(crate) const MAX_PASS_BYTES: usize = 1 << 30;
 /// largest real page seen is 4.7 MB).
 pub(crate) const MAX_CONTENT: usize = 32 << 20;
 /// Parse cost (see `parse_cost`) a walk may hold at once: a page plus the
-/// forms open inside it. lopdf takes ~650 bytes per parsed operation and
-/// ~250-370 per array element, far more than the source (780k "q"
-/// operations, 1.6 MB, peak at ~500 MB), so this, not the byte size, bounds
-/// the walkers' memory. The costliest real page seen (two nested forms)
-/// holds 0.41M.
+/// forms open inside it. Parsed operations take far more than their source,
+/// so this, not the byte size, bounds the walkers' memory (at some 360 MB,
+/// for one array of numbers). The costliest real page seen (two nested
+/// forms) holds 0.41M.
 pub(crate) const MAX_LIVE_COST: usize = 800_000;
 /// Parse cost one walk of a document may spend in total, counting every
 /// invocation of a reused form. Repeated large parses also grow the heap
@@ -39,12 +38,11 @@ pub(crate) const MAX_WALK_COST: usize = 6_000_000;
 /// scanned, and a reused form is inflated again at every use.
 pub(crate) const MAX_WALK_BYTES: usize = 1 << 30;
 
-/// Upper estimate of what lopdf's parse of content bytes costs, in
-/// operations: one per operator-like token (a run starting with a letter,
-/// ' or "), half one per token or delimiter inside an array or dictionary,
-/// an eighth one per other operand token (measured: "0 0 m" costs what "q"
-/// does, while array elements take ~300 bytes each). String contents and inline image
-/// data count too, which only overestimates.
+/// Upper estimate of what parsing content bytes costs, in operations: one
+/// per operator-like token (a run starting with a letter, ' or "), half one
+/// per token or delimiter inside an array or dictionary, an eighth one per
+/// other operand token (few of those are kept). String contents and inline
+/// image data count too, which only overestimates.
 fn parse_cost(data: &[u8]) -> usize {
     let (mut ops, mut in_array, mut other) = (0usize, 0usize, 0usize);
     let mut depth = 0usize;
@@ -121,7 +119,7 @@ impl Walk {
 
     /// Parse content bytes within both bounds. On success the cost counts
     /// as open until `close` (callers that abandon the walk need not).
-    pub(crate) fn parse(&mut self, data: &[u8]) -> Option<(Content, Opened)> {
+    pub(crate) fn parse(&mut self, data: &[u8]) -> Option<(Vec<Operation>, Opened)> {
         let cost = parse_cost(data);
         let live = self
             .live
@@ -135,13 +133,16 @@ impl Walk {
         // that succeeds, so it is charged to the walk's total all the same;
         // it holds nothing open.
         self.parsed = parsed;
-        let content = Content::decode_strict(data).ok()?;
+        let operations = content::parse(data)?;
         self.live = live;
-        Some((content, Opened(cost)))
+        Some((operations, Opened(cost)))
     }
 
     /// Inflate and parse a form or glyph-procedure stream.
-    pub(crate) fn parse_stream(&mut self, stream: &lopdf::Stream) -> Option<(Content, Opened)> {
+    pub(crate) fn parse_stream(
+        &mut self,
+        stream: &lopdf::Stream,
+    ) -> Option<(Vec<Operation>, Opened)> {
         let room = MAX_WALK_BYTES - self.inflated;
         let data = inflate(stream, MAX_CONTENT.min(room)).ok()?;
         self.inflated += data.len();
@@ -246,7 +247,7 @@ mod tests {
     #[test]
     fn content_walks_are_bounded_by_parse_cost() {
         // A 2 MB form of 1M "q" operations parses to ~650 MB: over the live
-        // bound on its own, so the walk stops before lopdf parses it.
+        // bound on its own, so the walk stops before it is parsed.
         let q = b"q\n".repeat(1_000_000);
         assert!(parse_cost(&q) > MAX_LIVE_COST);
         assert!(Walk::new(1).parse(&q).is_none());
@@ -272,7 +273,7 @@ mod tests {
         // succeeds: the total bound stops a walk over such content too.
         let mut bad = b"q\n".repeat(500_000);
         bad.extend_from_slice(b")");
-        assert!(Content::decode_strict(&bad).is_err());
+        assert!(content::parse(&bad).is_none());
         // Each failure costs a little over 500k, so after all but one of
         // the parses the total allows, a good one of 500k no longer fits.
         let good = b"q\n".repeat(500_000);
