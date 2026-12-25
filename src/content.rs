@@ -5,7 +5,7 @@
 //! glyphs are shown, so a stream is read to its last byte or not at all.
 //! Whatever readers are known to take in different ways, such as `0cm`,
 //! `1.2.3` or an operator nobody knows, counts as not readable: the walkers
-//! have safe answers for that, and none for a wrong reading.
+//! leave the images and fonts alone then, and would not after a wrong reading.
 
 use crate::model::Object;
 
@@ -238,11 +238,12 @@ fn inline_image(parser: &mut Parser, data: &[u8], p: usize) -> Option<usize> {
             let found = data[start..].windows(mark.len()).position(|w| w == mark)?;
             end_of_image(data, start + found + mark.len(), true)
         }
-        Some(Object::Name(_)) => {
-            let ends = (start..data.len()).filter(|&at| is_whitespace(data[at]));
-            ends.filter_map(|at| end_of_image(data, at + 1, false))
-                .next()
-        }
+        // An EI should come after whitespace. Readers also find it right after
+        // the data, where it can be part of it: only if text follows.
+        Some(Object::Name(_)) => (start..data.len()).find_map(|at| {
+            let end = end_of_image(data, at, false)?;
+            (is_whitespace(data[at - 1]) || is_text(&data[end..])).then_some(end)
+        }),
         Some(_) => None,
     }
 }
@@ -258,6 +259,15 @@ fn end_of_image(data: &[u8], p: usize, skip: bool) -> Option<usize> {
         .get(p + 2)
         .is_none_or(|&c| is_whitespace(c) || is_delimiter(c));
     (data[p..].starts_with(b"EI") && ends).then_some(p + 2)
+}
+
+/// Whether `data` starts like operations and not like compressed data. A
+/// string may have any bytes.
+fn is_text(data: &[u8]) -> bool {
+    let start = data.iter().take(10).take_while(|&&c| c != b'(');
+    start
+        .into_iter()
+        .all(|&c| is_whitespace(c) || matches!(c, b' '..=b'~'))
 }
 
 /// The bytes that the samples of an inline image without a filter take. None

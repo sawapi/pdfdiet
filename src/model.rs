@@ -387,7 +387,7 @@ impl Document {
 
     /// The last of the references that lead from `id` to an object that is
     /// none.
-    fn follow(&self, mut id: ObjectId) -> Result<ObjectId> {
+    pub(crate) fn follow(&self, mut id: ObjectId) -> Result<ObjectId> {
         for _ in 0..=MAX_REFERENCES {
             match self.objects.get(&id).ok_or(Absent)? {
                 Object::Reference(next) => id = *next,

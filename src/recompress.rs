@@ -725,7 +725,7 @@ mod tests {
     use crate::decode::tests::doc_with_image;
     use crate::decode::{decode_image, expand_indices};
     use crate::dict_int;
-    use crate::images::Extent;
+    use crate::drawn::Extent;
 
     /// A 64x64 RGB parent (visually gray) whose soft mask has /Matte, drawn
     /// 0.1 inch wide (640 dpi), plus its ImageInfo.
