@@ -22,7 +22,6 @@ output comparison; only their inputs and outputs were observed.
 
 | crate | license | role |
 |---|---|---|
-| lopdf | MIT | PDF object model, stream filters and content parsing |
 | miniz_oxide | MIT OR Zlib OR Apache-2.0 | Deflate compression |
 | image | MIT OR Apache-2.0 | JPEG decoding (kept deliberately on a widely-used decoder) |
 | clap | MIT OR Apache-2.0 | CLI argument parsing (CLI builds only) |

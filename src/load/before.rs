@@ -139,7 +139,7 @@ fn admit(stream: &mut lopdf::Stream) -> Result<HashSet<u32>, String> {
             MAX_OBJSTM_BYTES.checked_sub(b.bytes).ok_or_else(over_bytes)
         }
     })?;
-    if !crate::limits::predictor_rows_bounded(&stream.dict) {
+    if !crate::limits::predictor_rows_bounded(&stream.dict.clone().into()) {
         return Err("PNG predictor rows too large".into());
     }
     // (Uncompressed, the stored bytes just charged are the content.)

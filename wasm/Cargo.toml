@@ -11,6 +11,5 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 pdfdiet = { path = "..", default-features = false }
-lopdf = { version = "0.44.0", default-features = false, features = ["jiff", "wasm_js"] }
 wasm-bindgen = "0.2"
 console_error_panic_hook = "0.1"

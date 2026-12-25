@@ -27,8 +27,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use lopdf::xref::{Xref, XrefEntry};
-use lopdf::{Dictionary, Object, ObjectId, Stream};
+use crate::model::{Dictionary, Object, ObjectId, Stream, Xref, XrefEntry};
 
 use super::crypt::Decryptor;
 use super::parse::{Budget, ParseError, Parser};
@@ -217,7 +216,7 @@ pub(crate) fn read_encrypted(
         return Ok(read);
     };
     if offsets.is_empty() {
-        return Err(LoadError::Lopdf(lopdf::Error::MissingXrefEntry));
+        return Err(LoadError::NoEntry);
     }
     let Some(&offset) = offsets.get(&encrypt_id) else {
         return Ok(read);
@@ -231,9 +230,7 @@ pub(crate) fn read_encrypted(
         Err(_) => return Ok(read),
     };
     let decryptor = match &encrypt {
-        Object::Dictionary(encrypt) => {
-            Decryptor::new(encrypt, trailer).map_err(LoadError::Lopdf)?
-        }
+        Object::Dictionary(encrypt) => Decryptor::new(encrypt, trailer)?,
         _ => None,
     };
     let Some(decryptor) = decryptor else {

@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 
-use lopdf::{Dictionary, Document, Object, ObjectId};
+use crate::model::{Dictionary, Document, Object, ObjectId};
 
 use crate::{MAX_INFLATE, dict_int, filter_names, inflate};
 

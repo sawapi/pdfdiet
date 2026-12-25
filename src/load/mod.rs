@@ -1,5 +1,5 @@
 //! Reading a document from untrusted bytes, within bounds on the work it may
-//! take. What is read, from broken documents too, is what lopdf's loader read
+//! take. What is read, from broken documents too, is what the library used before read
 //! up to version 0.5.2, but for the differences each module lists.
 
 #[cfg(test)]
@@ -12,14 +12,15 @@ pub(crate) mod xref;
 
 use std::fmt;
 
-use lopdf::{Document, EncryptionState, Object, Stream};
+use crate::model::{Document, Object, ObjectId, Stream};
 
 use parse::{Budget, Parser};
 
 use crate::filters;
 use crate::limits::{MAX_INFLATE, predictor_row};
 
-/// Why a document cannot be read. Messages match those lopdf's loader gave.
+/// Why a document cannot be read. Messages match those given before
+/// this loader existed.
 #[derive(Debug)]
 pub(crate) enum LoadError {
     Header,
@@ -30,8 +31,20 @@ pub(crate) enum LoadError {
     Xref,
     /// Cross-reference stream data ended inside a row.
     Truncated,
-    /// A stream could not be decoded.
-    Lopdf(lopdf::Error),
+    /// A cross-reference stream or an object stream could not be decoded.
+    Filter(filters::Error),
+    /// Objects of an object stream are lost.
+    ObjectStream(String),
+    /// Nothing in the cross-reference sections of an encrypted document leads
+    /// anywhere.
+    NoEntry,
+    /// The encryption dictionary does not name its handler.
+    NoHandler,
+    /// It names another than the standard one.
+    Handler,
+    /// The file key opens the document, but the permissions stored with it are
+    /// not those in the dictionary.
+    Permissions,
     /// The document needs more work than one document may take.
     Budget(&'static str),
     /// The document was read, but the result is too large to write.
@@ -54,7 +67,14 @@ impl fmt::Display for LoadError {
             LoadError::Trailer => f.write_str("couldn't parse input: invalid file trailer"),
             LoadError::Xref => f.write_str("couldn't parse input: invalid cross reference table"),
             LoadError::Truncated => f.write_str("IO error: failed to fill whole buffer"),
-            LoadError::Lopdf(e) => e.fmt(f),
+            LoadError::Filter(e) => e.fmt(f),
+            LoadError::ObjectStream(what) => write!(f, "invalid object stream: {what}"),
+            LoadError::NoEntry => f.write_str("missing xref entry"),
+            LoadError::NoHandler => f.write_str("missing required dictionary key \"Filter\""),
+            LoadError::Handler => f.write_str("unsupported security handler"),
+            LoadError::Permissions => {
+                f.write_str("decryption error: the supplied password is incorrect")
+            }
             LoadError::Budget(what) => write!(f, "too much work reading {what}"),
             LoadError::Output => f.write_str("the output would be larger than 4 GiB"),
         }
@@ -89,8 +109,7 @@ const MAX_NUMBER: u32 = 100_000_000;
 /// Read a document from untrusted bytes.
 ///
 /// An encrypted document that opens with the empty password is decrypted:
-/// it has an `encryption_state` (which only says so, and holds nothing) and
-/// no `/Encrypt`. One that does not open keeps its `/Encrypt`, and that
+/// it is marked as `decrypted` and has no `/Encrypt`. One that does not open keeps its `/Encrypt`, and that
 /// dictionary is the only object read, if it could be.
 pub(crate) fn load(input: &[u8]) -> Result<Loaded, LoadError> {
     load_with(input, true)
@@ -127,7 +146,7 @@ fn is_usable(doc: &Document) -> bool {
     if is_closed(doc) {
         !doc.objects.is_empty()
     } else {
-        doc.page_iter().next().is_some()
+        doc.has_page()
     }
 }
 
@@ -137,7 +156,7 @@ fn load_listed(input: &[u8], repair: bool) -> Result<Loaded, LoadError> {
     let allowed = allowance(input.len());
     let mut parser = Parser::new(buf, allowed);
     let sections = xref::read(input, &mut parser)?;
-    if sections.xref.size - 1 > MAX_NUMBER {
+    if sections.xref.max_id() > MAX_NUMBER {
         return Err(LoadError::Budget("object numbers"));
     }
     load_objects(buf, sections, repair, allowed, parser.budget())
@@ -174,7 +193,7 @@ fn load_objects(
     allowed: Budget,
     mut budget: Budget,
 ) -> Result<Loaded, LoadError> {
-    let mut encryption_state = None;
+    let mut decrypted = false;
     // An entry that is null is as good as none.
     if let Ok(Object::Null) = sections.trailer.get(b"Encrypt") {
         sections.trailer.remove(b"Encrypt");
@@ -183,7 +202,7 @@ fn load_objects(
         let read =
             objects::read_encrypted(buf, &sections.xref, &sections.trailer, repair, &mut budget)?;
         if read.opened {
-            encryption_state = Some(EncryptionState::default());
+            decrypted = true;
             sections.trailer.remove(b"Encrypt");
         }
         read
@@ -195,12 +214,10 @@ fn load_objects(
     if let Some(mark) = sections.binary_mark {
         doc.binary_mark = mark;
     }
-    doc.xref_start = sections.xref_start;
-    doc.max_id = sections.xref.size - 1;
     doc.trailer = sections.trailer;
     doc.reference_table = sections.xref;
     doc.objects = read.objects;
-    doc.encryption_state = encryption_state;
+    doc.decrypted = decrypted;
     Ok(Loaded {
         doc,
         lost: read.lost,
@@ -228,7 +245,7 @@ pub(crate) struct Loaded {
     /// An object stream not read in full, see [`objects::Read::lost`].
     pub(crate) lost: Option<u32>,
     /// Streams read up to their end though their `/Length` says otherwise.
-    pub(crate) repaired: Vec<lopdf::ObjectId>,
+    pub(crate) repaired: Vec<ObjectId>,
     /// Whether its objects were looked for, as nothing usable lists them.
     pub(crate) rebuilt: bool,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -253,7 +270,7 @@ pub(crate) struct Limits {
     pub(crate) rows: &'static str,
 }
 
-/// Decode `stream` in place as lopdf's loader did, one filter
+/// Decode `stream` in place as the loader before did, one filter
 /// at a time with the same parameters for each, but charging every layer's
 /// output to `room`, the bytes the document may still inflate. A PNG
 /// predictor applies only after Flate or LZW, so only those layers have its
@@ -265,7 +282,7 @@ fn inflate(stream: &mut Stream, room: &mut usize, limits: Limits) -> Result<(), 
         if limit < MAX_INFLATE {
             LoadError::Budget(limits.bytes)
         } else {
-            LoadError::Lopdf(lopdf::DecompressError::MemoryLimitExceeded { limit }.into())
+            LoadError::Filter(filters::Error::TooLarge { limit })
         }
     };
     let mut data = std::mem::take(&mut stream.content);
@@ -291,12 +308,10 @@ fn inflate(stream: &mut Stream, room: &mut usize, limits: Limits) -> Result<(), 
                 let limit = MAX_INFLATE.min(*room);
                 data = match filters::undo(filter, params, &data, limit) {
                     Ok(data) => data,
-                    Err(lopdf::Error::Decompress(
-                        lopdf::DecompressError::MemoryLimitExceeded { .. },
-                    )) => {
+                    Err(filters::Error::TooLarge { .. }) => {
                         return Err(over(limit));
                     }
-                    Err(e) => return Err(LoadError::Lopdf(e)),
+                    Err(e) => return Err(LoadError::Filter(e)),
                 };
                 *room -= data.len().min(*room);
             }

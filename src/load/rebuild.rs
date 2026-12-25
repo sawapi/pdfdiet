@@ -15,8 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use lopdf::xref::{Xref, XrefEntry, XrefType};
-use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
+use crate::model::{Dictionary, Document, Object, ObjectId, Stream, Xref, XrefEntry};
 
 use super::crypt::Decryptor;
 use super::parse::{Budget, ParseError, Parser, is_whitespace};
@@ -103,7 +102,6 @@ pub(crate) fn rebuild(buf: &[u8], budget: &mut Budget) -> Result<(Xref, Dictiona
     ] {
         trailer.remove(key);
     }
-    found.xref.size = found.xref.max_id() + 1;
     Ok((found.xref, trailer))
 }
 
@@ -115,8 +113,7 @@ pub(crate) fn is_whole(doc: &Document) -> bool {
     let found = doc.reference_table.entries.keys();
     let unread = found.filter(|number| !numbers.contains(number)).count();
     // The encryption dictionary of a decrypted document is left out.
-    unread == usize::from(doc.encryption_state.is_some())
-        && crate::reachable(doc).iter().all(is_there)
+    unread == usize::from(doc.decrypted) && crate::reachable(doc).iter().all(is_there)
 }
 
 impl Found {
@@ -147,7 +144,6 @@ impl Found {
                 (XrefEntry::Compressed { container, .. }, claim) => {
                     claim == Some(&Claim::In(*container))
                 }
-                _ => false,
             }
         });
         let listed = self
@@ -183,7 +179,7 @@ fn scan(buf: &[u8], budget: &mut Budget) -> Result<Found, LoadError> {
     };
 
     let mut found = Found {
-        xref: Xref::new(0, XrefType::CrossReferenceTable),
+        xref: Xref::default(),
         containers: Vec::new(),
         lists: Vec::new(),
         trailers: Vec::new(),
@@ -480,9 +476,7 @@ fn decryptor(
     let encrypt = parser.indirect_object(offset as usize, Some(id), &mut |_, _| None);
     *budget = parser.budget();
     match encrypt {
-        Ok((_, Object::Dictionary(encrypt))) => {
-            Decryptor::new(&encrypt, trailer).map_err(LoadError::Lopdf)
-        }
+        Ok((_, Object::Dictionary(encrypt))) => Decryptor::new(&encrypt, trailer),
         Err(ParseError::Budget) => Err(TOO_MUCH),
         _ => Ok(None),
     }

@@ -14,7 +14,7 @@
 //! byte copied out of the input and every byte looked at is counted, and a
 //! parse that would pass the limit stops with [`ParseError::Budget`].
 
-use lopdf::{Dictionary, Object, ObjectId, Stream, StringFormat};
+use crate::model::{Dictionary, Object, ObjectId, Stream, StringFormat};
 
 /// How deep arrays and dictionaries may nest in an object.
 pub(crate) const MAX_NESTING: usize = 100;
@@ -544,7 +544,7 @@ impl<'a> Parser<'a> {
             _ => None,
         };
         let Some(declared) = declared else {
-            return Ok((Object::Stream(Stream::with_position(dict, start)), start));
+            return Ok((Object::Stream(Stream::unread(dict, start)), start));
         };
         if self.repair {
             let (end, repaired) = self.find_end(start, Some(declared));

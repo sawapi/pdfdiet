@@ -37,7 +37,7 @@
 )]
 
 use image::DynamicImage;
-use lopdf::{Dictionary, Document, Object, ObjectId};
+use model::{Dictionary, Document, Object, ObjectId, Stream, XrefEntry};
 
 mod ccitt;
 mod cffsubrs;
@@ -54,6 +54,7 @@ mod images;
 mod jpeg;
 mod limits;
 mod load;
+mod model;
 mod parallel;
 mod recompress;
 mod subset;
@@ -78,7 +79,6 @@ use recompress::{
 };
 
 // Shared with the font modules, which reach them through the crate root.
-pub(crate) use images::page_resource_dicts;
 pub(crate) use limits::{MAX_INFLATE, MAX_PASS_BYTES, Walk, inflate, page_content_bounded};
 
 /// Settings for [`compress_bytes`]. Start from [`Default`] and change what
@@ -261,11 +261,6 @@ impl std::fmt::Display for PdfError {
 
 impl std::error::Error for PdfError {}
 
-// Not a From impl: that would put lopdf's error type in the public API.
-fn pdf_error(e: lopdf::Error) -> Error {
-    load_error(load::LoadError::Lopdf(e))
-}
-
 fn load_error(e: load::LoadError) -> Error {
     Error::Pdf(PdfError(e))
 }
@@ -314,7 +309,7 @@ pub fn compress_bytes(
     if load::is_closed(&doc) {
         return Err(Refusal::Encrypted.into());
     }
-    check_object_streams(&doc, lost).map_err(pdf_error)?;
+    check_object_streams(&doc, lost).map_err(load_error)?;
     let mut repaired = repairs_to_log(&doc, &repaired);
     if rebuilt {
         let line = "rebuilt the cross-reference table: the one in the file is broken";
@@ -339,7 +334,7 @@ fn repairs_to_log(doc: &Document, repaired: &[ObjectId]) -> Vec<String> {
             .entries
             .values()
             .filter_map(|entry| match entry {
-                lopdf::xref::XrefEntry::Compressed { container, .. } => Some((*container, 0)),
+                XrefEntry::Compressed { container, .. } => Some((*container, 0)),
                 _ => None,
             }),
     );
@@ -408,7 +403,7 @@ pub(crate) fn compress_document(
         stream_bytes_saved: 0,
         log: Vec::new(),
     };
-    if doc.encryption_state.is_some() {
+    if doc.decrypted {
         stats
             .log
             .push("stripping owner-password protection (explicitly allowed)".into());
@@ -910,7 +905,7 @@ pub(crate) fn work_pixels(doc: &Document, info: &ImageInfo) -> u64 {
 /// (the lossless optimizer allocates from the frame header, which need not
 /// match the dictionary). A JPEG inside another filter is not inspected
 /// and counts as the most an image may have.
-fn stream_pixels(s: &lopdf::Stream) -> u64 {
+fn stream_pixels(s: &Stream) -> u64 {
     let side = |key: &[u8]| dict_int(&s.dict, key).unwrap_or(1).max(1) as u64;
     let declared = side(b"Width").saturating_mul(side(b"Height"));
     let filters = filter_names(&s.dict);
@@ -934,13 +929,13 @@ fn check_document(doc: &Document, opts: &CompressOptions) -> Result<(), Refusal>
     if load::is_closed(doc) {
         return Err(Refusal::Encrypted);
     }
-    if doc.get_pages().is_empty() {
+    if !doc.has_page() {
         return Err(Refusal::Empty);
     }
     // The loader decrypted transparently (empty user password): the only
     // barrier was the owner password, i.e. permission restrictions, and our
     // output would carry none of them.
-    if doc.encryption_state.is_some() && !opts.strip_protection {
+    if doc.decrypted && !opts.strip_protection {
         return Err(Refusal::Protected);
     }
     if !opts.break_signatures && document_is_signed(doc) {
@@ -953,10 +948,10 @@ fn check_document(doc: &Document, opts: &CompressOptions) -> Result<(), Refusal>
 /// error, but says in `lost` where that was. The output would then lose those
 /// objects, and a signature stored there would go unnoticed, so such a
 /// document is not processed.
-fn check_object_streams(doc: &Document, lost_in: Option<u32>) -> Result<(), lopdf::Error> {
+fn check_object_streams(doc: &Document, lost_in: Option<u32>) -> Result<(), load::LoadError> {
     let mut lost = std::collections::BTreeMap::<u32, usize>::new();
     for (&id, entry) in &doc.reference_table.entries {
-        if let lopdf::xref::XrefEntry::Compressed { container, .. } = *entry
+        if let XrefEntry::Compressed { container, .. } = *entry
             && !doc.objects.contains_key(&(id, 0))
         {
             *lost.entry(container).or_default() += 1;
@@ -965,20 +960,18 @@ fn check_object_streams(doc: &Document, lost_in: Option<u32>) -> Result<(), lopd
     match lost.iter().next() {
         None => match lost_in {
             None => Ok(()),
-            Some(container) => Err(lopdf::Error::InvalidObjectStream(format!(
+            Some(container) => Err(load::LoadError::ObjectStream(format!(
                 "object stream {container} could not be read in full"
             ))),
         },
-        Some((container, count)) => Err(lopdf::Error::InvalidObjectStream(format!(
+        Some((container, count)) => Err(load::LoadError::ObjectStream(format!(
             "object stream {container} could not be read ({count} objects in it, {} in all, would be lost)",
             lost.values().sum::<usize>(),
         ))),
     }
 }
 
-/// Remove every object the trailer does not reach, as lopdf's
-/// `prune_objects` does, with sets instead of its list searches, which took
-/// a minute on half a million objects.
+/// Remove every object the trailer does not reach.
 fn prune_unreachable(doc: &mut Document) {
     let reached = reachable(doc);
     doc.objects.retain(|id, _| reached.contains(id));
@@ -1118,7 +1111,7 @@ fn as_f64(obj: &Object) -> Option<f64> {
     }
 }
 
-pub(crate) fn resolve<'a>(doc: &'a Document, obj: &'a Object) -> lopdf::Result<&'a Object> {
+pub(crate) fn resolve<'a>(doc: &'a Document, obj: &'a Object) -> crate::model::Result<&'a Object> {
     match obj {
         Object::Reference(id) => doc.get_object(*id),
         other => Ok(other),
@@ -1128,21 +1121,18 @@ pub(crate) fn resolve<'a>(doc: &'a Document, obj: &'a Object) -> lopdf::Result<&
 pub(crate) fn resolve_dict<'a>(
     doc: &'a Document,
     obj: &'a Object,
-) -> lopdf::Result<&'a Dictionary> {
+) -> crate::model::Result<&'a Dictionary> {
     match resolve(doc, obj)? {
         Object::Dictionary(d) => Ok(d),
         Object::Stream(s) => Ok(&s.dict),
-        _ => Err(lopdf::Error::ObjectType {
-            expected: "Dictionary",
-            found: "other",
-        }),
+        _ => Err(model::Absent),
     }
 }
 
 #[cfg(test)]
 mod signature_tests {
     use super::*;
-    use lopdf::dictionary;
+    use crate::model::dictionary;
 
     fn doc_with_catalog(build: impl FnOnce(&mut Document, &mut Dictionary)) -> Document {
         let mut doc = Document::with_version("1.7");
@@ -1193,7 +1183,7 @@ mod signature_tests {
         // could not produce it.
         doc.reference_table.entries.insert(
             50,
-            lopdf::xref::XrefEntry::Compressed {
+            XrefEntry::Compressed {
                 container: 40,
                 index: 0,
             },
@@ -1244,7 +1234,7 @@ mod signature_tests {
         let mut doc = Document::with_version("1.7");
         let rgb: Vec<u8> = (0..n * n * 3).map(|i| (i % 251) as u8).collect();
         let rgb_copy = rgb.clone();
-        let a = doc.add_object(lopdf::Stream::new(
+        let a = doc.add_object(Stream::new(
             dictionary! {
                 "Type" => "XObject", "Subtype" => "Image", "Width" => n as i64,
                 "Height" => n as i64, "BitsPerComponent" => 8, "ColorSpace" => "DeviceRGB",
@@ -1252,7 +1242,7 @@ mod signature_tests {
             rgb,
         ));
         let indices: Vec<u8> = (0..n * n).map(|i| (i % 2) as u8).collect();
-        let b = doc.add_object(lopdf::Stream::new(
+        let b = doc.add_object(Stream::new(
             dictionary! {
                 "Type" => "XObject", "Subtype" => "Image", "Width" => n as i64,
                 "Height" => n as i64, "BitsPerComponent" => 8,
@@ -1260,7 +1250,7 @@ mod signature_tests {
             },
             indices,
         ));
-        let content = doc.add_object(lopdf::Stream::new(
+        let content = doc.add_object(Stream::new(
             dictionary! {},
             b"q 64 0 0 64 0 0 cm /A Do Q q 64 0 0 64 0 0 cm /B Do Q".to_vec(),
         ));
@@ -1278,8 +1268,7 @@ mod signature_tests {
         );
         let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
         doc.trailer.set("Root", catalog);
-        let mut bytes = Vec::new();
-        doc.save_to(&mut bytes).unwrap();
+        let bytes = write::write(&doc).unwrap();
         let (out, stats) = compress_bytes(&bytes, &CompressOptions::default()).unwrap();
         assert_eq!(
             stats.log[0], "skip obj 1 0: also an Indexed lookup table",
@@ -1291,7 +1280,7 @@ mod signature_tests {
             "{:?}",
             stats.log
         );
-        let out = Document::load_mem(&out).unwrap();
+        let out = load::load(&out).unwrap().doc;
         let table = out.get_object(a).unwrap().as_stream().unwrap();
         let table = filters::decode(table, usize::MAX).unwrap();
         assert_eq!(table, rgb_copy);
@@ -1302,7 +1291,7 @@ mod signature_tests {
         // A color space array kept as its own object, in a resource
         // dictionary, whose lookup is reached through a chain of references.
         let mut doc = Document::with_version("1.7");
-        let table = doc.add_object(lopdf::Stream::new(dictionary! {}, vec![0; 6]));
+        let table = doc.add_object(Stream::new(dictionary! {}, vec![0; 6]));
         let hop = doc.add_object(Object::Reference(table));
         let cs = doc.add_object(Object::Array(vec![
             "I".into(),
@@ -1322,11 +1311,11 @@ mod signature_tests {
         // A 1x1 image with a 10000x10000 soft mask weighs as much as the
         // mask, which bleeding or the /Matte pass decodes.
         let mut doc = Document::with_version("1.7");
-        let mask = doc.add_object(lopdf::Stream::new(
+        let mask = doc.add_object(Stream::new(
             dictionary! { "Subtype" => "Image", "Width" => 10_000, "Height" => 10_000 },
             vec![],
         ));
-        let image = doc.add_object(lopdf::Stream::new(
+        let image = doc.add_object(Stream::new(
             dictionary! { "Subtype" => "Image", "Width" => 1, "Height" => 1, "SMask" => mask },
             vec![],
         ));
@@ -1337,12 +1326,10 @@ mod signature_tests {
         assert_eq!(work_pixels(&doc, &info), 100_000_001);
         // Also when the mask is reached through another reference.
         let hop = doc.add_object(Object::Reference(mask));
-        doc.get_object_mut(image)
-            .unwrap()
-            .as_stream_mut()
-            .unwrap()
-            .dict
-            .set("SMask", hop);
+        let Ok(Object::Stream(image)) = doc.get_object_mut(image) else {
+            unreachable!();
+        };
+        image.dict.set("SMask", hop);
         assert_eq!(work_pixels(&doc, &info), 100_000_001);
     }
 }

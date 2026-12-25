@@ -10,8 +10,8 @@
 //! parsers per minute. A watchdog aborts on a case that runs too long or
 //! whose RSS grows past a bound, printing the case to replay
 //! (FONTFUZZ_ONLY=<seed file index>:<case>). Panics are caught and counted.
+use crate::model::{Document, Object, ObjectId};
 use crate::{cffsubrs, cffsubset, fontunion, merge_font_subsets, subset, type1};
-use lopdf::{Document, Object, ObjectId};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};

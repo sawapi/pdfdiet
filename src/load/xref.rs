@@ -17,8 +17,7 @@
 
 use std::collections::HashSet;
 
-use lopdf::xref::{Xref, XrefEntry, XrefType};
-use lopdf::{Dictionary, Object};
+use crate::model::{Dictionary, Object, Stream, Xref, XrefEntry};
 
 use super::parse::{ParseError, Parser};
 use super::{Limits, LoadError, inflate};
@@ -110,8 +109,9 @@ pub(crate) fn read(input: &[u8], parser: &mut Parser) -> Result<Sections, LoadEr
         )?;
     }
 
-    let entries = xref.max_id().checked_add(1).ok_or(LoadError::Xref)?;
-    xref.size = entries;
+    if xref.max_id() == u32::MAX {
+        return Err(LoadError::Xref);
+    }
     Ok(Sections {
         start,
         version,
@@ -318,7 +318,7 @@ fn table(
     let Some(mut p) = eol(buf, p) else {
         return Ok(None);
     };
-    let mut xref = Xref::new(0, XrefType::CrossReferenceTable);
+    let mut xref = Xref::default();
     let mut sections = 0;
     while let Some((first, entries)) = subsection_head(buf, p) {
         p = entries;
@@ -348,11 +348,9 @@ fn table(
         Err(ParseError::Budget) => return Err(LoadError::Budget("cross-reference objects")),
         Err(_) => return Ok(None),
     };
-    let size = trailer
-        .get(b"Size")
-        .and_then(Object::as_i64)
-        .map_err(|_| LoadError::Trailer)?;
-    xref.size = size as u32;
+    if trailer.get(b"Size").and_then(Object::as_i64).is_err() {
+        return Err(LoadError::Trailer);
+    }
     Ok(Some((xref, trailer)))
 }
 
@@ -397,7 +395,7 @@ fn table_entry(buf: &[u8], p: usize) -> Option<(Option<(u32, u16)>, usize)> {
 
 /// The rows of a cross-reference stream, and its dictionary as a trailer.
 pub(crate) fn xref_stream(
-    mut stream: lopdf::Stream,
+    mut stream: Stream,
     spend: &mut Spend,
 ) -> Result<(Xref, Dictionary), LoadError> {
     if stream.dict.has(b"Filter") {
@@ -416,7 +414,7 @@ pub(crate) fn xref_stream(
         .get(b"Size")
         .and_then(Object::as_i64)
         .map_err(|_| LoadError::Xref)?;
-    let mut xref = Xref::new(size as u32, XrefType::CrossReferenceStream);
+    let mut xref = Xref::default();
     let index = dict
         .get(b"Index")
         .and_then(integers)
@@ -483,7 +481,7 @@ pub(crate) fn ranges(dict: &Dictionary) -> Option<Vec<(i64, i64)>> {
     Some(pairs.map(|&[first, count]| (first, count)).collect())
 }
 
-fn integers(array: &Object) -> lopdf::Result<Vec<i64>> {
+fn integers(array: &Object) -> crate::model::Result<Vec<i64>> {
     array.as_array()?.iter().map(Object::as_i64).collect()
 }
 

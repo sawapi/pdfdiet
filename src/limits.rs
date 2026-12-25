@@ -1,7 +1,8 @@
 //! Bounds on the work done for untrusted input: stream inflation, content
 //! parsing and form recursion.
 
-use lopdf::{Document, Object, ObjectId};
+use crate::filters;
+use crate::model::{Dictionary, Document, Object, ObjectId, Stream};
 
 use crate::content::{self, Operation};
 use crate::resolve;
@@ -139,10 +140,7 @@ impl Walk {
     }
 
     /// Inflate and parse a form or glyph-procedure stream.
-    pub(crate) fn parse_stream(
-        &mut self,
-        stream: &lopdf::Stream,
-    ) -> Option<(Vec<Operation>, Opened)> {
+    pub(crate) fn parse_stream(&mut self, stream: &Stream) -> Option<(Vec<Operation>, Opened)> {
         let room = MAX_WALK_BYTES - self.inflated;
         let data = inflate(stream, MAX_CONTENT.min(room)).ok()?;
         self.inflated += data.len();
@@ -162,13 +160,13 @@ const MAX_PREDICTOR_ROW: u64 = 16 << 20;
 
 /// Whether the PNG predictor rows of this stream stay within
 /// MAX_PREDICTOR_ROW (only a direct /DecodeParms dictionary is read).
-pub(crate) fn predictor_rows_bounded(dict: &lopdf::Dictionary) -> bool {
+pub(crate) fn predictor_rows_bounded(dict: &Dictionary) -> bool {
     predictor_row(dict).is_some()
 }
 
 /// The bytes of such a row, 0 without a PNG predictor; None if they are more
 /// than MAX_PREDICTOR_ROW.
-pub(crate) fn predictor_row(dict: &lopdf::Dictionary) -> Option<usize> {
+pub(crate) fn predictor_row(dict: &Dictionary) -> Option<usize> {
     let Ok(params) = dict.get(b"DecodeParms").and_then(Object::as_dict) else {
         return Some(0);
     };
@@ -189,11 +187,11 @@ pub(crate) fn predictor_row(dict: &lopdf::Dictionary) -> Option<usize> {
 }
 
 /// Inflate a stream, refusing output beyond `limit` bytes.
-pub(crate) fn inflate(stream: &lopdf::Stream, limit: usize) -> lopdf::Result<Vec<u8>> {
+pub(crate) fn inflate(stream: &Stream, limit: usize) -> Result<Vec<u8>, filters::Error> {
     if !predictor_rows_bounded(&stream.dict) {
-        return Err(lopdf::Error::Unimplemented("PNG predictor rows too large"));
+        return Err(filters::Error::LongRows);
     }
-    crate::filters::decode(stream, limit)
+    filters::decode(stream, limit)
 }
 
 /// A page's content streams, concatenated, inflated with MAX_CONTENT
@@ -230,7 +228,7 @@ mod tests {
     fn form_inflation_is_charged_to_the_walk() {
         // Whitespace costs nothing to parse, so a form of 32 MiB of spaces
         // reused over and over was bounded only by the invocation count.
-        let mut form = lopdf::Stream::new(Dictionary::new(), vec![b' '; MAX_CONTENT]);
+        let mut form = Stream::new(Dictionary::new(), vec![b' '; MAX_CONTENT]);
         crate::filters::compress(&mut form);
         let mut walk = Walk::new(u32::MAX);
         let mut n = 0;
@@ -241,8 +239,6 @@ mod tests {
         }
         assert_eq!(n, MAX_WALK_BYTES / MAX_CONTENT);
     }
-
-    use lopdf::Dictionary;
 
     #[test]
     fn content_walks_are_bounded_by_parse_cost() {
@@ -287,7 +283,7 @@ mod tests {
 
     #[test]
     fn inflation_is_bounded() {
-        let mut st = lopdf::Stream::new(Dictionary::new(), vec![0u8; 1 << 20]);
+        let mut st = Stream::new(Dictionary::new(), vec![0u8; 1 << 20]);
         crate::filters::compress(&mut st);
         assert!(inflate(&st, 1 << 20).is_ok());
         assert!(inflate(&st, 1000).is_err());

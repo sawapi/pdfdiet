@@ -1,8 +1,8 @@
 //! JPEG paths: CMYK re-encoding, lossless optimization, metadata stripping,
 //! and the encoder settings for re-encoded images.
 
+use crate::model::{Dictionary, Document, Object, Stream};
 use image::DynamicImage;
-use lopdf::{Dictionary, Document, Object};
 
 use crate::decode::{
     MAX_PIXELS, decode_is_default, decode_parms_understood, expand_indices, indexed_palette,
@@ -125,8 +125,8 @@ pub(crate) fn recompress_cmyk_jpeg(
                 match filters.as_slice() {
                     ["DCTDecode"] => CmykSource::Jpeg(stream.content.clone()),
                     ["FlateDecode", "DCTDecode"] => match inflate_dct_wrapper(stream) {
-                        Ok(d) => CmykSource::Jpeg(d),
-                        Err(_) => return CmykOutcome::NotApplicable,
+                        Some(d) => CmykSource::Jpeg(d),
+                        None => return CmykOutcome::NotApplicable,
                     },
                     [] => CmykSource::Raw(stream.content.clone()),
                     ["FlateDecode"] => match inflate(stream, w * h * 4 + h) {
@@ -199,7 +199,7 @@ pub(crate) fn recompress_cmyk_jpeg(
     // Palette images are mostly flat-color art: once resampled, lossless
     // Flate can beat JPEG, and then it wins (as for gray/RGB palettes).
     if indexed_base.is_some() && resized {
-        let mut flate = lopdf::Stream::new(Dictionary::new(), pixels);
+        let mut flate = Stream::new(Dictionary::new(), pixels);
         crate::filters::compress(&mut flate);
         if flate.content.len() < jpeg.len() {
             filter = flate
@@ -276,11 +276,7 @@ pub(crate) fn try_lossless_jpeg_optimize(
                 if stream.dict.get(b"DecodeParms").is_ok() {
                     return None;
                 }
-                (
-                    inflate_dct_wrapper(stream).ok()?,
-                    stream.content.len(),
-                    true,
-                )
+                (inflate_dct_wrapper(stream)?, stream.content.len(), true)
             }
             _ => return None,
         }
@@ -348,7 +344,7 @@ pub(crate) fn strip_jpeg_metadata(doc: &mut Document) -> (usize, i64) {
             _ => continue,
         };
         let jpeg = if wrapped {
-            let Ok(d) = inflate_dct_wrapper(stream) else {
+            let Some(d) = inflate_dct_wrapper(stream) else {
                 continue;
             };
             d
@@ -364,7 +360,7 @@ pub(crate) fn strip_jpeg_metadata(doc: &mut Document) -> (usize, i64) {
         // A Flate wrapper stays if it still pays (small JPEGs' tables
         // deflate well); otherwise the bare JPEG is stored.
         let rewrapped = if wrapped {
-            let mut s = lopdf::Stream::new(Dictionary::new(), clean.clone());
+            let mut s = Stream::new(Dictionary::new(), clean.clone());
             crate::filters::compress(&mut s);
             Some(s.content).filter(|c| c.len() < clean.len())
         } else {
@@ -572,7 +568,7 @@ mod tests {
             .dict
             .clone();
         wd.remove(b"Filter");
-        let mut ws = lopdf::Stream::new(wd.clone(), tagged.clone());
+        let mut ws = Stream::new(wd.clone(), tagged.clone());
         crate::filters::compress(&mut ws);
         assert!(ws.content.len() < tagged.len(), "deflated");
         ws.dict.set(
@@ -580,7 +576,7 @@ mod tests {
             Object::Array(vec!["FlateDecode".into(), "DCTDecode".into()]),
         );
         let wrapped = doc.add_object(ws);
-        let untouched = doc.add_object(lopdf::Stream::new(
+        let untouched = doc.add_object(Stream::new(
             {
                 let mut d = wd.clone();
                 d.set("Filter", "DCTDecode");
@@ -589,7 +585,7 @@ mod tests {
             clean.clone(),
         ));
 
-        let inflate_unless_bare = |s: &lopdf::Stream| match s.dict.get(b"Filter").unwrap() {
+        let inflate_unless_bare = |s: &Stream| match s.dict.get(b"Filter").unwrap() {
             Object::Name(_) => s.content.clone(),
             _ => inflate_dct_wrapper(s).unwrap(),
         };

@@ -30,9 +30,9 @@ mod hash;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
-use lopdf::encryption::DecryptionError;
-use lopdf::{Dictionary, Object, ObjectId, Stream};
+use crate::model::{Dictionary, Object, ObjectId, Stream};
 
+use super::LoadError;
 use cipher::Rc4;
 use hash::{md5, sha256, sha384, sha512};
 
@@ -143,7 +143,7 @@ impl<'a> Handler<'a> {
     }
 
     /// The file key, if the empty password opens the document.
-    fn file_key(&self) -> Result<Option<Vec<u8>>, DecryptionError> {
+    fn file_key(&self) -> Result<Option<Vec<u8>>, LoadError> {
         if self.revision >= 5 {
             return self.file_key_r5();
         }
@@ -203,7 +203,7 @@ impl<'a> Handler<'a> {
 
     /// Algorithm 2.A, trying the empty password as the owner's and then as
     /// the user's.
-    fn file_key_r5(&self) -> Result<Option<Vec<u8>>, DecryptionError> {
+    fn file_key_r5(&self) -> Result<Option<Vec<u8>>, LoadError> {
         let unwrap = |salt: &[u8], user: &[u8], wrapped: &[u8]| {
             let mut key = wrapped.to_vec();
             let aes = cipher::Decryptor::new(&self.hash(salt, user));
@@ -231,7 +231,7 @@ impl<'a> Handler<'a> {
             || permissions[8] != metadata
             || &permissions[9..12] != b"adb"
         {
-            return Err(DecryptionError::IncorrectPassword);
+            return Err(LoadError::Permissions);
         }
         Ok(Some(key))
     }
@@ -294,7 +294,7 @@ impl Decryptor {
     pub(crate) fn new(
         encrypt: &Dictionary,
         trailer: &Dictionary,
-    ) -> Result<Option<Self>, lopdf::Error> {
+    ) -> Result<Option<Self>, LoadError> {
         let Some(handler) = Handler::new(encrypt, trailer) else {
             return Ok(None);
         };
@@ -304,8 +304,8 @@ impl Decryptor {
         }
         match encrypt.get(b"Filter").and_then(Object::as_name) {
             Ok(b"Standard") => {}
-            Ok(other) => return Err(lopdf::Error::UnsupportedSecurityHandler(other.to_vec())),
-            Err(_) => return Err(lopdf::Error::DictKey("Filter".to_string())),
+            Ok(_) => return Err(LoadError::Handler),
+            Err(_) => return Err(LoadError::NoHandler),
         }
         let Some(file_key) = file_key? else {
             return Ok(None);
@@ -505,7 +505,7 @@ fn crypt_filters(encrypt: &Dictionary) -> BTreeMap<Vec<u8>, Option<Method>> {
     let Ok(defined) = encrypt.get(b"CF").and_then(Object::as_dict) else {
         return filters;
     };
-    for (name, filter) in defined {
+    for (name, filter) in defined.iter() {
         let Ok(filter) = filter.as_dict() else {
             continue;
         };

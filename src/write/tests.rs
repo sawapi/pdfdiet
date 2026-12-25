@@ -9,7 +9,8 @@ fn before(doc: &Document) -> Vec<u8> {
         linearize: false,
         object_stream_config: Default::default(),
     };
-    doc.clone().save_with_options(&mut out, options).unwrap();
+    let mut doc = lopdf::Document::from(doc);
+    doc.save_with_options(&mut out, options).unwrap();
     out
 }
 
@@ -19,7 +20,7 @@ fn same(doc: &Document) -> Vec<u8> {
     let theirs = before(doc);
     let readers: [fn(&[u8]) -> Option<Document>; 2] = [
         |bytes| crate::load::load(bytes).ok().map(|loaded| loaded.doc),
-        |bytes| Document::load_mem(bytes).ok(),
+        |bytes| lopdf::Document::load_mem(bytes).ok().map(Document::from),
     ];
     for read in readers {
         let (Some(mut a), Some(mut b)) = (read(&ours), read(&theirs)) else {
@@ -188,7 +189,7 @@ fn objects_are_spelled_as_before() {
         let objects: Vec<Object> = (0..rng.below(100)).map(|_| rng.object(0)).collect();
         for (number, object) in objects.iter().enumerate() {
             theirs
-                .add_object((number as u32, 0), object.clone())
+                .add_object((number as u32, 0), object.into())
                 .unwrap();
         }
         let numbered: Vec<_> = (0..).zip(&objects).collect();
