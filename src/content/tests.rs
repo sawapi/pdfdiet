@@ -202,16 +202,26 @@ fn inline_images_end_where_their_data_does() {
         b"/W 8 /H 1 /BPC 8 /CS /G /F [/ASCII85Decode /Fl] ID ab EI cd~> EI",
         b"/W 8 /H 1 /BPC 8 /CS /G /F /AHx ID 00 11>\nEI",
         // Or it is looked for.
-        b"/W 8 /H 1 /BPC 8 /CS /Any /F /Fl ID abcEI EIx (<[ EI",
+        b"/W 8 /H 1 /BPC 8 /CS /Any /F /Fl ID abc\x80EI\x01EIx EI",
+        // Right after the data, if text follows and no more data.
+        b"/W 8 /H 1 /BPC 8 /CS /Any /F /Fl ID abcEI",
+        b"/W 8 /H 1 /BPC 8 /CS /Any /F /Fl ID abEI \x9c\x00cEI",
         b"/F /DCT /W 8 /H 1 ID \xff\xd8)))\nEI",
         b"/F [/Fl] /DP [<</K -1>>] ID  EI",
     ];
     for image in good {
-        for after in [&b""[..], b" ", b"\n1 0 0 1 0 0 cm", b"/X Do"] {
+        for after in [
+            &b""[..],
+            b" ",
+            b"\n1 0 0 1 0 0 cm",
+            b"/X Do",
+            b" (\xff\x00) Tj",
+        ] {
             let data = [&b"q BI "[..], image, after].concat();
             let mut expected = vec!["q", "BI"];
             match after {
                 b"/X Do" => expected.push("Do"),
+                b" (\xff\x00) Tj" => expected.push("Tj"),
                 b"" | b" " => {}
                 _ => expected.push("cm"),
             }
@@ -234,7 +244,7 @@ fn inline_images_end_where_their_data_does() {
         // An end that is not the last.
         b"/W 1 /H 1 /BPC 8 /CS /G /F /Fl ID ab EI 1 0 0 1 0 0 cm EI",
         // None.
-        b"/W 1 /H 1 /BPC 8 /CS /G /F /Fl ID abcEI",
+        b"/W 1 /H 1 /BPC 8 /CS /G /F /Fl ID abcEI\xff",
         b"/W 1 /H 1 /BPC 8 /CS /G /F /A85 ID abc EI",
         b"/W 1 /H 1 /BPC 8 /CS /G ID",
         b"/W 1 /H 1 /BPC 8 /CS /G IDx EI",

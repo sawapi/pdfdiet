@@ -45,6 +45,7 @@ mod cffsubset;
 mod content;
 mod decode;
 mod dedup;
+mod drawn;
 mod filters;
 #[cfg(test)]
 mod fontfuzz;

@@ -7,11 +7,17 @@
 - Streams whose compressed data is damaged are read up to the damage. Before,
   a part of what comes ahead of it was dropped too, so an image that only has
   a wrong checksum was left as it is; now it is recompressed.
+- **Images could shrink too much if not all that draws them was seen.** An
+  image drawn small in one place and large in another lost its detail if the
+  large one was in the appearance of an annotation (a stamp, say), a tiling
+  pattern, a glyph or a soft mask, in deeply nested forms, or on a page with
+  something that cannot be read. Such images now keep their size.
+- **The size of a page's units (`/UserUnit`) counts.** Before, images on
+  pages with units larger than usual were made too small.
 - **Content streams are read more strictly.** An image drawn on a page after an
   inline image whose data contains ` EI ` could be taken for much smaller than
-  it is and lose its detail. Pages with operators or numbers that viewers read
-  in different ways are now treated with care: their images are not made
-  smaller than a full page needs, and fonts are not subset.
+  it is and lose its detail. If a page has operators or numbers that viewers
+  read in different ways, its images keep their size and fonts are not subset.
 - Comments and whitespace in content streams are read wherever they may be.
 - An inline image without a color space no longer ends in a panic.
 - **Images could shrink too much on pages that are not found the usual way.**
@@ -28,7 +34,10 @@
 
 - **Far fewer dependencies.** The PDF object model is pdfdiet's own now, so
   the library needs 11 other crates, not 62.
-- `ImageInfo::drawn_size` is also `None` if the page tree is broken.
+- `ImageInfo::drawn_size` is also `None` if the size is not known for sure:
+  if something other than the content of pages may draw the image, or if a page
+  that uses it or the page tree cannot be read. Before, the size of the page
+  was given in some of these cases.
 
 ## 0.7.1
 
