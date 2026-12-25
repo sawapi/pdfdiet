@@ -22,9 +22,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use crate::model::{Dictionary, Document, Object, ObjectId, Stream};
 
 use crate::content::Operation;
-use crate::{
-    MAX_INFLATE, Walk, dict_int, filter_names, inflate, page_content_bounded, resolve, resolve_dict,
-};
+use crate::{MAX_INFLATE, Walk, dict_int, filter_names, inflate, resolve, resolve_dict};
 
 /// Character bytes shown per font dictionary, as raw PDF string bytes
 /// (interpretation into codes depends on the font's class).
@@ -84,7 +82,7 @@ pub(crate) fn collect_font_usage(doc: &Document) -> Option<FontUsage> {
         let res_stack = doc.page_resources(page_id);
         // Strict, bounded fetch: any unreadable or oversized stream disables
         // subsetting (a page without /Contents shows no text).
-        let data = page_content_bounded(doc, page_id)?;
+        let data = budget.page_content(doc, page_id)?;
         budget.page();
         let (content, _) = budget.parse(&data)?;
         walk_ops(doc, &content, &res_stack, None, &mut usage, 0, &mut budget)?;

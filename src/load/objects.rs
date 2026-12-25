@@ -667,10 +667,10 @@ impl<'a> Reader<'a> {
             .checked_sub(stored)
             .ok_or(LoadError::Budget(OBJECT_STREAMS.bytes))?;
         let inflated = if stream.dict.get(b"Filter").is_ok() {
-            inflate(stream, &mut self.objstm_room, OBJECT_STREAMS)
+            inflate(stream, self.repair, &mut self.objstm_room, OBJECT_STREAMS)
         } else {
             // Charged already: only drop its parameters and fix /Length.
-            inflate(stream, &mut stored.clone(), OBJECT_STREAMS)
+            inflate(stream, self.repair, &mut stored.clone(), OBJECT_STREAMS)
         };
         match inflated {
             Ok(()) => Ok(true),

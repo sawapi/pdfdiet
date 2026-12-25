@@ -1412,3 +1412,43 @@ fn encrypted_objects_with_a_comment_in_the_header_are_read() {
     let loaded = crate::load::load(&pdf.finish()).unwrap();
     assert_eq!(loaded.missing, Some((5, 0)));
 }
+
+#[test]
+fn object_streams_with_unusual_filters_are_read() {
+    let (first, data) = object_stream_data(&[(2, "(two)"), (3, "(three)")]);
+    let padded = [&data[..], &[b' '; 8][..]].concat();
+    let rows: Vec<u8> = padded[..padded.len() / 4 * 4]
+        .chunks(4)
+        .flat_map(|row| [&[0], row].concat())
+        .collect();
+    let rows = stored_zlib(&rows);
+    let params = "<< /Predictor 12 /Columns 4 >>";
+    let good = [
+        (" /Filter []".to_string(), &data),
+        (" /Filter null".to_string(), &data),
+        (" /Filter /Fl".to_string(), &stored_zlib(&data)),
+        (
+            format!(" /Filter [/FlateDecode] /DecodeParms [{params}]"),
+            &rows,
+        ),
+        // Not what viewers do, but what was read before.
+        (
+            format!(" /Filter [/FlateDecode] /DecodeParms {params}"),
+            &rows,
+        ),
+    ];
+    for (filter, data) in good {
+        let mut pdf = Pdf::new();
+        let dict = format!(
+            "/Type /ObjStm /N 2 /First {first} /Length {}{filter}",
+            data.len()
+        );
+        pdf.stream(9, &dict, data);
+        pdf.entries.insert(2, (2, 9, 0));
+        pdf.entries.insert(3, (2, 9, 1));
+        let loaded = crate::load::load(&pdf.finish()).unwrap();
+        assert_eq!(loaded.lost, None, "{filter}");
+        let three = loaded.doc.objects.get(&(3, 0));
+        assert_eq!(three.unwrap().as_str().unwrap(), b"three", "{filter}");
+    }
+}
