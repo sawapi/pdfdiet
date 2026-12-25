@@ -200,7 +200,8 @@ pub(crate) fn recompress_cmyk_jpeg(
     // Flate can beat JPEG, and then it wins (as for gray/RGB palettes).
     if indexed_base.is_some() && resized {
         let mut flate = lopdf::Stream::new(Dictionary::new(), pixels);
-        if flate.compress().is_ok() && flate.content.len() < jpeg.len() {
+        crate::filters::compress(&mut flate);
+        if flate.content.len() < jpeg.len() {
             filter = flate
                 .dict
                 .get(b"Filter")
@@ -364,10 +365,8 @@ pub(crate) fn strip_jpeg_metadata(doc: &mut Document) -> (usize, i64) {
         // deflate well); otherwise the bare JPEG is stored.
         let rewrapped = if wrapped {
             let mut s = lopdf::Stream::new(Dictionary::new(), clean.clone());
-            s.compress()
-                .ok()
-                .map(|_| s.content)
-                .filter(|c| c.len() < clean.len())
+            crate::filters::compress(&mut s);
+            Some(s.content).filter(|c| c.len() < clean.len())
         } else {
             None
         };
@@ -574,7 +573,7 @@ mod tests {
             .clone();
         wd.remove(b"Filter");
         let mut ws = lopdf::Stream::new(wd.clone(), tagged.clone());
-        ws.compress().unwrap();
+        crate::filters::compress(&mut ws);
         assert!(ws.content.len() < tagged.len(), "deflated");
         ws.dict.set(
             "Filter",

@@ -12,10 +12,11 @@ pub(crate) mod xref;
 
 use std::fmt;
 
-use lopdf::{Dictionary, Document, EncryptionState, Object, Stream};
+use lopdf::{Document, EncryptionState, Object, Stream};
 
 use parse::{Budget, Parser};
 
+use crate::filters;
 use crate::limits::{MAX_INFLATE, predictor_row};
 
 /// Why a document cannot be read. Messages match those lopdf's loader gave.
@@ -259,10 +260,7 @@ pub(crate) struct Limits {
 /// rows checked; a row is charged too, since it is set aside however little
 /// data there is.
 fn inflate(stream: &mut Stream, room: &mut usize, limits: Limits) -> Result<(), LoadError> {
-    let filters: Option<Vec<Vec<u8>>> = stream
-        .filters()
-        .ok()
-        .map(|f| f.iter().map(|n| n.to_vec()).collect());
+    let filters = filters::names(&stream.dict);
     let over = |limit: usize| {
         if limit < MAX_INFLATE {
             LoadError::Budget(limits.bytes)
@@ -282,23 +280,16 @@ fn inflate(stream: &mut Stream, room: &mut usize, limits: Limits) -> Result<(), 
         // No filter at all decodes to nothing.
         Some(filters) if filters.is_empty() => data.clear(),
         Some(filters) => {
-            // One stream for all layers: the parameters may be large, and are
-            // copied once however many filters there are.
-            let mut layer = Stream::new(Dictionary::new(), Vec::new());
-            if let Ok(params @ Object::Dictionary(_)) = stream.dict.get(b"DecodeParms") {
-                layer.dict.set("DecodeParms", params.clone());
-            }
-            let row = predictor_row(&layer.dict);
+            let params = filters::params(&stream.dict);
+            let row = predictor_row(&stream.dict);
             for filter in filters {
-                if matches!(&filter[..], b"FlateDecode" | b"LZWDecode") {
+                if matches!(filter, b"FlateDecode" | b"LZWDecode") {
                     *room = row
                         .and_then(|row| room.checked_sub(row))
                         .ok_or(LoadError::Budget(limits.rows))?;
                 }
-                layer.dict.set("Filter", Object::Name(filter));
-                layer.content = data;
                 let limit = MAX_INFLATE.min(*room);
-                data = match crate::predict::decode(&layer, limit) {
+                data = match filters::undo(filter, params, &data, limit) {
                     Ok(data) => data,
                     Err(lopdf::Error::Decompress(
                         lopdf::DecompressError::MemoryLimitExceeded { .. },

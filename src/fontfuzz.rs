@@ -56,7 +56,7 @@ fn prepare(path: &str) -> Option<(Document, Vec<ObjectId>)> {
     }
     for id in &fonts {
         if let Some(Object::Stream(s)) = doc.objects.get_mut(id)
-            && let Ok(data) = s.decompressed_content()
+            && let Ok(data) = crate::filters::decode(s, usize::MAX)
         {
             s.dict.remove(b"Filter");
             s.dict.remove(b"DecodeParms");

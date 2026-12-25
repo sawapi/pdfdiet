@@ -111,12 +111,12 @@ pub(crate) fn batch_bytes() -> usize {
     if workers() <= 1 { 0 } else { MAX_BATCH_BYTES }
 }
 
-/// `Stream::compress` on every stream, several at once, results in order
-/// with whether it succeeded. Each stream is compressed exactly as it
+/// `filters::compress` on every stream, several at once, results in order.
+/// Each stream is compressed exactly as it
 /// would be alone, so the bytes do not depend on how many run together.
 /// The bytes being compressed at once are bounded like pixels are in
 /// `map_bounded` (a stream larger than that runs alone).
-pub(crate) fn compress_streams(streams: Vec<lopdf::Stream>) -> Vec<(lopdf::Stream, bool)> {
+pub(crate) fn compress_streams(streams: Vec<lopdf::Stream>) -> Vec<lopdf::Stream> {
     let weights: Vec<u64> = streams.iter().map(|s| s.content.len() as u64).collect();
     let slots: Vec<Mutex<Option<lopdf::Stream>>> =
         streams.into_iter().map(|s| Mutex::new(Some(s))).collect();
@@ -130,8 +130,8 @@ pub(crate) fn compress_streams(streams: Vec<lopdf::Stream>) -> Vec<(lopdf::Strea
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take()
                 .expect("each stream is taken once");
-            let ok = s.compress().is_ok();
-            (s, ok)
+            crate::filters::compress(&mut s);
+            s
         },
     )
 }

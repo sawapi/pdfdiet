@@ -44,6 +44,7 @@ mod cffsubrs;
 mod cffsubset;
 mod decode;
 mod dedup;
+mod filters;
 #[cfg(test)]
 mod fontfuzz;
 mod fontmerge;
@@ -53,7 +54,6 @@ mod jpeg;
 mod limits;
 mod load;
 mod parallel;
-mod predict;
 mod recompress;
 mod subset;
 mod type1;
@@ -531,12 +531,23 @@ pub(crate) fn compress_document(
 
     // Drop objects orphaned by the merges above, then recompress streams.
     prune_unreachable(doc);
-    doc.compress();
+    compress_streams(doc);
     // Cross-reference streams require PDF 1.5.
     if doc.version.parse::<f32>().unwrap_or(1.5) < 1.5 {
         doc.version = "1.5".into();
     }
     Ok(stats)
+}
+
+/// Compress every stream that has no filter yet, if it may be.
+fn compress_streams(doc: &mut Document) {
+    for object in doc.objects.values_mut() {
+        if let Object::Stream(stream) = object
+            && stream.allows_compression
+        {
+            filters::compress(stream);
+        }
+    }
 }
 
 /// What processing one image produced: its log lines and savings, and the
@@ -1280,13 +1291,8 @@ mod signature_tests {
             stats.log
         );
         let out = Document::load_mem(&out).unwrap();
-        let table = out
-            .get_object(a)
-            .unwrap()
-            .as_stream()
-            .unwrap()
-            .get_plain_content()
-            .unwrap();
+        let table = out.get_object(a).unwrap().as_stream().unwrap();
+        let table = filters::decode(table, usize::MAX).unwrap();
         assert_eq!(table, rgb_copy);
     }
 

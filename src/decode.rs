@@ -601,7 +601,7 @@ pub(crate) mod tests {
             }
         }
         let mut enc = lopdf::Stream::new(Dictionary::new(), rows);
-        enc.compress().unwrap();
+        crate::filters::compress(&mut enc);
         assert!(
             enc.dict.get(b"Filter").is_ok(),
             "test data must actually be Flate"

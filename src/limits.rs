@@ -192,7 +192,7 @@ pub(crate) fn inflate(stream: &lopdf::Stream, limit: usize) -> lopdf::Result<Vec
     if !predictor_rows_bounded(&stream.dict) {
         return Err(lopdf::Error::Unimplemented("PNG predictor rows too large"));
     }
-    crate::predict::decode(stream, limit)
+    crate::filters::decode(stream, limit)
 }
 
 /// A page's content streams, concatenated, inflated with MAX_CONTENT
@@ -230,7 +230,7 @@ mod tests {
         // Whitespace costs nothing to parse, so a form of 32 MiB of spaces
         // reused over and over was bounded only by the invocation count.
         let mut form = lopdf::Stream::new(Dictionary::new(), vec![b' '; MAX_CONTENT]);
-        form.compress().unwrap();
+        crate::filters::compress(&mut form);
         let mut walk = Walk::new(u32::MAX);
         let mut n = 0;
         while let Some((_c, opened)) = walk.parse_stream(&form) {
@@ -287,7 +287,7 @@ mod tests {
     #[test]
     fn inflation_is_bounded() {
         let mut st = lopdf::Stream::new(Dictionary::new(), vec![0u8; 1 << 20]);
-        st.compress().unwrap();
+        crate::filters::compress(&mut st);
         assert!(inflate(&st, 1 << 20).is_ok());
         assert!(inflate(&st, 1000).is_err());
     }

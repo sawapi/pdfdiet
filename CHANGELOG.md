@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### All builds
+
+- Streams whose compressed data is damaged are read up to the damage. Before,
+  a part of what comes ahead of it was dropped too, so an image that only has
+  a wrong checksum was left as it is; now it is recompressed.
+
 ## 0.7.1
 
 ### All builds
