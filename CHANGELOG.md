@@ -14,6 +14,11 @@
   something that cannot be read. Such images now keep their size.
 - **The size of a page's units (`/UserUnit`) counts.** Before, images on
   pages with units larger than usual were made too small.
+- **Small marks in color no longer turn gray.** A scan with nothing colored
+  but a red seal or a line of a pen was taken for a gray image. Scans on paper
+  with a visible tint keep it too. Such images are a little larger now.
+- Gray images in an RGB color space whose tones differ from those of sRGB,
+  such as that of old Macs, no longer become lighter or darker.
 - **Content streams are read more strictly.** An image drawn on a page after an
   inline image whose data contains ` EI ` could be taken for much smaller than
   it is and lose its detail. If a page has operators or numbers that viewers

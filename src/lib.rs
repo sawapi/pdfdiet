@@ -57,6 +57,7 @@ mod limits;
 mod load;
 mod model;
 mod parallel;
+mod profile;
 mod recompress;
 mod subset;
 mod type1;
@@ -565,6 +566,7 @@ fn process_image(
     opts: &CompressOptions,
     matte: Option<&MatteHalf>,
     is_soft_mask: bool,
+    defaults_are_plain: bool,
 ) -> ImageOutcome {
     let mut out = ImageOutcome::default();
     match matte {
@@ -713,6 +715,7 @@ fn process_image(
     let mut mode = "";
     if let DynamicImage::ImageRgb8(ref rgb) = img {
         match classify_chroma(rgb) {
+            ChromaClass::Gray if !grays_are_plain(doc, info.id, defaults_are_plain) => {}
             ChromaClass::Gray => {
                 img = DynamicImage::ImageLuma8(image::imageops::grayscale(&img));
                 mode = " [gray]";
@@ -837,6 +840,15 @@ fn process_image(
     out
 }
 
+/// Whether the gray colors of an RGB image look the same in DeviceGray.
+fn grays_are_plain(doc: &Document, id: ObjectId, defaults_are_plain: bool) -> bool {
+    let Ok(Object::Stream(image)) = doc.get_object(id) else {
+        return false;
+    };
+    let space = image.dict.get(b"ColorSpace");
+    space.is_ok_and(|space| profile::is_plain(doc, space, defaults_are_plain))
+}
+
 /// Run process_image over every image not already written by the /Matte
 /// pass, on several threads, with the same result as one image after
 /// another in `images` order. An image can read other images (its soft
@@ -859,6 +871,7 @@ fn process_images(
         |i| parallel::reachable(doc, images[i].id, parallel::REACH_LIMIT),
         |i| vec![images[i].id],
     );
+    let defaults_are_plain = profile::defaults_are_plain(doc);
     for batch in batches {
         let snapshot: &Document = doc;
         let results = parallel::map_bounded(
@@ -872,6 +885,7 @@ fn process_images(
                     opts,
                     matte_done.get(&info.id),
                     soft_masks.contains(&info.id),
+                    defaults_are_plain,
                 )
             },
         );
@@ -1305,6 +1319,41 @@ mod signature_tests {
             indexed_lookups(&doc),
             std::collections::HashSet::from([table])
         );
+    }
+
+    #[test]
+    fn gray_images_lose_their_colors_only_if_grays_look_the_same() {
+        let samples: Vec<u8> = (0..64 * 64)
+            .flat_map(|i| [(i % 64 * 3 + i / 64) as u8; 3])
+            .collect();
+        let after = |space: Object, defaults: &str| {
+            let image = dictionary! {
+                "Subtype" => "Image", "Width" => 64, "Height" => 64,
+                "BitsPerComponent" => 8, "ColorSpace" => space,
+            };
+            let mut doc = Document::with_version("1.7");
+            let id = doc.add_object(Stream::new(image, samples.clone()));
+            doc.add_object(dictionary! { defaults => "DeviceGray" });
+            let images = collect_images(&doc);
+            let options = CompressOptions::default();
+            process_images(
+                &mut doc,
+                &images,
+                &options,
+                &Default::default(),
+                &Default::default(),
+            );
+            let Ok(Object::Stream(image)) = doc.get_object(id) else {
+                unreachable!();
+            };
+            assert!(image.dict.has(b"Filter"));
+            image.dict.get(b"ColorSpace").unwrap().clone()
+        };
+        let device = || Object::from("DeviceRGB");
+        assert_eq!(after(device(), "Default"), "DeviceGray".into());
+        assert_eq!(after(device(), "DefaultGray"), device());
+        // A profile that is none.
+        assert_eq!(after("CalRGB".into(), "Default"), "CalRGB".into());
     }
 
     #[test]
