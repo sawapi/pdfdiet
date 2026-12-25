@@ -12,8 +12,7 @@
   it is and lose its detail. Pages with operators or numbers that viewers read
   in different ways are now treated with care: their images are not made
   smaller than a full page needs, and fonts are not subset.
-- Comments and whitespace are read wherever they may be, and so are the glyphs
-  of Type 3 fonts, so more fonts can be subset.
+- Comments and whitespace in content streams are read wherever they may be.
 - An inline image without a color space no longer ends in a panic.
 - Reading pages takes less memory.
 

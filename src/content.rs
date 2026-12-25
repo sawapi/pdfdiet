@@ -199,7 +199,7 @@ fn inline_image(parser: &mut Parser, data: &[u8], p: usize) -> Option<usize> {
         entries.push((key, value));
         p = parser.skip_space(after);
     }
-    if token_end(data, p) != p + 2 || !data[p..].starts_with(b"ID") {
+    if !data[p..].starts_with(b"ID") {
         return None;
     }
     // One whitespace character, which may be an end of line of two.
@@ -223,7 +223,7 @@ fn inline_image(parser: &mut Parser, data: &[u8], p: usize) -> Option<usize> {
         // What is in the data is known only by its length.
         None | Some(Object::Null) => {
             let length = samples_length(get)?;
-            let end = start.checked_add(length).filter(|&end| end <= data.len())?;
+            let end = start.checked_add(length)?;
             end_of_image(data, end, true)
         }
         // These cannot have an EI before the mark that ends them.
