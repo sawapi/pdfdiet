@@ -844,3 +844,90 @@ fn every_layer_of_a_filter_chain_is_charged() {
         "too much work reading cross-reference stream bytes"
     );
 }
+
+/// Whether object 3 is listed by `pdf`, read with or without repairs.
+fn lists_three(pdf: &[u8], lenient: bool) -> bool {
+    let mut parser = Parser::new(pdf, PLENTY);
+    parser.lenient = lenient;
+    read(pdf, &mut parser).unwrap().xref.get(3).is_some()
+}
+
+/// A document of one table for each of `revisions`, with these rows.
+fn tables(revisions: &[&str]) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut prev = String::new();
+    let mut xref = 0;
+    for rows in revisions {
+        xref = pdf.len();
+        pdf.extend(format!("xref\n{rows}trailer\n<< /Size 9{prev} >>\n").bytes());
+        prev = format!(" /Prev {xref}");
+    }
+    tail(&mut pdf, xref);
+    pdf
+}
+
+#[test]
+fn deleted_objects_stay_deleted() {
+    let used = "3 1\n0000000009 00000 n \n";
+    let freed = "3 1\n0000000000 00001 f \n";
+    let other = "4 1\n0000000009 00000 n \n";
+    let zero = "0 1\n0000000000 65535 f \n";
+    let both = &[zero, freed].concat();
+    for (revisions, listed) in [
+        (&[used][..], true),
+        (&[used, freed], false),
+        (&[used, both], false),
+        (&[used, freed, other], false),
+        (&[used, other, freed], false),
+        // In use again.
+        (&[used, freed, used], true),
+        (&[freed, used], true),
+    ] {
+        assert_eq!(
+            lists_three(&tables(revisions), true),
+            listed,
+            "{revisions:?}"
+        );
+        assert!(lists_three(&tables(revisions), false));
+    }
+    // A table that counts from the wrong number has object 0 first.
+    let shifted = "3 1\n0000000000 65535 f \n";
+    assert!(lists_three(&tables(&[used, shifted]), true));
+    let later = &[zero, shifted].concat();
+    assert!(!lists_three(&tables(&[used, later]), true));
+}
+
+#[test]
+fn deleted_objects_in_streams_stay_deleted() {
+    for (kind, listed) in [(0, false), (1, true)] {
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let first = pdf.len();
+        let row = |kind| [(kind, 9, 0)];
+        let dict = " /Size 9 /Index [3 1]";
+        pdf.extend(xref_stream_object(7, dict, [1, 4, 2], &row(1), false));
+        let xref = pdf.len();
+        let dict = format!("{dict} /Prev {first}");
+        pdf.extend(xref_stream_object(8, &dict, [1, 4, 2], &row(kind), false));
+        tail(&mut pdf, xref);
+        assert_eq!(lists_three(&pdf, true), listed);
+        assert!(lists_three(&pdf, false));
+    }
+}
+
+#[test]
+fn hidden_objects_are_listed_as_deleted_but_are_not() {
+    let used: (&[(u32, u32)], &[(u32, u32)]) = (&[(3, 9)], &[]);
+    let hidden: (&[(u32, u32)], &[(u32, u32)]) = (&[], &[(3, 20)]);
+    for revisions in [&[hidden][..], &[used, hidden], &[hidden, hidden]] {
+        let pdf = hybrid_of(revisions, None);
+        let mut parser = Parser::new(&pdf, PLENTY);
+        parser.lenient = true;
+        let xref = read(&pdf, &mut parser).unwrap().xref;
+        let is_hidden = matches!(
+            xref.get(3),
+            Some(XrefEntry::Compressed { container: 20, .. })
+        );
+        assert!(is_hidden, "{revisions:?}");
+        assert!(!xref.freed.contains(&3));
+    }
+}

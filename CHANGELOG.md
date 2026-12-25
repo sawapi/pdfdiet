@@ -17,6 +17,16 @@
 - **Small marks in color no longer turn gray.** A scan with nothing colored
   but a red seal or a line of a pen was taken for a gray image. Scans on paper
   with a visible tint keep it too. Such images are a little larger now.
+- **Pages and other parts could be lost without a word.** An object with
+  something in it that is not quite right (`/A#`, `--5`, `1e-05`, a number or
+  a reference that is too large, a word that means nothing) was left out, and
+  with it all that only it leads to, such as a page. These are read now as
+  viewers read them. If an object that is needed cannot be read or is not
+  where the document says, the document is put together from the objects in
+  it if that is safe, and refused otherwise.
+- An older copy no longer takes the place of an object that cannot be read.
+- Objects that an update deleted no longer come back, such as an annotation
+  that was removed; nor do old objects whose number is in use again.
 - Gray images in an RGB color space whose tones differ from those of sRGB,
   such as that of old Macs, no longer become lighter or darker.
 - **Content streams are read more strictly.** An image drawn on a page after an
@@ -43,6 +53,8 @@
   if something other than the content of pages may draw the image, or if a page
   that uses it or the page tree cannot be read. Before, the size of the page
   was given in some of these cases.
+- An encrypted document with an empty list of filters no longer ends in a
+  panic in builds with overflow checks.
 
 ## 0.7.1
 

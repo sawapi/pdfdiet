@@ -303,6 +303,7 @@ pub fn compress_bytes(
     let load::Loaded {
         mut doc,
         lost,
+        missing,
         repaired,
         rebuilt,
         ..
@@ -312,6 +313,9 @@ pub fn compress_bytes(
         return Err(Refusal::Encrypted.into());
     }
     check_object_streams(&doc, lost).map_err(load_error)?;
+    if let Some(id) = missing {
+        return Err(load_error(load::LoadError::Object(id)));
+    }
     let mut repaired = repairs_to_log(&doc, &repaired);
     if rebuilt {
         let line = "rebuilt the cross-reference table: the one in the file is broken";

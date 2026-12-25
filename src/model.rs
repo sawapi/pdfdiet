@@ -292,6 +292,9 @@ impl Stream {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Xref {
     pub(crate) entries: BTreeMap<u32, XrefEntry>,
+    /// Numbers of objects that were deleted: older entries for them do not
+    /// count.
+    pub(crate) freed: HashSet<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -319,8 +322,19 @@ impl Xref {
     /// Add the entries of an older section. Those here win.
     pub(crate) fn merge(&mut self, older: Xref) {
         for (number, entry) in older.entries {
-            self.entries.entry(number).or_insert(entry);
+            if !self.freed.contains(&number) {
+                self.entries.entry(number).or_insert(entry);
+            }
         }
+        self.freed.extend(older.freed);
+    }
+
+    /// Add the entries for what this section hides from old readers, which
+    /// it lists as deleted.
+    pub(crate) fn merge_hidden(&mut self, hidden: Xref) {
+        self.freed
+            .retain(|number| !hidden.entries.contains_key(number));
+        self.merge(hidden);
     }
 
     pub(crate) fn max_id(&self) -> u32 {

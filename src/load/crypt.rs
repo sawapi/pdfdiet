@@ -470,7 +470,10 @@ impl Decryptor {
 fn remove_crypt_filter(dict: &mut Dictionary) {
     let is_crypt = |object: &Object| matches!(object, Object::Name(name) if name == b"Crypt");
     let (place, others) = match dict.get(b"Filter") {
-        Ok(Object::Array(filters)) => (filters.iter().position(is_crypt), filters.len() - 1),
+        Ok(Object::Array(filters)) => (
+            filters.iter().position(is_crypt),
+            filters.len().saturating_sub(1),
+        ),
         Ok(filter) => (is_crypt(filter).then_some(0), 0),
         Err(_) => return,
     };

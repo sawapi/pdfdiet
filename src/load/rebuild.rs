@@ -436,7 +436,7 @@ fn stream_rows(stream: Stream, spend: &mut Spend) -> Result<Option<Vec<(u32, Cla
     let Some(ranges) = xref::ranges(&stream.dict) else {
         return Ok(None);
     };
-    let entries = match xref::xref_stream(stream, spend) {
+    let entries = match xref::xref_stream(stream, false, spend) {
         Ok((entries, _)) => entries,
         Err(LoadError::Budget(_)) => return Err(TOO_MUCH),
         Err(_) => return Ok(None),
