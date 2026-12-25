@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use lopdf::{Dictionary, Document, Object, ObjectId};
+use crate::model::{Dictionary, Document, Object, ObjectId};
 
 use crate::content::Operation;
 use crate::decode::{colorspace_components, colorspace_name};
@@ -117,7 +117,7 @@ impl ImageInfo {
     }
 
     /// Largest size the image is drawn at on any page, in inches (width,
-    /// height); `None` if no page draws it. On a page whose content cannot
+    /// height); `None` if no page draws it, or if the page tree is broken. On a page whose content cannot
     /// be interpreted, every image the page uses counts as drawn at the
     /// full page size.
     pub fn drawn_size(&self) -> Option<(f64, f64)> {
@@ -236,9 +236,14 @@ fn image_usage(doc: &Document) -> HashMap<ObjectId, Extent> {
     // One parse budget for the document: a form reused on every page
     // counts each time.
     let mut walk = Walk::new(0);
-    for (_num, page_id) in doc.get_pages() {
-        let res_dicts = page_resource_dicts(doc, page_id);
-        if walk_page(doc, page_id, &res_dicts, &mut usage, &mut walk).is_err() {
+    let pages = doc.pages();
+    if !pages.is_sure {
+        // A page not found could draw any of them larger.
+        return usage;
+    }
+    for page_id in pages.ids {
+        let res_dicts = doc.page_resources(page_id);
+        if walk_page(doc, page_id, &res_dicts, &mut usage, &mut walk).is_none() {
             // For unparseable pages, assume images cover the full page (errs toward shrinking less).
             fallback_page_usage(doc, page_id, &res_dicts, &mut usage);
         }
@@ -253,22 +258,18 @@ fn walk_page(
     res_dicts: &[&Dictionary],
     usage: &mut HashMap<ObjectId, Extent>,
     walk: &mut Walk,
-) -> Result<(), lopdf::Error> {
-    const OVER: lopdf::Error = lopdf::Error::Unimplemented("unreadable or oversized page content");
-    let content = page_content_bounded(doc, page_id).ok_or(OVER)?;
+) -> Option<()> {
+    let content = page_content_bounded(doc, page_id)?;
     // Viewers skip a token they cannot read and keep drawing. A page that
     // does not parse to the end takes the full-page fallback (as does one
     // past the walk's parse budget).
     walk.page();
-    let (content, _) = walk.parse(&content).ok_or(OVER)?;
+    let (content, _) = walk.parse(&content)?;
     // Form-invocation budget per page: nested forms re-invoking each other
     // multiply exponentially; a page that exhausts this is treated like an
     // unparseable one (fall back to full-page usage, which shrinks less).
     walk.forms = 100_000;
-    if !walk_ops(doc, &content, res_dicts, Mat::ID, usage, 0, walk) {
-        return Err(lopdf::Error::PageNumberNotFound(0));
-    }
-    Ok(())
+    walk_ops(doc, &content, res_dicts, Mat::ID, usage, 0, walk).then_some(())
 }
 
 /// Returns false when the form budget ran out (results are incomplete).
@@ -406,21 +407,6 @@ fn propagate_smask_usage(doc: &Document, usage: &mut HashMap<ObjectId, Extent>) 
             usage.entry(smask).or_default().merge(ext);
         }
     }
-}
-
-pub(crate) fn page_resource_dicts(doc: &Document, page_id: ObjectId) -> Vec<&Dictionary> {
-    let mut dicts = Vec::new();
-    if let Ok((res_opt, res_ids)) = doc.get_page_resources(page_id) {
-        if let Some(d) = res_opt {
-            dicts.push(d);
-        }
-        for rid in res_ids {
-            if let Ok(d) = doc.get_dictionary(rid) {
-                dicts.push(d);
-            }
-        }
-    }
-    dicts
 }
 
 fn lookup_xobject(doc: &Document, res_dicts: &[&Dictionary], name: &[u8]) -> Option<ObjectId> {

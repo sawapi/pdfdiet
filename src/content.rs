@@ -7,7 +7,7 @@
 //! `1.2.3` or an operator nobody knows, counts as not readable: the walkers
 //! have safe answers for that, and none for a wrong reading.
 
-use lopdf::Object;
+use crate::model::Object;
 
 use crate::load::parse::{Budget, Parser, is_delimiter, is_regular, is_whitespace};
 

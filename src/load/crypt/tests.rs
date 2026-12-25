@@ -2,9 +2,16 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use lopdf::encryption::crypt_filters::*;
-use lopdf::{Dictionary, Document, EncryptionState, EncryptionVersion, Object, Permissions};
+use lopdf::{EncryptionState, EncryptionVersion, Permissions};
 
 use crate::load::objects::tests::{Pdf, difference, load, load_spending};
+use crate::model::{Dictionary, Document, Object, dictionary};
+
+/// Whether `doc` is encrypted still, and has the dictionary that says how.
+fn is_closed(doc: &Document) -> bool {
+    let id = doc.trailer.get(b"Encrypt").and_then(Object::as_reference);
+    !doc.decrypted && id.is_ok_and(|id| doc.get_dictionary(id).is_ok())
+}
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -45,7 +52,7 @@ impl Scheme {
     fn new(version: EncryptionVersion) -> Self {
         let state = EncryptionState::try_from(version).unwrap();
         Scheme {
-            dictionary: state.encode().unwrap(),
+            dictionary: state.encode().unwrap().into(),
             file_key: state.file_encryption_key().to_vec(),
             strings: state.get_string_filter(),
             streams: state.get_stream_filter(),
@@ -53,9 +60,9 @@ impl Scheme {
     }
 
     /// A document with the identifier that keys depend on.
-    fn document() -> Document {
-        let mut document = Document::new();
-        let id = Object::string_literal(vec![0x01, 0x23, 0x45, 0x67, 0x89]);
+    fn document() -> lopdf::Document {
+        let mut document = lopdf::Document::new();
+        let id = lopdf::Object::string_literal(vec![0x01, 0x23, 0x45, 0x67, 0x89]);
         document.trailer.set("ID", vec![id.clone(), id]);
         document
     }
@@ -221,13 +228,13 @@ impl Writer {
 #[track_caller]
 fn same_objects(encrypted: &[u8], plain: &[u8]) {
     let (encrypted, plain) = (load(encrypted).unwrap(), load(plain).unwrap());
-    assert!(encrypted.encryption_state.is_some());
+    assert!(encrypted.decrypted);
     assert!(encrypted.trailer.get(b"Encrypt").is_err());
     assert!(!encrypted.objects.contains_key(&(ENCRYPT, 0)));
     let kept = |doc: &Document| -> BTreeMap<_, _> {
         doc.objects
             .iter()
-            .filter(|(_, object)| object.type_name().ok() != Some(b"XRef"))
+            .filter(|(_, object)| !matches!(object, Object::Stream(stream) if stream.dict.has_type(b"XRef")))
             .map(|(&id, object)| {
                 let mut object = object.clone();
                 if let Object::Stream(stream) = &mut object {
@@ -331,7 +338,7 @@ fn documents_that_need_a_password_stay_closed() {
         let pdf = document(Some(&scheme));
         assert_eq!(difference(&pdf), None, "{scheme:?}");
         let doc = load(&pdf).unwrap();
-        assert!(doc.is_encrypted() && doc.encryption_state.is_none());
+        assert!(is_closed(&doc));
         assert_eq!(doc.objects.len(), 1);
     }
 }
@@ -411,7 +418,7 @@ fn broken_dictionaries_read_as_before() {
                     panic!("{key} {value:?}: {why}\n{scheme:?}");
                 }
                 match load(&pdf) {
-                    Ok(doc) if doc.encryption_state.is_some() => opened += 1,
+                    Ok(doc) if doc.decrypted => opened += 1,
                     Ok(_) => closed += 1,
                     Err(_) => failed += 1,
                 }
@@ -435,7 +442,7 @@ fn broken_dictionaries_read_as_before() {
             }
             let pdf = document(Some(&scheme));
             assert_eq!(difference(&pdf), None);
-            assert!(load(&pdf).unwrap().encryption_state.is_some());
+            assert!(load(&pdf).unwrap().decrypted);
         }
     }
     assert!(
@@ -454,14 +461,14 @@ fn broken_references_to_the_dictionary_read_as_before() {
         w.pdf.trailer = format!("/Encrypt {encrypt} /ID [<00>]");
         let pdf = w.pdf.finish();
         assert_eq!(difference(&pdf), None, "{encrypt}");
-        assert!(load(&pdf).unwrap().encryption_state.is_none());
+        assert!(!load(&pdf).unwrap().decrypted);
     }
     for trailer in ["", "/ID 5", "/ID []", "/ID [5]"] {
         let mut w = Writer::new(Some(&scheme));
         w.pdf.trailer = format!("/Encrypt {ENCRYPT} 0 R {trailer}");
         let pdf = w.pdf.finish();
         assert_eq!(difference(&pdf), None, "{trailer}");
-        assert!(load(&pdf).unwrap().is_encrypted());
+        assert!(is_closed(&load(&pdf).unwrap()));
     }
 }
 
@@ -604,11 +611,11 @@ fn default_filters_follow_the_specification() {
     same_objects(&pdf, &write(None));
     // One with a method not known leaves the document closed.
     let mut scheme = aes;
-    let filter = Dictionary::from_iter([("CFM", Object::from("AESV9"))]);
-    let filters = Dictionary::from_iter([("StdCF", Object::from(filter))]);
+    let filter = dictionary! { "CFM" => "AESV9" };
+    let filters = dictionary! { "StdCF" => filter };
     scheme.dictionary.set("CF", filters);
     let doc = load(&write(Some(&scheme))).unwrap();
-    assert!(doc.is_encrypted() && doc.encryption_state.is_none());
+    assert!(is_closed(&doc));
 }
 
 #[test]
@@ -721,7 +728,8 @@ fn embedded_files_signatures_and_metadata_have_their_own_rules() {
         w.pdf.finish()
     };
     let mut old = Scheme::rc4(128);
-    old.dictionary.set("EncryptMetadata", false);
+    old.dictionary
+        .set("EncryptMetadata", Object::Boolean(false));
     same_objects(&write(Some(&old)), &write(None));
 }
 
@@ -822,12 +830,12 @@ fn encrypted_streams_find_lengths_through_references() {
 #[test]
 fn keys_of_the_wrong_size_and_taken_numbers_read_as_before() {
     let mut scheme = Scheme::filtered(4, Arc::new(Aes128CryptFilter), true, "owner", "");
-    let filter = Dictionary::from_iter([("CFM", Object::from("AESV3"))]);
-    let filters = Dictionary::from_iter([("StdCF", Object::from(filter))]);
+    let filter = dictionary! { "CFM" => "AESV3" };
+    let filters = dictionary! { "StdCF" => filter };
     scheme.dictionary.set("CF", filters);
     let pdf = document(Some(&scheme));
     assert_eq!(difference(&pdf), None);
-    assert!(load(&pdf).unwrap().encryption_state.is_some());
+    assert!(load(&pdf).unwrap().decrypted);
 
     // A member with the number of the encryption dictionary.
     let mut w = Writer::new(Some(&Scheme::rc4(128)));
@@ -992,7 +1000,7 @@ fn protected_documents_compress_or_are_refused() {
     let protected = compress_bytes(&pdf, &options());
     assert!(matches!(protected, Err(Error::Refused(Refusal::Protected))));
     let (out, _) = compress_bytes(&pdf, &options().strip_protection(true)).unwrap();
-    let out = Document::load_mem(&out).unwrap();
+    let out = load(&out).unwrap();
     assert!(out.trailer.get(b"Encrypt").is_err());
     let image = out
         .objects

@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use lopdf::{Dictionary, Document, Object, ObjectId};
+use crate::model::{Dictionary, Document, Object, ObjectId, StringFormat};
 
 /// Dictionary types that are pure values: they are only ever reached by
 /// following a key or a resource name, never addressed by identity, so two
@@ -41,10 +41,8 @@ fn stream_is_mergeable(dict: &Dictionary) -> bool {
 
 /// Append a canonical, injective byte encoding of `obj` to `out`.
 ///
-/// `format!("{obj:?}")` cannot be used for this. lopdf renders Name and String
-/// payloads through `String::from_utf8_lossy`, so `Name(b"\x80")` and
-/// `Name(b"\x81")` both print as `/\u{FFFD}`, and `Integer(100000000)` prints
-/// exactly like `Real(1e8)`. Colliding keys make dedup merge unrelated objects
+/// `format!("{obj:?}")` cannot be used for this: it is meant to be read, and
+/// different objects may look the same. Colliding keys make dedup merge unrelated objects
 /// and redirect references to the wrong survivor. Every variant here gets a
 /// distinct tag byte and every variable-length payload a length prefix, so
 /// distinct objects always produce distinct keys.
@@ -68,7 +66,7 @@ fn write_object_key(obj: &Object, out: &mut Vec<u8>) {
         }
         Object::String(s, format) => {
             out.push(5);
-            out.push(matches!(format, lopdf::StringFormat::Hexadecimal) as u8);
+            out.push(matches!(format, StringFormat::Hexadecimal) as u8);
             write_bytes_key(s, out);
         }
         Object::Array(a) => {
@@ -97,7 +95,7 @@ fn write_object_key(obj: &Object, out: &mut Vec<u8>) {
 
 pub(crate) fn write_dict_key(dict: &Dictionary, out: &mut Vec<u8>) {
     out.extend_from_slice(&(dict.len() as u64).to_be_bytes());
-    for (key, value) in dict {
+    for (key, value) in dict.iter() {
         write_bytes_key(key, out);
         write_object_key(value, out);
     }
@@ -197,6 +195,7 @@ pub(crate) fn remap_refs_in_dict(dict: &mut Dictionary, remap: &HashMap<ObjectId
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Stream;
 
     fn key_of(obj: &Object) -> Vec<u8> {
         let mut out = Vec::new();
@@ -211,24 +210,18 @@ mod tests {
         Object::Dictionary(dict)
     }
 
-    /// The dedup key must separate objects the Debug rendering cannot.
     #[test]
-    fn dedup_key_is_injective_where_debug_is_not() {
-        // from_utf8_lossy maps every invalid byte to the same replacement char.
+    fn dedup_key_separates_what_looks_alike() {
         let a = Object::Name(vec![0x80]);
         let b = Object::Name(vec![0x81]);
-        assert_eq!(format!("{a:?}"), format!("{b:?}"));
         assert_ne!(key_of(&a), key_of(&b));
 
-        let a = Object::String(vec![0x80], lopdf::StringFormat::Literal);
-        let b = Object::String(vec![0x81], lopdf::StringFormat::Literal);
-        assert_eq!(format!("{a:?}"), format!("{b:?}"));
+        let a = Object::String(vec![0x80], StringFormat::Literal);
+        let b = Object::String(vec![0x81], StringFormat::Literal);
         assert_ne!(key_of(&a), key_of(&b));
 
-        // Integer and Real print identically for values with no fraction.
         let a = Object::Integer(100_000_000);
         let b = Object::Real(1e8);
-        assert_eq!(format!("{a:?}"), format!("{b:?}"));
         assert_ne!(key_of(&a), key_of(&b));
 
         // Same bytes, different framing: the length prefixes keep them apart.
@@ -313,10 +306,8 @@ mod tests {
         doc.objects.insert((2, 0), group());
         let mut form = Dictionary::new();
         form.set("Group", Object::Reference((2, 0)));
-        doc.objects.insert(
-            (3, 0),
-            Object::Stream(lopdf::Stream::new(form, b"x".to_vec())),
-        );
+        doc.objects
+            .insert((3, 0), Object::Stream(Stream::new(form, b"x".to_vec())));
 
         let (merged, _) = dedup_streams(&mut doc);
         assert_eq!(merged, 1);
@@ -335,10 +326,8 @@ mod tests {
         for id in [(1, 0), (2, 0)] {
             let mut dict = Dictionary::new();
             dict.set("Type", Object::Name(b"ObjStm".to_vec()));
-            doc.objects.insert(
-                id,
-                Object::Stream(lopdf::Stream::new(dict, b"payload".to_vec())),
-            );
+            doc.objects
+                .insert(id, Object::Stream(Stream::new(dict, b"payload".to_vec())));
         }
         let (merged, _) = dedup_streams(&mut doc);
         assert_eq!(merged, 0);

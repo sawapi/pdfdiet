@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::tests::reworded;
 
 /// `rows` as a stream whose rows are predicted as `kinds` say in turn.
 fn encoded(rows: &[Vec<u8>], pixel: usize, kinds: &[u8]) -> Vec<u8> {
@@ -82,7 +83,7 @@ fn every_kind_of_row_is_undone() {
                 "{kinds:?}"
             );
             // The library gets all right but Average with a pixel to the left.
-            let theirs = stream.decompressed_content().unwrap();
+            let theirs = lopdf::Stream::from(&stream).decompressed_content().unwrap();
             let wrong = kinds.contains(&3) && columns > 1;
             assert_eq!(theirs != rows.concat(), wrong, "{kinds:?}");
         }
@@ -93,8 +94,8 @@ fn every_kind_of_row_is_undone() {
 fn everything_else_is_decoded_as_before() {
     let as_before = |stream: &Stream, limit| {
         let ours = decode(stream, limit).map_err(|e| e.to_string());
-        let theirs = stream.decompressed_content_with_limit(limit);
-        assert_eq!(ours, theirs.map_err(|e| e.to_string()));
+        let theirs = lopdf::Stream::from(stream).decompressed_content_with_limit(limit);
+        assert_eq!(ours, theirs.map_err(reworded));
         ours
     };
     let mut seed = 7;
@@ -325,8 +326,8 @@ fn damaged_data_is_decoded_as_before() {
                 if ours.as_ref().is_err_and(|e| e.contains("overflow")) {
                     continue;
                 }
-                let theirs = stream.decompressed_content_with_limit(limit);
-                let theirs = theirs.map_err(|e| e.to_string());
+                let theirs = lopdf::Stream::from(&stream).decompressed_content_with_limit(limit);
+                let theirs = theirs.map_err(reworded);
                 if ours == theirs {
                     same += 1;
                     continue;
@@ -360,9 +361,10 @@ fn digits_beyond_four_bytes_are_an_error() {
 fn streams_are_compressed_as_before() {
     for data in samples() {
         let mut ours = Stream::new(Dictionary::new(), data.clone());
-        let mut theirs = ours.clone();
+        let mut theirs = lopdf::Stream::from(&ours);
         compress(&mut ours);
         theirs.compress().unwrap();
+        let theirs = Stream::from(theirs);
         assert_eq!((&ours.dict, &ours.content), (&theirs.dict, &theirs.content));
         assert_eq!(decode(&ours, data.len()).unwrap(), data);
         let mut kept = filtered("DCTDecode", data.clone());
@@ -395,7 +397,7 @@ fn content_without_known_filters_stays() {
 
 #[test]
 fn only_streams_that_allow_it_are_compressed_at_the_end() {
-    let mut doc = lopdf::Document::with_version("1.5");
+    let mut doc = crate::model::Document::with_version("1.5");
     let mut stream = Stream::new(Dictionary::new(), vec![b' '; 5000]);
     let free = doc.add_object(stream.clone());
     stream.allows_compression = false;

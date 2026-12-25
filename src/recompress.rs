@@ -4,8 +4,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::model::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 use image::DynamicImage;
-use lopdf::{Dictionary, Document, Object, ObjectId};
 
 use crate::ccitt;
 use crate::decode::{colorspace_components, decode_samples, indexed_palette};
@@ -242,11 +242,11 @@ fn matte_pair(
 /// Stream replacements computed against an unchanged document and written
 /// back afterwards, so that images can be processed on several threads.
 #[derive(Default)]
-pub(crate) struct Staged(Vec<(ObjectId, lopdf::Stream)>);
+pub(crate) struct Staged(Vec<(ObjectId, Stream)>);
 
 impl Staged {
     /// A copy of stream `id` to modify in place of the original.
-    pub(crate) fn stream(&mut self, doc: &Document, id: ObjectId) -> Option<&mut lopdf::Stream> {
+    pub(crate) fn stream(&mut self, doc: &Document, id: ObjectId) -> Option<&mut Stream> {
         let Some(Object::Stream(s)) = doc.objects.get(&id) else {
             return None;
         };
@@ -447,7 +447,7 @@ pub(crate) fn recompress_two_color(
             Object::Name(b"Indexed".to_vec()),
             base,
             1.into(),
-            Object::String(palette, lopdf::StringFormat::Hexadecimal),
+            Object::String(palette, StringFormat::Hexadecimal),
         ]);
         (indices, cs)
     };
@@ -479,7 +479,7 @@ pub(crate) fn recompress_two_color(
 /// Flate-compress samples (or leave them unfiltered when Flate does not
 /// help), with the /Filter they need.
 fn flate_or_raw(samples: Vec<u8>) -> (Vec<u8>, Option<&'static [u8]>) {
-    let mut flate = lopdf::Stream::new(Dictionary::new(), samples);
+    let mut flate = Stream::new(Dictionary::new(), samples);
     crate::filters::compress(&mut flate);
     let filter: Option<&'static [u8]> = flate.dict.get(b"Filter").is_ok().then_some(b"FlateDecode");
     (flate.content, filter)
@@ -749,7 +749,7 @@ mod tests {
         mask.set("ColorSpace", Object::Name(b"DeviceGray".to_vec()));
         mask.set("Matte", Object::Array(vec![0.into(), 0.into(), 0.into()]));
         let alpha: Vec<u8> = (0..n * n).map(|i| ((i % n) * 4) as u8).collect();
-        let mask_id = doc.add_object(lopdf::Stream::new(mask, alpha));
+        let mask_id = doc.add_object(Stream::new(mask, alpha));
         if let Ok(Object::Stream(s)) = doc.get_object_mut(id) {
             s.dict.set("SMask", Object::Reference(mask_id));
         }
@@ -853,7 +853,7 @@ mod tests {
         let mut other = Dictionary::new();
         other.set("Subtype", Object::Name(b"Image".to_vec()));
         other.set("SMask", Object::Reference(mask_id));
-        doc.add_object(lopdf::Stream::new(other, vec![]));
+        doc.add_object(Stream::new(other, vec![]));
         let mut stats = empty_stats();
         let done = recompress_matte_pairs(
             &mut doc,

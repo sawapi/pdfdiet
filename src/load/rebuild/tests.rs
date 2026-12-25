@@ -1,10 +1,9 @@
 use std::sync::Arc;
 
-use lopdf::Document;
-
 use crate::load::crypt::tests::{Scheme, page_with_a_palette};
 use crate::load::objects::tests::Pdf;
 use crate::load::{LoadError, Loaded, load, load_with};
+use crate::model::Document;
 use crate::{Error, Refusal, compress_bytes, inspect_bytes};
 
 /// The objects of a document of one page with the content `old`.
@@ -84,8 +83,8 @@ fn root(doc: &Document) -> u32 {
 }
 
 fn content(doc: &Document) -> Vec<u8> {
-    let page = doc.page_iter().next().unwrap();
-    doc.get_page_content(page)
+    let page = doc.pages().ids[0];
+    crate::limits::page_content_bounded(doc, page).unwrap()
 }
 
 #[track_caller]
@@ -95,10 +94,7 @@ fn same(pdf: Vec<u8>) {
     let doc = rebuilt(&lost(pdf));
     assert_eq!(doc.objects, listed.doc.objects);
     assert_eq!(root(&doc), root(&listed.doc));
-    assert_eq!(
-        doc.encryption_state.is_some(),
-        listed.doc.encryption_state.is_some()
-    );
+    assert_eq!(doc.decrypted, listed.doc.decrypted);
 }
 
 #[test]

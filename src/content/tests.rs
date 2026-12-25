@@ -65,8 +65,11 @@ fn well_formed_content_reads_as_before() {
             data += [" ", "\n", "\r", "\n%\n", "\n% a (comment\r\n"][noise(&mut seed) % 5];
         }
         let theirs = Content::decode_strict(data.as_bytes()).unwrap().operations;
-        let one = |op: &lopdf::content::Operation| format!("{:?} {}", op.operands, op.operator);
-        let theirs = theirs.iter().map(one).collect::<Vec<_>>().join("\n");
+        let one = |op: lopdf::content::Operation| {
+            let operands: Vec<Object> = op.operands.into_iter().map(Object::from).collect();
+            format!("{operands:?} {}", op.operator)
+        };
+        let theirs = theirs.into_iter().map(one).collect::<Vec<_>>().join("\n");
         assert_eq!(read(data.as_bytes()), Some(theirs), "{data}");
     }
 }

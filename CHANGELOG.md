@@ -14,7 +14,21 @@
   smaller than a full page needs, and fonts are not subset.
 - Comments and whitespace in content streams are read wherever they may be.
 - An inline image without a color space no longer ends in a panic.
-- Reading pages takes less memory.
+- **Images could shrink too much on pages that are not found the usual way.**
+  A page may take its resources from the page tree above it, and some files
+  have pages that do not say that they are pages. Such pages did not count, so
+  an image that is drawn small on another page was made too small for them.
+- If the page tree is broken in ways that readers handle differently, images
+  keep their size and fonts are not subset.
+- A page under a very long chain of parents no longer ends in a stack
+  overflow.
+- Reading documents takes less memory.
+
+### Rust crate
+
+- **Far fewer dependencies.** The PDF object model is pdfdiet's own now, so
+  the library needs 12 other crates, not 63.
+- `ImageInfo::drawn_size` is also `None` if the page tree is broken.
 
 ## 0.7.1
 

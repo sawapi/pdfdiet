@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use lopdf::{Dictionary, Document, Object, ObjectId};
+use crate::model::{Dictionary, Document, Object, ObjectId};
 
 use crate::subset::collect_font_usage;
 use crate::{MAX_INFLATE, inflate, resolve, resolve_dict};

@@ -1,16 +1,15 @@
 use std::collections::BTreeMap;
 
-use lopdf::Object;
-
 use crate::load::crypt::tests::Scheme;
 use crate::load::{LoadError, Spent};
+use crate::model::{Document, Object, XrefEntry};
 
 /// The document in `pdf`, for tests that do not ask what it took.
-pub(in crate::load) fn load(pdf: &[u8]) -> Result<lopdf::Document, LoadError> {
+pub(in crate::load) fn load(pdf: &[u8]) -> Result<Document, LoadError> {
     crate::load::load(pdf).map(|loaded| loaded.doc)
 }
 
-pub(in crate::load) fn load_spending(pdf: &[u8]) -> Result<(lopdf::Document, Spent), LoadError> {
+pub(in crate::load) fn load_spending(pdf: &[u8]) -> Result<(Document, Spent), LoadError> {
     crate::load::load(pdf).map(|loaded| (loaded.doc, loaded.spent))
 }
 
@@ -23,13 +22,14 @@ pub(in crate::load) fn difference(pdf: &[u8]) -> Option<String> {
     }
     let ours = crate::load::load_with(pdf, false).map(|loaded| loaded.doc);
     match (ours, theirs) {
-        (Ok(mut ours), Ok((mut doc, _))) => {
+        (Ok(mut ours), Ok((doc, _))) => {
+            let mut doc = Document::from(doc);
             // In an encrypted document this used to count from the object,
             // and strings in stream dictionaries were not decrypted.
             for objects in [&mut ours.objects, &mut doc.objects] {
                 for object in objects.values_mut() {
                     if let Object::Stream(stream) = object
-                        && doc.encryption_state.is_some()
+                        && doc.decrypted
                     {
                         stream.start_position = None;
                         if !stream.dict.has_type(b"XRef") {
@@ -41,17 +41,11 @@ pub(in crate::load) fn difference(pdf: &[u8]) -> Option<String> {
             let checks = [
                 ("version", ours.version == doc.version),
                 ("binary mark", ours.binary_mark == doc.binary_mark),
-                ("xref start", ours.xref_start == doc.xref_start),
-                ("max id", ours.max_id == doc.max_id),
                 ("trailer", ours.trailer == doc.trailer),
-                (
-                    "decrypted",
-                    ours.encryption_state.is_some() == doc.encryption_state.is_some(),
-                ),
+                ("decrypted", ours.decrypted == doc.decrypted),
                 (
                     "entries",
-                    format!("{:?}", ours.reference_table.entries)
-                        == format!("{:?}", doc.reference_table.entries),
+                    ours.reference_table.entries == doc.reference_table.entries,
                 ),
                 (
                     "size",
@@ -76,7 +70,9 @@ pub(in crate::load) fn difference(pdf: &[u8]) -> Option<String> {
             }
             Some(why)
         }
-        (Err(ours), Err(theirs)) if ours.to_string() == theirs.to_string() => None,
+        (Err(ours), Err(theirs)) if ours.to_string() == crate::model::tests::reworded(&theirs) => {
+            None
+        }
         (ours, theirs) => Some(format!(
             "ours {:?}, theirs {:?}",
             ours.map(|d| d.objects.len()).map_err(|e| e.to_string()),
@@ -498,7 +494,7 @@ fn a_long_chain_of_filters_is_cheap_or_refused() {
 fn the_copy_its_own_entry_leads_to_counts() {
     // An update replaced object 4, and the entry for object 0, wrongly in
     // use, leads to the first object in the file: the old one.
-    let text = |doc: &lopdf::Document, n| doc.objects[&(n, 0)].as_str().unwrap().to_vec();
+    let text = |doc: &Document, n| doc.objects[&(n, 0)].as_str().unwrap().to_vec();
     let mut pdf = Pdf::new();
     pdf.object(4, b"(old)");
     pdf.object(4, b"(new)");
@@ -1024,8 +1020,7 @@ fn random_documents_read_as_before() {
         }
         if let Ok(doc) = load(&pdf)
             && doc.reference_table.entries.iter().any(|(&n, entry)| {
-                matches!(entry, lopdf::xref::XrefEntry::Compressed { .. })
-                    && doc.objects.contains_key(&(n, 0))
+                matches!(entry, XrefEntry::Compressed { .. }) && doc.objects.contains_key(&(n, 0))
             })
         {
             with_members += 1;
@@ -1055,8 +1050,8 @@ fn random_encrypted_documents_read_as_before() {
         let doc = load(&pdf).unwrap();
         // Object streams were unpacked in no fixed order, which showed when
         // one held another.
-        let placed = |entry: &lopdf::xref::XrefEntry| match *entry {
-            lopdf::xref::XrefEntry::Compressed { container, .. } => Some(container),
+        let placed = |entry: &XrefEntry| match *entry {
+            XrefEntry::Compressed { container, .. } => Some(container),
             _ => None,
         };
         let entries = &doc.reference_table.entries;
@@ -1071,7 +1066,7 @@ fn random_encrypted_documents_read_as_before() {
         if let Some(why) = difference(&pdf) {
             panic!("case {case}: {why}\n{}", String::from_utf8_lossy(&pdf));
         }
-        assert!(doc.encryption_state.is_some());
+        assert!(doc.decrypted);
         if entries
             .iter()
             .any(|(&n, entry)| placed(entry).is_some() && doc.objects.contains_key(&(n, 0)))
@@ -1088,7 +1083,6 @@ fn random_encrypted_documents_read_as_before() {
 /// Whether an entry leads to a copy of an object that has another entry of
 /// its own. Which copy counted used to depend on their numbers.
 fn has_strays(pdf: &[u8]) -> bool {
-    use lopdf::xref::XrefEntry;
     let Ok(doc) = load(pdf) else { return false };
     let xref = &doc.reference_table;
     xref.entries.iter().any(|(&n, entry)| {
@@ -1113,7 +1107,6 @@ fn has_strays(pdf: &[u8]) -> bool {
 /// it in another object stream, and a stream's length is read through the
 /// entry it names. Rings of entries only at offsets are caught there.
 fn lopdf_would_recurse(pdf: &[u8]) -> bool {
-    use lopdf::xref::XrefEntry;
     let Ok(doc) = load(pdf) else { return false };
     let xref = &doc.reference_table;
     let mut next = BTreeMap::new();
@@ -1134,7 +1127,6 @@ fn lopdf_would_recurse(pdf: &[u8]) -> bool {
                     next.insert(n, target);
                 }
             }
-            _ => {}
         }
     }
     let compressed = |n: &u32| matches!(xref.get(*n), Some(XrefEntry::Compressed { .. }));
@@ -1182,7 +1174,7 @@ fn objects_of_real_documents_read_as_before() {
                 pdf.len()
             );
         }
-        if load(&pdf).is_ok_and(|doc| doc.encryption_state.is_some() || doc.is_encrypted()) {
+        if load(&pdf).is_ok_and(|doc| doc.decrypted || crate::load::is_closed(&doc)) {
             encrypted += 1;
             println!("ENCRYPTED {path}");
         }

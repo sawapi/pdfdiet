@@ -19,12 +19,11 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use lopdf::{Dictionary, Document, Object, ObjectId};
+use crate::model::{Dictionary, Document, Object, ObjectId, Stream};
 
 use crate::content::Operation;
 use crate::{
-    MAX_INFLATE, Walk, dict_int, filter_names, inflate, page_content_bounded, page_resource_dicts,
-    resolve, resolve_dict,
+    MAX_INFLATE, Walk, dict_int, filter_names, inflate, page_content_bounded, resolve, resolve_dict,
 };
 
 /// Character bytes shown per font dictionary, as raw PDF string bytes
@@ -77,10 +76,12 @@ pub(crate) fn collect_font_usage(doc: &Document) -> Option<FontUsage> {
     // so a runaway document aborts the walk (and with it, subsetting), as
     // does one past the walk's parse bounds.
     let mut budget = Walk::new(200_000);
-    for (_num, page_id) in doc.get_pages() {
-        let res_stack = page_resource_dicts(doc, page_id);
-        // Strict content fetch: any unreadable stream disables subsetting
-        // (Document::get_page_content silently skips broken streams).
+    let pages = doc.pages();
+    if !pages.is_sure {
+        return None;
+    }
+    for page_id in pages.ids {
+        let res_stack = doc.page_resources(page_id);
         // Strict, bounded fetch: any unreadable or oversized stream disables
         // subsetting (a page without /Contents shows no text).
         let data = page_content_bounded(doc, page_id)?;
@@ -1267,7 +1268,7 @@ fn subset_truetype_fonts_in(
         old_slots: u16,
         count: u32,
         emptied: usize,
-        stream: lopdf::Stream,
+        stream: Stream,
     }
     let mut shrunk = 0usize;
     let mut saved = 0i64;
@@ -1489,7 +1490,7 @@ mod tests {
         };
         let f1 = doc.add_object(font("F1Font"));
         let f2 = doc.add_object(font("F2Font"));
-        let content = doc.add_object(lopdf::Stream::new(
+        let content = doc.add_object(Stream::new(
             Dictionary::new(),
             b"BT /F1 12 Tf (A) Tj ET".to_vec(),
         ));
@@ -1551,9 +1552,9 @@ mod tests {
     #[test]
     fn content_that_does_not_parse_to_the_end_stops_the_walk() {
         let (mut doc, _, page, _, _) = doc_with_text_page();
-        // Garbage mid-stream: lopdf's lenient decode would return only the
+        // Garbage mid-stream: a lenient parser would return only the
         // first text object, missing (B), which a viewer still draws.
-        let bad = doc.add_object(lopdf::Stream::new(
+        let bad = doc.add_object(Stream::new(
             Dictionary::new(),
             b"BT /F1 12 Tf (A) Tj ET <zz> BT /F1 12 Tf (B) Tj ET".to_vec(),
         ));
@@ -1569,10 +1570,7 @@ mod tests {
         let mut ap_dict = Dictionary::new();
         ap_dict.set("Subtype", Object::Name(b"Form".to_vec()));
         ap_dict.set("Resources", Object::Dictionary(font_resources(f2)));
-        let ap = doc.add_object(lopdf::Stream::new(
-            ap_dict,
-            b"BT /Helv 9 Tf (A) Tj ET".to_vec(),
-        ));
+        let ap = doc.add_object(Stream::new(ap_dict, b"BT /Helv 9 Tf (A) Tj ET".to_vec()));
         let mut n = Dictionary::new();
         n.set("N", Object::Reference(ap));
         let mut annot = Dictionary::new();
@@ -1594,7 +1592,7 @@ mod tests {
         // sees the truncated program. Batched, it must too.
         let (mut doc, _, page, f1, f2) = doc_with_text_page();
         // Both fonts show text.
-        let content = doc.add_object(lopdf::Stream::new(
+        let content = doc.add_object(Stream::new(
             Dictionary::new(),
             b"BT /F1 12 Tf (A) Tj /F2 12 Tf (A) Tj ET".to_vec(),
         ));
@@ -1607,7 +1605,7 @@ mod tests {
             p.set("Contents", Object::Reference(content));
             p.set("Resources", Object::Dictionary(res));
         }
-        let p1 = doc.add_object(lopdf::Stream::new(Dictionary::new(), mini_font()));
+        let p1 = doc.add_object(Stream::new(Dictionary::new(), mini_font()));
         let p2 = doc.add_object(Object::Reference(p1));
         for (font, program) in [(f1, p1), (f2, p2)] {
             let mut desc = Dictionary::new();

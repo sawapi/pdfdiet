@@ -6,12 +6,50 @@
 //! limit, a filter not known here, or data that breaks the rules of a
 //! predictor or of ASCII85 is an error.
 
-use std::io::{Error as IoError, ErrorKind};
+use std::fmt;
 
-use lopdf::{DecompressError, Dictionary, Object, Stream};
+use crate::model::{Dictionary, Object, Stream};
 use miniz_oxide::deflate::compress_to_vec_zlib;
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
+
+/// Why a stream cannot be decoded.
+#[derive(Debug)]
+pub(crate) enum Error {
+    /// A filter not known here.
+    Unknown,
+    TooLarge {
+        limit: usize,
+    },
+    Ascii85(&'static str),
+    /// The rows of a predictor are too long to look at.
+    LongRows,
+    /// A row predicted in no known way.
+    RowType(u8),
+    /// The data ends inside a row.
+    ShortRow,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Unknown => f.write_str("couldn't decompress stream: unsupported filter"),
+            Error::TooLarge { limit } => write!(
+                f,
+                "couldn't decompress stream decompressed output exceeded the {limit}-byte limit (possible decompression bomb)"
+            ),
+            Error::Ascii85(what) => {
+                write!(
+                    f,
+                    "couldn't decompress stream decoding ASCII85 failed: {what}"
+                )
+            }
+            Error::LongRows => f.write_str("couldn't decompress stream: predictor rows too large"),
+            Error::RowType(kind) => write!(f, "IO error: invalid PNG filter type ({kind})"),
+            Error::ShortRow => f.write_str("IO error: failed to fill whole buffer"),
+        }
+    }
+}
 
 /// The names in /Filter, None if it is missing or not made of names.
 pub(crate) fn names(dict: &Dictionary) -> Option<Vec<&[u8]>> {
@@ -26,7 +64,7 @@ pub(crate) fn names(dict: &Dictionary) -> Option<Vec<&[u8]>> {
 /// `limit` bytes from any of them; as it is if /Filter names none, and
 /// nothing if that is an empty array. The caller has checked that the rows
 /// of a predictor are not too large.
-pub(crate) fn decode(stream: &Stream, limit: usize) -> lopdf::Result<Vec<u8>> {
+pub(crate) fn decode(stream: &Stream, limit: usize) -> Result<Vec<u8>, Error> {
     let Some(filters) = names(&stream.dict) else {
         within(stream.content.len(), limit)?;
         return Ok(stream.content.clone());
@@ -52,7 +90,7 @@ pub(crate) fn undo(
     params: Option<&Dictionary>,
     data: &[u8],
     limit: usize,
-) -> lopdf::Result<Vec<u8>> {
+) -> Result<Vec<u8>, Error> {
     let out = match filter {
         b"FlateDecode" => inflate(data, limit),
         b"LZWDecode" => {
@@ -64,7 +102,7 @@ pub(crate) fn undo(
             within(out.len(), limit)?;
             return Ok(out);
         }
-        _ => return Err(lopdf::Error::Unimplemented("decompression algorithms")),
+        _ => return Err(Error::Unknown),
     };
     within(out.len(), limit)?;
     match params.and_then(Png::new) {
@@ -73,9 +111,9 @@ pub(crate) fn undo(
     }
 }
 
-fn within(len: usize, limit: usize) -> lopdf::Result<()> {
+fn within(len: usize, limit: usize) -> Result<(), Error> {
     if len > limit {
-        return Err(DecompressError::MemoryLimitExceeded { limit }.into());
+        return Err(Error::TooLarge { limit });
     }
     Ok(())
 }
@@ -199,8 +237,8 @@ fn unlzw(data: &[u8], early: bool, limit: usize) -> Vec<u8> {
 }
 
 /// Decode ASCII85 data. The limit is only looked at between groups.
-fn ascii85(data: &[u8], limit: usize) -> lopdf::Result<Vec<u8>> {
-    let broken = |what| lopdf::Error::from(DecompressError::Ascii85(what));
+fn ascii85(data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    let broken = |what| Error::Ascii85(what);
     let add = |group: u32, digit: u8| {
         let group = group.checked_mul(85);
         group.and_then(|group| group.checked_add(digit.into()))
@@ -264,18 +302,16 @@ impl Png {
         })
     }
 
-    fn undo(&self, data: &[u8]) -> lopdf::Result<Vec<u8>> {
+    fn undo(&self, data: &[u8]) -> Result<Vec<u8>, Error> {
         let mut out: Vec<u8> = Vec::with_capacity(data.len());
         let first = vec![0; if data.is_empty() { 0 } else { self.row }];
         let mut rest = data;
         while let Some((&kind, after)) = rest.split_first() {
             if kind > 4 {
-                let message = format!("invalid PNG filter type ({kind})");
-                return Err(IoError::new(ErrorKind::InvalidData, message).into());
+                return Err(Error::RowType(kind));
             }
             if after.len() < self.row {
-                let message = "failed to fill whole buffer";
-                return Err(IoError::new(ErrorKind::UnexpectedEof, message).into());
+                return Err(Error::ShortRow);
             }
             let (row, after) = after.split_at(self.row);
             rest = after;

@@ -33,7 +33,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use lopdf::{Dictionary, Document, Object, ObjectId};
+use crate::model::{Dictionary, Document, Object, ObjectId, Stream};
 
 use std::collections::BTreeMap;
 
@@ -142,7 +142,7 @@ fn union_cid_truetype_subsets_in(
             ids: Vec<ObjectId>,
             before: usize,
             raw_len: usize,
-            stream: lopdf::Stream,
+            stream: Stream,
         },
     }
     let mut merged = 0usize;
@@ -165,7 +165,7 @@ fn union_cid_truetype_subsets_in(
                         ids,
                         before,
                         raw_len,
-                        stream: lopdf::Stream::new(Dictionary::new(), Vec::new()),
+                        stream: Stream::new(Dictionary::new(), Vec::new()),
                     }
                 }
                 note => note,
@@ -239,7 +239,7 @@ fn union_cid_truetype_subsets_in(
                 ids: group.iter().map(|(id, _, _)| *id).collect(),
                 before: group.iter().map(|(_, _, stored)| stored).sum(),
                 raw_len: union.len(),
-                stream: lopdf::Stream::new(Dictionary::new(), union),
+                stream: Stream::new(Dictionary::new(), union),
             });
             // Compressed a batch at a time (see parallel::batch_bytes).
             if held > batch {
@@ -308,7 +308,7 @@ fn metric_compatible_subgroups(
 /// the result of `filters::compress` on it: Flate-compressed when that
 /// compressed it, and without a filter when it did not (that leaves the
 /// bytes as they are when deflate saves too little).
-fn store_program(target: &mut lopdf::Stream, packed: lopdf::Stream, raw_len: usize) {
+fn store_program(target: &mut Stream, packed: Stream, raw_len: usize) {
     target.dict.set("Length1", raw_len as i64);
     if packed.dict.get(b"Filter").is_ok() {
         target
@@ -417,7 +417,7 @@ fn strip_unused_font_tables_in(
         before: usize,
         raw_len: usize,
         dropped: Vec<[u8; 4]>,
-        stream: lopdf::Stream,
+        stream: Stream,
     }
     let mut rewritten = 0usize;
     let mut saved = 0i64;
@@ -523,7 +523,7 @@ fn strip_unused_font_tables_in(
             before,
             raw_len: rebuilt.len(),
             dropped,
-            stream: lopdf::Stream::new(Dictionary::new(), rebuilt),
+            stream: Stream::new(Dictionary::new(), rebuilt),
         });
         // Compressed a batch at a time (see parallel::batch_bytes).
         if held > batch {
@@ -1270,7 +1270,7 @@ mod tests {
         let mut doc = Document::with_version("1.5");
         for i in 0..=MAX_SUBSETS_PER_FONT {
             let f = font(&[&[], &glyph((i % 200) as u8)], &[]);
-            let program = doc.add_object(lopdf::Stream::new(Dictionary::new(), f));
+            let program = doc.add_object(Stream::new(Dictionary::new(), f));
             let mut desc = Dictionary::new();
             desc.set("FontName", Object::Name(format!("T{i:05}+X").into_bytes()));
             desc.set("FontFile2", Object::Reference(program));
@@ -1359,7 +1359,7 @@ mod tests {
             ],
         );
         let mut doc = Document::with_version("1.5");
-        let mut st = lopdf::Stream::new(Dictionary::new(), f.clone());
+        let mut st = Stream::new(Dictionary::new(), f.clone());
         crate::filters::compress(&mut st);
         let program = doc.add_object(st);
         let mut desc = Dictionary::new();
@@ -1393,11 +1393,11 @@ mod tests {
     #[test]
     fn incompressible_rebuilt_programs_are_not_labelled_flate() {
         // A program of noise, stored without a filter: dropping GPOS
-        // shrinks it, but deflate cannot (lopdf then leaves it as is), so
+        // shrinks it, but deflate cannot (it is then left as it is), so
         // it must be stored without a filter, not labelled FlateDecode.
         let f = assemble_font(&[(*b"glyf", noise(3000, 1)), (*b"GPOS", noise(3000, 2))]);
         let mut doc = Document::with_version("1.5");
-        let program = doc.add_object(lopdf::Stream::new(Dictionary::new(), f.clone()));
+        let program = doc.add_object(Stream::new(Dictionary::new(), f.clone()));
         let mut desc = Dictionary::new();
         desc.set("FontFile2", Object::Reference(program));
         doc.add_object(desc);
@@ -1441,8 +1441,8 @@ mod tests {
         doc.add_object(desc)
     }
 
-    fn compressed(content: Vec<u8>) -> lopdf::Stream {
-        let mut st = lopdf::Stream::new(Dictionary::new(), content);
+    fn compressed(content: Vec<u8>) -> Stream {
+        let mut st = Stream::new(Dictionary::new(), content);
         crate::filters::compress(&mut st);
         st
     }
@@ -1458,7 +1458,7 @@ mod tests {
         )));
         let p2 = doc.add_object(Object::Reference(p1));
         // Incompressible: stored without a filter.
-        let p3 = doc.add_object(lopdf::Stream::new(
+        let p3 = doc.add_object(Stream::new(
             Dictionary::new(),
             assemble_font(&[(*b"glyf", noise(3000, 1)), (*b"GPOS", noise(3000, 2))]),
         ));

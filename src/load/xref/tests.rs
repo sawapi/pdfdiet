@@ -1,6 +1,7 @@
 use super::*;
 use crate::limits::MAX_INFLATE;
 use crate::load::parse::Budget;
+use crate::model::{Document, Stream};
 
 const PLENTY: Budget = Budget {
     values: u64::MAX,
@@ -16,29 +17,27 @@ fn ours(pdf: &[u8]) -> Result<Sections, String> {
 
 fn theirs(pdf: &[u8]) -> Result<lopdf::Document, String> {
     let options = lopdf::LoadOptions::with_max_decompressed_size(MAX_INFLATE);
-    lopdf::Document::load_mem_with_options(pdf, options).map_err(|e| e.to_string())
+    lopdf::Document::load_mem_with_options(pdf, options).map_err(crate::model::tests::reworded)
 }
 
 /// Where the two readings differ, if they do.
 fn difference(pdf: &[u8]) -> Option<String> {
     match (ours(pdf), theirs(pdf)) {
         (Ok(ours), Ok(doc)) => {
-            let default_mark = lopdf::Document::new().binary_mark;
+            let (xref_start, max_id) = (doc.xref_start, doc.max_id);
+            let doc = Document::from(doc);
+            let default_mark = Document::new().binary_mark;
             let checks = [
                 ("version", ours.version == doc.version),
                 (
                     "binary mark",
                     ours.binary_mark.unwrap_or(default_mark) == doc.binary_mark,
                 ),
-                ("xref start", ours.xref_start == doc.xref_start),
+                ("xref start", ours.xref_start == xref_start),
                 ("trailer", ours.trailer == doc.trailer),
-                (
-                    "entries",
-                    format!("{:?}", ours.xref.entries)
-                        == format!("{:?}", doc.reference_table.entries),
-                ),
+                ("entries", ours.xref.entries == doc.reference_table.entries),
                 ("size", ours.xref.size == doc.reference_table.size),
-                ("max id", ours.xref.size.wrapping_sub(1) == doc.max_id),
+                ("max id", ours.xref.size.wrapping_sub(1) == max_id),
             ];
             let wrong: Vec<_> = checks
                 .iter()
@@ -99,7 +98,7 @@ fn xref_stream_object(
     }
     let mut filter = "";
     if deflate {
-        let mut stream = lopdf::Stream::new(Dictionary::new(), data.clone());
+        let mut stream = Stream::new(Dictionary::new(), data.clone());
         crate::filters::compress(&mut stream);
         if stream.dict.has(b"Filter") {
             data = stream.content;
@@ -658,7 +657,7 @@ fn rows_are_bounded() {
 #[test]
 fn inflated_bytes_are_bounded_per_document() {
     // A chain of streams that each inflate to 40 MB of free rows.
-    let mut stream = lopdf::Stream::new(Dictionary::new(), vec![0; 40 << 20]);
+    let mut stream = Stream::new(Dictionary::new(), vec![0; 40 << 20]);
     crate::filters::compress(&mut stream);
     let mut pdf = b"%PDF-1.7\n".to_vec();
     let mut prev = None;
@@ -736,7 +735,7 @@ fn empty_stream(dict: &str, data: &[u8]) -> Vec<u8> {
 }
 
 fn deflate(data: &[u8]) -> Vec<u8> {
-    let mut stream = lopdf::Stream::new(Dictionary::new(), data.to_vec());
+    let mut stream = Stream::new(Dictionary::new(), data.to_vec());
     crate::filters::compress(&mut stream);
     assert!(stream.dict.has(b"Filter"));
     stream.content

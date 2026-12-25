@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 
-use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
+use crate::model::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 use miniz_oxide::deflate::compress_to_vec_zlib;
 
 /// Objects in one object stream. A reader has to inflate all of them for one,
@@ -320,7 +320,7 @@ fn write_object(out: &mut Vec<u8>, object: &Object) {
 
 fn write_dictionary(out: &mut Vec<u8>, dict: &Dictionary) {
     out.extend_from_slice(b"<<");
-    for (key, value) in dict {
+    for (key, value) in dict.iter() {
         write_name(out, key);
         if needs_space_before(value) {
             out.push(b' ');
