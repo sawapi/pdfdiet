@@ -12,7 +12,7 @@ pub(crate) mod xref;
 
 use std::fmt;
 
-use crate::model::{Document, Object, ObjectId, Stream};
+use crate::model::{Document, Object, ObjectId, Stream, XrefEntry};
 
 use parse::{Budget, Parser};
 
@@ -35,6 +35,8 @@ pub(crate) enum LoadError {
     Filter(filters::Error),
     /// Objects of an object stream are lost.
     ObjectStream(String),
+    /// An object that the document needs cannot be read.
+    Object(ObjectId),
     /// Nothing in the cross-reference sections of an encrypted document leads
     /// anywhere.
     NoEntry,
@@ -69,6 +71,10 @@ impl fmt::Display for LoadError {
             LoadError::Truncated => f.write_str("IO error: failed to fill whole buffer"),
             LoadError::Filter(e) => e.fmt(f),
             LoadError::ObjectStream(what) => write!(f, "invalid object stream: {what}"),
+            LoadError::Object((number, generation)) => write!(
+                f,
+                "object {number} {generation} could not be read and would be lost"
+            ),
             LoadError::NoEntry => f.write_str("missing xref entry"),
             LoadError::NoHandler => f.write_str("missing required dictionary key \"Filter\""),
             LoadError::Handler => f.write_str("unsupported security handler"),
@@ -115,14 +121,16 @@ pub(crate) fn load(input: &[u8]) -> Result<Loaded, LoadError> {
     load_with(input, true)
 }
 
-/// [`load`], with or without repairs: to streams (see [`objects::read`]), and
+/// [`load`], with or without repairs: to objects and streams (see
+/// [`objects::read`] and [`Parser::lenient`]), to deleted objects, which came
+/// back before if an older section lists them, and
 /// to a document whose cross-reference sections cannot be read or lead to no
-/// page (see [`rebuild`]). The tests compare documents read without to how
+/// page or not to all objects (see [`rebuild`]). The tests compare documents read without to how
 /// they were read before.
 fn load_with(input: &[u8], repair: bool) -> Result<Loaded, LoadError> {
     let first = load_listed(input, repair);
     let failed = match &first {
-        Ok(loaded) => !is_usable(&loaded.doc),
+        Ok(loaded) => !is_usable(&loaded.doc) || loaded.missing.is_some(),
         Err(LoadError::Header | LoadError::Budget(_)) => false,
         Err(_) => true,
     };
@@ -155,6 +163,7 @@ fn load_listed(input: &[u8], repair: bool) -> Result<Loaded, LoadError> {
     let buf = &input[xref::document_start(input)..];
     let allowed = allowance(input.len());
     let mut parser = Parser::new(buf, allowed);
+    parser.lenient = repair;
     let sections = xref::read(input, &mut parser)?;
     if sections.xref.max_id() > MAX_NUMBER {
         return Err(LoadError::Budget("object numbers"));
@@ -218,8 +227,13 @@ fn load_objects(
     doc.reference_table = sections.xref;
     doc.objects = read.objects;
     doc.decrypted = decrypted;
+    if repair {
+        drop_old_generations(&mut doc);
+    }
+    let missing = if repair { missing(&doc) } else { None };
     Ok(Loaded {
         doc,
+        missing,
         lost: read.lost,
         repaired: read.repaired,
         rebuilt: false,
@@ -230,6 +244,53 @@ fn load_objects(
             objstm: read.objstm,
         },
     })
+}
+
+/// Leave out objects whose number is in use again, with another generation. A
+/// reference to one of them is null.
+fn drop_old_generations(doc: &mut Document) {
+    let mut last = None;
+    let numbers = doc.objects.keys().map(|id| id.0);
+    let twice: Vec<u32> = numbers
+        .filter(|&number| last.replace(number) == Some(number))
+        .collect();
+    for number in twice {
+        let current = match doc.reference_table.get(number) {
+            Some(XrefEntry::Normal { generation, .. }) => *generation,
+            _ => 0,
+        };
+        if doc.objects.contains_key(&(number, current)) {
+            let all = doc.objects.range((number, 0)..=(number, u16::MAX));
+            let old: Vec<_> = all
+                .map(|(&id, _)| id)
+                .filter(|id| id.1 != current)
+                .collect();
+            old.iter().for_each(|id| drop(doc.objects.remove(id)));
+        }
+    }
+}
+
+/// The first object that `doc` refers to and lists, but that could not be
+/// read. (Those in object streams are looked after elsewhere.)
+fn missing(doc: &Document) -> Option<ObjectId> {
+    if is_closed(doc) {
+        return None;
+    }
+    let entries = doc.reference_table.entries.iter();
+    let mut missing = entries
+        .filter_map(|(&number, entry)| match *entry {
+            // Nothing can be at 0. Some writers list what they left out so.
+            XrefEntry::Normal {
+                offset: 1..,
+                generation,
+            } => Some((number, generation)),
+            _ => None,
+        })
+        .filter(|id| !doc.objects.contains_key(id))
+        .peekable();
+    missing.peek()?;
+    let reached = crate::reachable(doc);
+    missing.find(|id| reached.contains(id))
 }
 
 /// Whether `doc` is encrypted and was not decrypted. Its `/Encrypt` need not
@@ -244,6 +305,8 @@ pub(crate) struct Loaded {
     pub(crate) doc: Document,
     /// An object stream not read in full, see [`objects::Read::lost`].
     pub(crate) lost: Option<u32>,
+    /// An object that is needed and could not be read, see [`missing`].
+    pub(crate) missing: Option<ObjectId>,
     /// Streams read up to their end though their `/Length` says otherwise.
     pub(crate) repaired: Vec<ObjectId>,
     /// Whether its objects were looked for, as nothing usable lists them.

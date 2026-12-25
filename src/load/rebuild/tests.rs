@@ -471,3 +471,20 @@ fn looking_for_objects_is_bounded() {
     }
     assert!(start.elapsed().as_secs() < 20);
 }
+
+#[test]
+fn a_document_with_one_wrong_offset_is_rebuilt() {
+    let mut pdf = page();
+    pdf.entries.insert(4, (1, 11, 0));
+    let pdf = pdf.finish();
+    // The page is there without its content.
+    assert!(!load_with(&pdf, false).unwrap().rebuilt);
+    assert_eq!(content(&rebuilt(&pdf)).trim_ascii(), b"old");
+    // Where that may bring back what was replaced, it is refused.
+    let mut pdf = page();
+    pdf.object(4, NEW.1.as_bytes());
+    pdf.entries.insert(4, (1, 11, 0));
+    let pdf = pdf.finish();
+    assert_eq!(load(&pdf).unwrap().missing, Some((4, 0)));
+    assert!(compress_bytes(&pdf, &Default::default()).is_err());
+}

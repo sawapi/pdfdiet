@@ -69,6 +69,7 @@ impl From<lopdf::Document> for Document {
             trailer: doc.trailer.into(),
             reference_table: Xref {
                 entries: entries.collect(),
+                ..Xref::default()
             },
             objects: doc
                 .objects

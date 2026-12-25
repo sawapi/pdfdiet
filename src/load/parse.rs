@@ -8,7 +8,9 @@
 //! included, an empty dictionary not), and a string may nest [`MAX_BRACKET`]
 //! parentheses. So output stays what it was. [`Parser::repair`] turns off
 //! one of these rules: with it, a stream whose length is wrong ends where
-//! [`Parser::stream_end`] finds its end, as PDF viewers read it.
+//! [`Parser::stream_end`] finds its end, as PDF viewers read it. And
+//! [`Parser::lenient`] reads what is not quite right in an object as viewers
+//! do, instead of failing all of it.
 //!
 //! What differs is that a parse spends a [`Budget`]: every value, every
 //! byte copied out of the input and every byte looked at is counted, and a
@@ -63,6 +65,10 @@ pub(crate) struct Parser<'a> {
     reach: std::cell::Cell<usize>,
     /// Find the end of a stream whose `/Length` does not lead there.
     pub(crate) repair: bool,
+    /// Read numbers, names and strings that are not well-formed as viewers do,
+    /// what is no object in an array or a dictionary as null, and skip what
+    /// stands where a key should.
+    pub(crate) lenient: bool,
     /// Whether streams are encrypted with AES, in blocks of 16 bytes.
     pub(crate) blocks: bool,
     /// Whether the last object read is a stream that `repair` changed.
@@ -106,6 +112,7 @@ impl<'a> Parser<'a> {
             budget,
             reach: std::cell::Cell::new(0),
             repair: false,
+            lenient: false,
             blocks: false,
             repaired: false,
             end: 0,
@@ -247,7 +254,69 @@ impl<'a> Parser<'a> {
         {
             return Some((Object::Reference(id), q + 1));
         }
-        self.plain_number(p)
+        if !self.lenient {
+            return self.plain_number(p);
+        }
+        // Numbers too large for any object lead nowhere.
+        let first = self.digits(p);
+        let second = self.space(first);
+        let end = self.digits(second);
+        let after = self.space(end);
+        if first > p && end > second && second > first && self.at(after) == Some(b'R') {
+            return Some((Object::Null, after + 1));
+        }
+        self.loose_number(p)
+    }
+
+    /// A number as viewers read it: a second minus sign, and those between
+    /// digits, do not count, there may be an exponent, and it ends where a
+    /// second point or anything else comes.
+    fn loose_number(&self, p: usize) -> Option<(Object, usize)> {
+        let mut text = String::new();
+        let mut q = p;
+        match self.at(q) {
+            Some(b'-') => {
+                text.push('-');
+                q += 1;
+                q += usize::from(self.at(q) == Some(b'-'));
+            }
+            Some(b'+') => q += 1,
+            _ => {}
+        }
+        let (mut digits, mut is_real) = (false, false);
+        loop {
+            match self.at(q) {
+                Some(c @ b'0'..=b'9') => {
+                    text.push(c.into());
+                    digits = true;
+                }
+                Some(b'.') if !is_real => {
+                    text.push('.');
+                    is_real = true;
+                }
+                Some(b'-') if digits => {}
+                Some(b'e' | b'E') if digits => {
+                    let sign = usize::from(matches!(self.at(q + 1), Some(b'+' | b'-')));
+                    let end = self.digits(q + 1 + sign);
+                    if end > q + 1 + sign {
+                        text.push_str(ascii(&self.buf[q..end]));
+                        is_real = true;
+                        q = end;
+                    }
+                    break;
+                }
+                _ => break,
+            }
+            q += 1;
+        }
+        if !digits {
+            return None;
+        }
+        if !is_real && let Ok(integer) = text.parse() {
+            return Some((Object::Integer(integer), q));
+        }
+        let real: f32 = text.parse().ok()?;
+        Some((Object::Real(real.clamp(f32::MIN, f32::MAX)), q))
     }
 
     /// A real or an integer.
@@ -275,7 +344,8 @@ impl<'a> Parser<'a> {
         None
     }
 
-    /// A name after its `/`; `#` must start a two-digit hex escape.
+    /// A name after its `/`; `#` must start a two-digit hex escape, or stands
+    /// for itself if `lenient`.
     fn name(&mut self, p: usize) -> Step<Vec<u8>> {
         if self.at(p) != Some(b'/') {
             return Err(Stop::Back);
@@ -291,6 +361,10 @@ impl<'a> Parser<'a> {
                     (Some(high), Some(low)) => {
                         name.push(high << 4 | low);
                         q += 3;
+                    }
+                    _ if self.lenient => {
+                        name.push(b'#');
+                        q += 1;
                     }
                     _ => break,
                 },
@@ -310,7 +384,12 @@ impl<'a> Parser<'a> {
             return Err(Stop::Back);
         }
         let mut out = Vec::new();
-        let q = self.literal_inner(p + 1, MAX_BRACKET, &mut out);
+        let most = if self.lenient {
+            usize::MAX
+        } else {
+            MAX_BRACKET
+        };
+        let q = self.literal_inner(p + 1, most, &mut out);
         if self.at(q) != Some(b')') {
             return Err(Stop::Back);
         }
@@ -319,8 +398,10 @@ impl<'a> Parser<'a> {
     }
 
     /// The inside of a literal string, up to the `)` that would close it:
-    /// returns where it stopped, which need not be a `)`.
-    fn literal_inner(&self, mut p: usize, depth: usize, out: &mut Vec<u8>) -> usize {
+    /// returns where it stopped, which need not be a `)`. At most `most`
+    /// parentheses may be open inside it.
+    fn literal_inner(&self, mut p: usize, most: usize, out: &mut Vec<u8>) -> usize {
+        let mut open = 0;
         while let Some(c) = self.at(p) {
             match c {
                 b'\\' => {
@@ -355,18 +436,17 @@ impl<'a> Parser<'a> {
                     p = end;
                 }
                 b'(' => {
-                    if depth == 0 {
+                    if open == most {
                         break;
                     }
-                    let mark = out.len();
+                    open += 1;
                     out.push(b'(');
-                    let end = self.literal_inner(p + 1, depth - 1, out);
-                    if self.at(end) != Some(b')') {
-                        out.truncate(mark);
-                        break;
-                    }
+                    p += 1;
+                }
+                b')' if open > 0 => {
+                    open -= 1;
                     out.push(b')');
-                    p = end + 1;
+                    p += 1;
                 }
                 b')' => break,
                 _ => {
@@ -396,6 +476,10 @@ impl<'a> Parser<'a> {
                 r += 1;
             }
             let Some(digit) = self.at(r).and_then(hex_value) else {
+                if self.lenient && self.at(r).is_some_and(is_regular) {
+                    q = r + 1;
+                    continue;
+                }
                 break;
             };
             if half {
@@ -438,7 +522,12 @@ impl<'a> Parser<'a> {
                     items.push(object);
                     q = end;
                 }
-                Err(Stop::Back) => break,
+                Err(Stop::Back) => {
+                    let Some(end) = self.junk(q) else { break };
+                    self.value()?;
+                    items.push(Object::Null);
+                    q = self.space(end);
+                }
                 Err(stop) => return Err(stop),
             }
         }
@@ -457,16 +546,34 @@ impl<'a> Parser<'a> {
         loop {
             let (key, after_key) = match self.name(q) {
                 Ok(found) => found,
+                Err(Stop::Back) if self.lenient && !self.starts(q, b">>") => {
+                    q = match self.element(q, depth) {
+                        Ok((_, end)) => end,
+                        Err(Stop::Back) => match self.junk(q) {
+                            Some(end) => self.space(end),
+                            None => break,
+                        },
+                        Err(stop) => return Err(stop),
+                    };
+                    continue;
+                }
                 Err(Stop::Back) => break,
                 Err(stop) => return Err(stop),
             };
             self.value()?;
-            match self.element(self.space(after_key), depth) {
+            let after_key = self.space(after_key);
+            match self.element(after_key, depth) {
                 Ok((value, end)) => {
                     dict.set(key, value);
                     q = end;
                 }
-                Err(Stop::Back) => break,
+                Err(Stop::Back) => {
+                    let Some(end) = self.junk(after_key) else {
+                        break;
+                    };
+                    q = self.space(end);
+                    dict.set(key, Object::Null);
+                }
                 Err(stop) => return Err(stop),
             }
         }
@@ -474,6 +581,34 @@ impl<'a> Parser<'a> {
             return Err(Stop::Back);
         }
         Ok((dict, q + 2))
+    }
+
+    /// Where something ends that is at `p` and no object, if that may be
+    /// passed over: not what tells that the object around it was cut off.
+    fn junk(&self, p: usize) -> Option<usize> {
+        if !self.lenient {
+            return None;
+        }
+        match self.at(p) {
+            Some(b'{' | b'}') => return Some(p + 1),
+            // A number that viewers do not read either.
+            Some(b'+' | b'-' | b'.') => return None,
+            _ => {}
+        }
+        let word = self.buf.get(p..)?;
+        let length = word.iter().take_while(|&&c| is_regular(c)).count();
+        self.look(p + length);
+        let word = &word[..length];
+        let structure: [&[u8]; 6] = [
+            b"endobj",
+            b"endstream",
+            b"stream",
+            b"obj",
+            b"xref",
+            b"trailer",
+        ];
+        let is_junk = length > 0 && !structure.iter().any(|tag| word.starts_with(tag));
+        is_junk.then_some(p + length)
     }
 
     /// An object without the whitespace after it; `depth` is how many more
@@ -537,7 +672,13 @@ impl<'a> Parser<'a> {
         while matches!(self.at(q), Some(b' ' | b'\t')) {
             q += 1;
         }
-        let start = self.eol(q).ok_or(Stop::Back)?;
+        // Without a line end viewers disagree on where the data starts. It is
+        // not a dictionary, which is what `Back` leads to.
+        let start = self.eol(q).ok_or(if self.lenient {
+            Stop::Fatal
+        } else {
+            Stop::Back
+        })?;
         let declared = match dict.get(b"Length") {
             Ok(Object::Reference(id)) => length(*id, &mut self.budget),
             Ok(Object::Integer(n)) => Some(*n),
@@ -712,6 +853,10 @@ impl<'a> Parser<'a> {
             return Err(ParseError::IdMismatch);
         }
         let p = self.space(p + 3);
+        if self.lenient && self.starts(p, b"endobj") {
+            self.end = p;
+            return Ok((id, Object::Null));
+        }
         let parsed = match self.stream(p, length) {
             Err(Stop::Back) => self.direct(p, MAX_NESTING),
             stream => {
@@ -732,10 +877,15 @@ impl<'a> Parser<'a> {
     }
 
     /// The number and generation in the object header at `offset`, if there
-    /// is one with nothing but ASCII whitespace (no comment, no NUL) before
-    /// `obj`.
+    /// is one with nothing but ASCII whitespace (no comment, no NUL, unless
+    /// `lenient`) before `obj`.
     pub(crate) fn header(&mut self, offset: usize) -> Result<Option<ObjectId>, ParseError> {
         self.scan(offset, |parser| {
+            if parser.lenient {
+                let header = parser.object_id(parser.space(offset));
+                let header = header.filter(|&(_, p)| parser.starts(p, b"obj"));
+                return Ok(header.map(|(id, _)| id));
+            }
             let space = |mut p: usize| {
                 while parser.at(p).is_some_and(|c| c.is_ascii_whitespace()) {
                     p += 1;

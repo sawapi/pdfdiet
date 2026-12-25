@@ -12,7 +12,9 @@
 //! newest did, below the next older table, so that objects came out as they
 //! were before an update), and that the work is bounded per document: rows of all
 //! sections together, bytes inflated from cross-reference streams, and the
-//! parse budget for trailers and stream dictionaries. Rows are read
+//! parse budget for trailers and stream dictionaries. And with
+//! [`Parser::lenient`], an object that a section lists as deleted is not
+//! looked for in older ones. Rows are read
 //! straight from the data, so a wide `/W` allocates nothing.
 
 use std::collections::HashSet;
@@ -97,16 +99,16 @@ pub(crate) fn read(input: &[u8], parser: &mut Parser) -> Result<Sections, LoadEr
         if offset < 0 || offset as usize > buf.len() {
             return Err(LoadError::PrevStart);
         }
-        let (older, mut older_trailer) = section(buf, offset as usize, parser, &mut spend)?;
-        xref.merge(older);
+        let (mut older, mut older_trailer) = section(buf, offset as usize, parser, &mut spend)?;
         prev = hybrid(
             buf,
-            &mut xref,
+            &mut older,
             &mut older_trailer,
             &mut streams,
             parser,
             &mut spend,
         )?;
+        xref.merge(older);
     }
 
     if xref.max_id() == u32::MAX {
@@ -157,7 +159,7 @@ fn hybrid(
     let is_encrypted = !matches!(trailer.get(b"Encrypt"), Err(_) | Ok(Object::Null));
     let is_needed = prev.is_some() || is_encrypted;
     match listed {
-        Ok((listed, _)) => xref.merge(listed),
+        Ok((listed, _)) => xref.merge_hidden(listed),
         Err(error) if is_needed || matches!(error, LoadError::Budget(_)) => return Err(error),
         Err(_) => {}
     }
@@ -283,7 +285,7 @@ fn section(
         Err(_) => return Err(LoadError::Trailer),
     };
     match object {
-        Object::Stream(stream) => xref_stream(stream, spend),
+        Object::Stream(stream) => xref_stream(stream, parser.lenient, spend),
         _ => Err(LoadError::Xref),
     }
 }
@@ -326,11 +328,18 @@ fn table(
         let mut index = 0usize;
         while let Some((entry, end)) = table_entry(buf, p) {
             spend.row()?;
-            if let Some((offset, generation)) = entry {
-                xref.insert(
-                    first.wrapping_add(index) as u32,
-                    XrefEntry::Normal { offset, generation },
-                );
+            let number = first.wrapping_add(index) as u32;
+            match entry {
+                Row::Used(offset, generation) => {
+                    xref.insert(number, XrefEntry::Normal { offset, generation });
+                }
+                // The first row of a table is object 0, though some count from
+                // 1.
+                Row::Free(65535) if sections == 1 && index == 0 => {}
+                Row::Free(_) if parser.lenient => {
+                    xref.freed.insert(number);
+                }
+                Row::Free(_) | Row::Neither => {}
             }
             index += 1;
             p = end;
@@ -368,9 +377,17 @@ fn subsection_head(buf: &[u8], p: usize) -> Option<(usize, usize)> {
     Some((first, eol(buf, p)?))
 }
 
-/// `offset generation n|f` and its two-byte end, and where it ends. The
-/// entry is `None` when free or when the generation does not fit.
-fn table_entry(buf: &[u8], p: usize) -> Option<(Option<(u32, u16)>, usize)> {
+enum Row {
+    /// An offset and a generation.
+    Used(u32, u16),
+    /// The generation that the number may be used with next.
+    Free(u32),
+    /// A generation that does not fit.
+    Neither,
+}
+
+/// `offset generation n|f` and its two-byte end, and where it ends.
+fn table_entry(buf: &[u8], p: usize) -> Option<(Row, usize)> {
     let (offset, p) = unsigned::<u32>(buf, p)?;
     if buf.get(p) != Some(&b' ') {
         return None;
@@ -387,15 +404,19 @@ fn table_entry(buf: &[u8], p: usize) -> Option<(Option<(u32, u16)>, usize)> {
     if !matches!(buf.get(p + 2..p + 4)?, b" \r" | b" \n" | b"\r\n") {
         return None;
     }
-    let entry = in_use
-        .then(|| u16::try_from(generation).ok().map(|g| (offset, g)))
-        .flatten();
+    let entry = match u16::try_from(generation) {
+        _ if !in_use => Row::Free(generation),
+        Ok(generation) => Row::Used(offset, generation),
+        Err(_) => Row::Neither,
+    };
     Some((entry, p + 4))
 }
 
-/// The rows of a cross-reference stream, and its dictionary as a trailer.
+/// The rows of a cross-reference stream, those of deleted objects only
+/// `with_freed`, and its dictionary as a trailer.
 pub(crate) fn xref_stream(
     mut stream: Stream,
+    with_freed: bool,
     spend: &mut Spend,
 ) -> Result<(Xref, Dictionary), LoadError> {
     if stream.dict.has(b"Filter") {
@@ -450,6 +471,9 @@ pub(crate) fn xref_stream(
                 0 => {
                     field(widths[1])?;
                     field(widths[2])?;
+                    if with_freed {
+                        xref.freed.insert(id);
+                    }
                 }
                 1 => {
                     let offset = field(widths[1])?;
