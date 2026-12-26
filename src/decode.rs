@@ -3,7 +3,7 @@
 //! is then left alone.
 
 use crate::model::{Dictionary, Document, Object, ObjectId, Stream};
-use image::DynamicImage;
+use crate::pixels::Pixels;
 
 use crate::limits::{MAX_INFLATE, inflate};
 use crate::{dict_int, filter_names, resolve};
@@ -92,8 +92,8 @@ pub(crate) fn jpeg_limits() -> smallpeg::Limits {
     smallpeg::Limits::default().max_pixels(MAX_PIXELS)
 }
 
-/// Decode into a DynamicImage; `Err` carries the reason it was left alone.
-pub(crate) fn decode_image(doc: &Document, id: ObjectId) -> Result<DynamicImage, &'static str> {
+/// Decode an image; `Err` carries the reason it was left alone.
+pub(crate) fn decode_image(doc: &Document, id: ObjectId) -> Result<Pixels, &'static str> {
     // Premultiplied alpha (/Matte) ties the image's samples, component count
     // and dimensions to its soft mask's, so such images are only ever
     // processed as a pair (recompress_matte_pairs); see matte_bound.
@@ -107,7 +107,7 @@ pub(crate) fn decode_image(doc: &Document, id: ObjectId) -> Result<DynamicImage,
 
 /// decode_image without the /Matte refusal, for callers that keep a
 /// premultiplied pair consistent themselves.
-pub(crate) fn decode_samples(doc: &Document, id: ObjectId) -> Result<DynamicImage, &'static str> {
+pub(crate) fn decode_samples(doc: &Document, id: ObjectId) -> Result<Pixels, &'static str> {
     let Ok(Object::Stream(stream)) = doc.get_object(id) else {
         return Err("not a stream");
     };
@@ -174,10 +174,10 @@ pub(crate) fn decode_samples(doc: &Document, id: ObjectId) -> Result<DynamicImag
             // The JPEG's own component layout must agree with the PDF color
             // space; anything else (CMYK data under an RGB ICC profile, 16-bit,
             // alpha) would need a conversion we cannot do faithfully.
-            match (&img, components) {
-                (DynamicImage::ImageRgb8(_), 3) | (DynamicImage::ImageLuma8(_), 1) => Ok(img),
-                _ => Err("JPEG components do not match color space"),
-            }
+            let channels = img.color().channel_count();
+            Pixels::new(img.width(), img.height(), channels, img.into_bytes())
+                .filter(|img| img.channels == components)
+                .ok_or("JPEG components do not match color space")
         }
         ["FlateDecode"] | [] if indexed_palette(doc, dict)?.is_some() => {
             let (components, palette, _) = indexed_palette(doc, dict)?.unwrap();
@@ -219,15 +219,7 @@ pub(crate) fn decode_samples(doc: &Document, id: ObjectId) -> Result<DynamicImag
             if data.len() as u64 != w as u64 * h as u64 * components as u64 {
                 return Err("sample data length mismatch");
             }
-            match components {
-                3 => image::RgbImage::from_raw(w, h, data)
-                    .map(DynamicImage::ImageRgb8)
-                    .ok_or("sample data length mismatch"),
-                1 => image::GrayImage::from_raw(w, h, data)
-                    .map(DynamicImage::ImageLuma8)
-                    .ok_or("sample data length mismatch"),
-                _ => Err("unsupported component count"),
-            }
+            Pixels::new(w, h, components, data).ok_or("unsupported component count")
         }
         _ => Err("unsupported filter chain"),
     }
@@ -285,14 +277,9 @@ fn expand_indexed(
     bpc: i64,
     components: u8,
     palette: &[u8],
-) -> Result<DynamicImage, &'static str> {
+) -> Result<Pixels, &'static str> {
     let out = expand_indices(data, w, h, bpc, components, palette)?;
-    match components {
-        3 => image::RgbImage::from_raw(w, h, out).map(DynamicImage::ImageRgb8),
-        1 => image::GrayImage::from_raw(w, h, out).map(DynamicImage::ImageLuma8),
-        _ => None,
-    }
-    .ok_or("sample data length mismatch")
+    Pixels::new(w, h, components, out).ok_or("sample data length mismatch")
 }
 
 /// Expand packed palette indices (1, 2, 4 or 8 bits, rows padded to a byte)
@@ -622,12 +609,11 @@ pub(crate) mod tests {
             )
         };
         let (doc, id) = make(parms(3, w as i64));
-        let DynamicImage::ImageRgb8(img) = decode_image(&doc, id).unwrap() else {
-            panic!()
-        };
+        let img = decode_image(&doc, id).unwrap();
+        assert_eq!(img.channels, 3);
         for x in 0..w as u32 {
             let i = x as u8;
-            assert_eq!(img.get_pixel(x, 3).0, [10 + i, 20 + i, 30 + i]);
+            assert_eq!(img.rgb(x, 3), [10 + i, 20 + i, 30 + i]);
         }
         // Colors or Columns that disagree with the image: refused.
         let (doc, id) = make(parms(1, 3 * w as i64));
@@ -721,13 +707,12 @@ pub(crate) mod tests {
             // 4 px per row = 2 bytes per row, 4 rows.
             &[0x01, 0x23, 0x01, 0x23, 0x01, 0x23, 0x01, 0x29],
         );
-        let DynamicImage::ImageRgb8(img) = decode_image(&doc, id).unwrap() else {
-            panic!()
-        };
-        assert_eq!(img.get_pixel(0, 0).0, [0, 0, 0]);
-        assert_eq!(img.get_pixel(1, 0).0, [255, 0, 0]);
-        assert_eq!(img.get_pixel(3, 0).0, [0, 0, 255]);
-        assert_eq!(img.get_pixel(3, 3).0, [0, 0, 255]);
+        let img = decode_image(&doc, id).unwrap();
+        assert_eq!(img.channels, 3);
+        assert_eq!(img.rgb(0, 0), [0, 0, 0]);
+        assert_eq!(img.rgb(1, 0), [255, 0, 0]);
+        assert_eq!(img.rgb(3, 0), [0, 0, 255]);
+        assert_eq!(img.rgb(3, 3), [0, 0, 255]);
         // A wrong length is refused, not guessed at.
         let (doc, id) = doc_with_image(
             |d| {

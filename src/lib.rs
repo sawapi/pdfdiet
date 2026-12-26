@@ -36,7 +36,6 @@
     clippy::too_many_arguments
 )]
 
-use image::DynamicImage;
 use model::{Dictionary, Document, Object, ObjectId, Stream, XrefEntry};
 
 mod ccitt;
@@ -58,6 +57,7 @@ mod limits;
 mod load;
 mod model;
 mod parallel;
+mod pixels;
 mod profile;
 mod recompress;
 mod subset;
@@ -722,11 +722,11 @@ fn process_image(
     // disable chroma subsampling, which visibly bleeds there.
     let mut sharp_chroma = false;
     let mut mode = "";
-    if let DynamicImage::ImageRgb8(ref rgb) = img {
-        match classify_chroma(rgb) {
+    if !img.is_gray() {
+        match classify_chroma(&img) {
             ChromaClass::Gray if !grays_are_plain(doc, info.id, defaults_are_plain) => {}
             ChromaClass::Gray => {
-                img = DynamicImage::ImageLuma8(image::imageops::grayscale(&img));
+                img = img.to_gray();
                 mode = " [gray]";
             }
             ChromaClass::SharpColor => {
@@ -737,8 +737,8 @@ fn process_image(
         }
     }
 
-    let gray = matches!(img, DynamicImage::ImageLuma8(_));
-    let decoded_components: u8 = if gray { 1 } else { 3 };
+    let gray = img.is_gray();
+    let decoded_components = img.channels;
     // If pixel components are preserved, the original ColorSpace (ICC included) can be kept.
     let keep_colorspace = info.components == Some(decoded_components);
     // An expanded Indexed image takes its palette's base color space
@@ -808,8 +808,8 @@ fn process_image(
         return out;
     };
     let dict = &mut stream.dict;
-    dict.set("Width", img.width() as i64);
-    dict.set("Height", img.height() as i64);
+    dict.set("Width", img.width as i64);
+    dict.set("Height", img.height as i64);
     dict.set("BitsPerComponent", 8i64);
     if let Some(cs) = new_colorspace {
         dict.set("ColorSpace", cs);
@@ -833,7 +833,7 @@ fn process_image(
         info.stream_len,
         jpeg.len(),
         if resized {
-            format!(" (downsampled to {}x{})", img.width(), img.height())
+            format!(" (downsampled to {}x{})", img.width, img.height)
         } else {
             String::new()
         },

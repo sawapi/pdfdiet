@@ -2,7 +2,7 @@
 //! and the encoder settings for re-encoded images.
 
 use crate::model::{Dictionary, Document, Object, Stream};
-use image::DynamicImage;
+use crate::pixels::Pixels;
 
 use crate::decode::{
     MAX_PIXELS, decode_is_default, decode_parms_understood, expand_indices, indexed_palette,
@@ -396,8 +396,8 @@ pub(crate) enum ChromaClass {
     SharpColor,
 }
 
-pub(crate) fn classify_chroma(rgb: &image::RgbImage) -> ChromaClass {
-    let (w, h) = rgb.dimensions();
+pub(crate) fn classify_chroma(rgb: &Pixels) -> ChromaClass {
+    let (w, h) = (rgb.width, rgb.height);
     let total = (w as u64) * (h as u64);
     let mut colored = 0u64;
     let mut edge_acc = 0u64;
@@ -405,7 +405,7 @@ pub(crate) fn classify_chroma(rgb: &image::RgbImage) -> ChromaClass {
     for y in 0..h {
         let mut prev: Option<(i32, i32)> = None;
         for x in 0..w {
-            let p = rgb.get_pixel(x, y).0;
+            let p = rgb.rgb(x, y);
             let (r, g, b) = (p[0] as i32, p[1] as i32, p[2] as i32);
             let spread = r.max(g).max(b) - r.min(g).min(b);
             if spread > 12 {
@@ -446,7 +446,7 @@ enum Seen {
 /// directions and disappears in them, a mark or a tint does not. In gray
 /// images the average of a block is off by 6 at most, in one with a thin line
 /// of a pen or a seal by 60 and more.
-fn color_seen(rgb: &image::RgbImage) -> Seen {
+fn color_seen(rgb: &Pixels) -> Seen {
     const SIDE: u32 = 8;
     const MARK: f64 = 12.0;
     // The eye tells smaller differences apart on a large area.
@@ -455,7 +455,7 @@ fn color_seen(rgb: &image::RgbImage) -> Seen {
         // Against green.
         (red.max(blue).max(0) - red.min(blue).min(0)) as f64 / count as f64
     };
-    let (w, h) = rgb.dimensions();
+    let (w, h) = (rgb.width, rgb.height);
     let (mut red, mut blue) = (0i64, 0i64);
     for top in (0..h).step_by(SIDE as usize) {
         for left in (0..w).step_by(SIDE as usize) {
@@ -467,7 +467,7 @@ fn color_seen(rgb: &image::RgbImage) -> Seen {
             let (mut block_red, mut block_blue, mut count) = (0i64, 0i64, 0i64);
             for y in y..(y + SIDE).min(h) {
                 for x in x..(x + SIDE).min(w) {
-                    let [r, g, b] = rgb.get_pixel(x, y).0.map(i64::from);
+                    let [r, g, b] = rgb.rgb(x, y).map(i64::from);
                     block_red += r - g;
                     block_blue += b - g;
                     count += 1;
@@ -495,33 +495,23 @@ fn color_seen(rgb: &image::RgbImage) -> Seen {
 /// configuration the encoder-swap acceptance tests were run under).
 /// Smooth color images get 4:2:0 chroma subsampling (like every camera);
 /// images with sharp chroma edges keep full chroma resolution.
-pub(crate) fn encode_jpeg(img: &DynamicImage, quality: u8, sharp_chroma: bool) -> Option<Vec<u8>> {
-    if img.width() > u16::MAX as u32 || img.height() > u16::MAX as u32 {
+pub(crate) fn encode_jpeg(img: &Pixels, quality: u8, sharp_chroma: bool) -> Option<Vec<u8>> {
+    if img.width > u16::MAX as u32 || img.height > u16::MAX as u32 {
         return None;
     }
     let enc = smallpeg::Encoder::new(quality)
         .progressive(false)
         .quant_preset(smallpeg::QuantPreset::AnnexK);
-    let jpeg = match img {
-        DynamicImage::ImageLuma8(g) => enc.encode_gray(g.as_raw(), img.width(), img.height()),
-        _ => {
-            let sampling = if sharp_chroma {
-                smallpeg::Sampling::S444
-            } else {
-                smallpeg::Sampling::S420
-            };
-            // Borrow RGB samples directly; only other layouts are converted.
-            let converted;
-            let raw = match img {
-                DynamicImage::ImageRgb8(rgb) => rgb.as_raw(),
-                _ => {
-                    converted = img.to_rgb8();
-                    converted.as_raw()
-                }
-            };
-            enc.sampling(sampling)
-                .encode_rgb(raw, img.width(), img.height())
-        }
+    let jpeg = if img.is_gray() {
+        enc.encode_gray(&img.samples, img.width, img.height)
+    } else {
+        let sampling = if sharp_chroma {
+            smallpeg::Sampling::S444
+        } else {
+            smallpeg::Sampling::S420
+        };
+        enc.sampling(sampling)
+            .encode_rgb(&img.samples, img.width, img.height)
     };
     huffman_symbols_baseline(&jpeg).then_some(jpeg)
 }
@@ -585,6 +575,12 @@ mod tests {
 
     use crate::decode::tests::doc_with_image;
 
+    fn from_fn(w: u32, h: u32, mut pixel: impl FnMut(u32, u32) -> [u8; 3]) -> Pixels {
+        let all = (0..h).flat_map(|y| (0..w).map(move |x| (x, y)));
+        let samples = all.flat_map(|(x, y)| pixel(x, y)).collect();
+        Pixels::new(w, h, 3, samples).unwrap()
+    }
+
     #[test]
     fn small_marks_and_tints_are_color() {
         // A scan: paper with noise of all colors, and lines of black text.
@@ -595,7 +591,7 @@ mod tests {
                     state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
                     (state >> 16) as i32 % (2 * grain + 1) - grain
                 };
-                let image = image::RgbImage::from_fn(w, h, |x, y| {
+                let image = from_fn(w, h, |x, y| {
                     let base = if mark(x, y) {
                         [200, 40, 40]
                     } else if y % 20 < 8 && x % 6 < 3 {
@@ -603,7 +599,7 @@ mod tests {
                     } else {
                         paper
                     };
-                    image::Rgb(base.map(|value| (value + noise()).clamp(0, 255) as u8))
+                    base.map(|value| (value + noise()).clamp(0, 255) as u8)
                 });
                 match classify_chroma(&image) {
                     ChromaClass::Gray => "gray",
@@ -625,8 +621,8 @@ mod tests {
         assert_eq!(page(1003, 805, paper, 4, &line), "sharp");
         // Next to nothing at the edges, where only one line is left for a block.
         for (w, h) in [(1001, 8), (8, 1001)] {
-            let image = image::RgbImage::from_fn(w, h, |x, y| {
-                image::Rgb([if x.max(y) == 1000 { 214 } else { 200 }, 200, 200])
+            let image = from_fn(w, h, |x, y| {
+                [if x.max(y) == 1000 { 214 } else { 200 }, 200, 200]
             });
             assert!(matches!(color_seen(&image), Seen::Nothing));
         }
