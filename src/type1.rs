@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::model::{Dictionary, Document, Object, ObjectId};
+use crate::model::{Dictionary, Document, Object, ObjectId, each_dict};
 
 use crate::{MAX_INFLATE, dict_int, filter_names, inflate};
 
@@ -1199,7 +1199,7 @@ const MAX_CODES: usize = 255;
 /// The first standard strings of CFF, from SID 1 on: the glyph names of
 /// StandardEncoding, in its order.
 #[rustfmt::skip]
-const STANDARD_NAMES: [&str; 149] = [
+pub(crate) const STANDARD_NAMES: [&str; 149] = [
     "space", "exclam", "quotedbl", "numbersign", "dollar", "percent", "ampersand", "quoteright",
     "parenleft", "parenright", "asterisk", "plus", "comma", "hyphen", "period", "slash",
     "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
@@ -1585,19 +1585,6 @@ pub(crate) fn convert_type1_fonts(doc: &mut Document, log: &mut Vec<String>) -> 
         }
     }
     (converted, saved)
-}
-
-/// Call `f` for every dictionary in `obj`, itself included. (Objects nest no
-/// deeper than the loader reads them.)
-fn each_dict(obj: &Object, f: &mut impl FnMut(&Dictionary)) {
-    let dict = match obj {
-        Object::Array(a) => return a.iter().for_each(|o| each_dict(o, f)),
-        Object::Dictionary(d) => d,
-        Object::Stream(s) => &s.dict,
-        _ => return,
-    };
-    f(dict);
-    dict.iter().for_each(|(_, o)| each_dict(o, f));
 }
 
 /// Call `f` for every reference in `obj`.

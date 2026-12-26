@@ -19,10 +19,12 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::model::{Dictionary, Document, Object, ObjectId, Stream};
+use crate::model::{Dictionary, Document, Object, ObjectId, Stream, each_dict};
 
 use crate::content::Operation;
-use crate::{MAX_INFLATE, Walk, dict_int, filter_names, inflate, resolve, resolve_dict};
+use crate::{
+    MAX_INFLATE, Walk, dict_int, filter_names, glyphnames, inflate, resolve, resolve_dict,
+};
 
 /// Character bytes shown per font dictionary, as raw PDF string bytes
 /// (interpretation into codes depends on the font's class).
@@ -30,7 +32,62 @@ pub(crate) struct FontUsage {
     pub(crate) strings: HashMap<ObjectId, HashSet<Vec<u8>>>,
     /// Fonts whose usage could not be fully interpreted — never subset these.
     pub(crate) tainted: HashSet<ObjectId>,
+    /// Streams, Type 3 fonts, pages, resources and graphics states the walk
+    /// was at, by where they are in memory (the document does not change).
+    walked: HashSet<*const Dictionary>,
 }
+
+/// Where a content stream finds its resources.
+struct Resources<'a> {
+    own: Option<&'a Dictionary>,
+    /// Those of what it is drawn in, from the inside out.
+    outer: Vec<&'a Dictionary>,
+}
+
+impl<'a> Resources<'a> {
+    /// Those of a stream or font that is used where `self` counts.
+    fn within(&self, doc: &'a Document, dict: &'a Dictionary, usage: &mut FontUsage) -> Self {
+        let own = dict.get(b"Resources").and_then(|o| resolve_dict(doc, o));
+        let own = own.ok();
+        usage.walked.extend(own.map(|d| d as *const _));
+        let outer = self.own.iter().chain(&self.outer).copied().collect();
+        Resources { own, outer }
+    }
+
+    fn of_page(doc: &'a Document, page: ObjectId, usage: &mut FontUsage) -> Self {
+        let mut all = doc.page_resources(page).into_iter();
+        let own = all.next();
+        let outer: Vec<_> = all.collect();
+        usage
+            .walked
+            .extend(own.iter().chain(&outer).map(|&d| d as *const _));
+        Resources { own, outer }
+    }
+
+    /// What `name` may stand for. If the stream has it itself, that is it.
+    /// Otherwise viewers differ in whose resources they look at, the page's or
+    /// those of what is between, so all that have it count.
+    fn find(&self, doc: &'a Document, category: &[u8], name: &[u8]) -> Vec<&'a Object> {
+        let get = |res: &&'a Dictionary| {
+            let entries = res.get(category).and_then(|o| resolve_dict(doc, o));
+            entries.and_then(|d| d.get(name)).ok()
+        };
+        if let Some(found) = self.own.as_ref().and_then(get) {
+            return vec![found];
+        }
+        let mut found: Vec<&Object> = Vec::new();
+        for object in self.outer.iter().filter_map(get) {
+            if !found.contains(&object) {
+                found.push(object);
+            }
+        }
+        found
+    }
+}
+
+/// The font text is shown in: one, or more if viewers may differ. Empty if
+/// none is set.
+type Current = std::rc::Rc<[ObjectId]>;
 
 /// Content streams are parsed to the last byte: viewers skip a token they
 /// cannot read and keep drawing, so glyphs may be shown after it. Anything
@@ -45,6 +102,7 @@ pub(crate) fn collect_font_usage(doc: &Document) -> Option<FontUsage> {
     let mut usage = FontUsage {
         strings: HashMap::new(),
         tainted: HashSet::new(),
+        walked: HashSet::new(),
     };
     // Interactive forms can synthesize new appearance streams from /DA
     // default-appearance strings at fill time; way outside our model. A
@@ -79,13 +137,7 @@ pub(crate) fn collect_font_usage(doc: &Document) -> Option<FontUsage> {
         return None;
     }
     for page_id in pages.ids {
-        let res_stack = doc.page_resources(page_id);
-        // Strict, bounded fetch: any unreadable or oversized stream disables
-        // subsetting (a page without /Contents shows no text).
-        let data = budget.page_content(doc, page_id)?;
-        budget.page();
-        let (content, _) = budget.parse(&data)?;
-        walk_ops(doc, &content, &res_stack, None, &mut usage, 0, &mut budget)?;
+        walk_page(doc, page_id, &mut usage, &mut budget)?;
 
         // Annotation appearance streams.
         let page = doc.get_dictionary(page_id).ok()?;
@@ -113,7 +165,7 @@ pub(crate) fn collect_font_usage(doc: &Document) -> Option<FontUsage> {
                     other => vec![other],
                 };
                 for s in streams {
-                    walk_form(doc, s, &[], None, &mut usage, 0, &mut budget)?;
+                    walk_form(doc, s, &NOWHERE, &no_font(), &mut usage, 0, &mut budget)?;
                     if regenerable {
                         let Object::Stream(st) = resolve(doc, s).ok()? else {
                             return None;
@@ -126,7 +178,94 @@ pub(crate) fn collect_font_usage(doc: &Document) -> Option<FontUsage> {
             }
         }
     }
+    walk_the_rest(doc, &mut usage, &mut budget)?;
     Some(usage)
+}
+
+fn walk_page(
+    doc: &Document,
+    page: ObjectId,
+    usage: &mut FontUsage,
+    budget: &mut Walk,
+) -> Option<()> {
+    usage.walked.insert(doc.get_dictionary(page).ok()?);
+    let resources = Resources::of_page(doc, page, usage);
+    // Strict, bounded fetch: any unreadable or oversized stream disables
+    // subsetting (a page without /Contents shows no text).
+    let data = budget.page_content(doc, page)?;
+    budget.page();
+    let (content, _) = budget.parse(&data)?;
+    walk_ops(doc, &content, &resources, &no_font(), usage, 0, budget)
+}
+
+/// Walk what no page draws, but something else may bring to light: templates
+/// of pages, what a redaction leaves in its place, alternatives. Fonts in
+/// resources that no content uses are kept whole, as whoever has them may
+/// still show text with them.
+fn walk_the_rest(doc: &Document, usage: &mut FontUsage, budget: &mut Walk) -> Option<()> {
+    // Streams with resources of their own first: they may draw the others,
+    // which cannot be understood without them.
+    for alone in [true, false] {
+        for (&id, object) in &doc.objects {
+            match object {
+                Object::Stream(stream) => {
+                    let dict = &stream.dict;
+                    let draws = dict.has_subtype(b"Form")
+                        || dict_int(dict, b"PatternType") == Some(1)
+                        || !dict.has(b"Subtype") && dict.has(b"BBox");
+                    if draws
+                        && dict.has(b"Resources") == alone
+                        && !usage.walked.contains(&(dict as *const _))
+                    {
+                        walk_form(doc, object, &NOWHERE, &no_font(), usage, 0, budget)?;
+                    }
+                }
+                Object::Dictionary(dict) if !usage.walked.contains(&(dict as *const _)) => {
+                    if dict.has(b"CharProcs") && dict.has(b"Resources") == alone {
+                        walk_type3(doc, id, &NOWHERE, usage, 0, budget)?;
+                    } else if alone
+                        && dict.has(b"Contents")
+                        && (dict.has_type(b"Page") || dict.has_type(b"Template"))
+                    {
+                        walk_page(doc, id, usage, budget)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Many resources may refer to the same long list of fonts.
+    let mut seen: HashSet<*const Object> = HashSet::new();
+    for object in doc.objects.values() {
+        each_dict(object, &mut |dict| {
+            if usage.walked.contains(&(dict as *const _)) {
+                return;
+            }
+            let fonts = dict.get(b"Font").and_then(|o| resolve(doc, o));
+            if !fonts.as_ref().is_ok_and(|fonts| seen.insert(*fonts)) {
+                return;
+            }
+            match fonts {
+                Ok(Object::Dictionary(fonts)) => usage
+                    .tainted
+                    .extend(fonts.iter().filter_map(|(_, f)| target(doc, f))),
+                // A graphics state: [font size].
+                Ok(Object::Array(font)) => usage
+                    .tainted
+                    .extend(font.iter().filter_map(|f| target(doc, f))),
+                _ => {}
+            }
+        });
+    }
+    Some(())
+}
+
+const NOWHERE: Resources<'static> = Resources {
+    own: None,
+    outer: Vec::new(),
+};
+fn no_font() -> Current {
+    Current::from([])
 }
 
 /// Mark every font in a resource dictionary's /Font as tainted (never
@@ -139,7 +278,7 @@ fn taint_resource_fonts(doc: &Document, res: &Dictionary, usage: &mut FontUsage)
         let Object::Reference(fid) = font else {
             return None;
         };
-        usage.tainted.insert(*fid);
+        usage.tainted.insert(doc.follow(*fid).ok()?);
     }
     Some(())
 }
@@ -148,8 +287,8 @@ fn taint_resource_fonts(doc: &Document, res: &Dictionary, usage: &mut FontUsage)
 fn walk_form<'a>(
     doc: &'a Document,
     obj: &'a Object,
-    outer_res: &[&'a Dictionary],
-    cur_font: Option<ObjectId>,
+    around: &Resources<'a>,
+    cur_font: &Current,
     usage: &mut FontUsage,
     depth: u8,
     budget: &mut Walk,
@@ -161,20 +300,13 @@ fn walk_form<'a>(
     let Object::Stream(stream) = resolve(doc, obj).ok()? else {
         return None;
     };
-    let mut res_stack: Vec<&Dictionary> = Vec::new();
-    if let Ok(rd) = stream
-        .dict
-        .get(b"Resources")
-        .and_then(|o| resolve_dict(doc, o))
-    {
-        res_stack.push(rd);
-    }
-    res_stack.extend_from_slice(outer_res);
+    usage.walked.insert(&stream.dict);
+    let resources = around.within(doc, &stream.dict, usage);
     let (content, opened) = budget.parse_stream(stream)?;
     walk_ops(
         doc,
         &content,
-        &res_stack,
+        &resources,
         cur_font,
         usage,
         depth + 1,
@@ -184,28 +316,11 @@ fn walk_form<'a>(
     Some(())
 }
 
-fn lookup_resource<'a>(
-    doc: &'a Document,
-    res_stack: &[&'a Dictionary],
-    category: &[u8],
-    name: &[u8],
-) -> Option<&'a Object> {
-    for res in res_stack {
-        if let Ok(dict) = res.get(category).and_then(|o| resolve_dict(doc, o))
-            && let Ok(obj) = dict.get(name)
-        {
-            return Some(obj);
-        }
-    }
-    None
-}
-
-#[allow(clippy::too_many_arguments)]
 fn walk_ops<'a>(
     doc: &'a Document,
     ops: &[Operation],
-    res_stack: &[&'a Dictionary],
-    start_font: Option<ObjectId>,
+    resources: &Resources<'a>,
+    start_font: &Current,
     usage: &mut FontUsage,
     depth: u8,
     budget: &mut Walk,
@@ -213,11 +328,11 @@ fn walk_ops<'a>(
     if depth > 12 {
         return None;
     }
-    let mut cur_font = start_font;
-    let mut gs_stack: Vec<Option<ObjectId>> = Vec::new();
+    let mut cur_font = start_font.clone();
+    let mut gs_stack: Vec<Current> = Vec::new();
     for op in ops {
         match op.operator {
-            "q" => gs_stack.push(cur_font),
+            "q" => gs_stack.push(cur_font.clone()),
             "Q" => {
                 if let Some(f) = gs_stack.pop() {
                     cur_font = f;
@@ -227,52 +342,45 @@ fn walk_ops<'a>(
                 let Some(Object::Name(name)) = op.operands.first() else {
                     return None;
                 };
-                let font = lookup_resource(doc, res_stack, b"Font", name)?;
-                let Object::Reference(fid) = font else {
-                    return None; // inline font dicts: unmodelled
-                };
-                cur_font = Some(*fid);
-                usage.strings.entry(*fid).or_default();
-                // Type 3 glyph procedures can draw with other fonts.
-                walk_type3(doc, *fid, res_stack, usage, depth, budget)?;
+                let fonts = resources.find(doc, b"Font", name);
+                cur_font = set_font(doc, &fonts, resources, usage, depth, budget)?;
             }
             "gs" => {
                 let Some(Object::Name(name)) = op.operands.first() else {
                     return None;
                 };
-                let Some(egs) = lookup_resource(doc, res_stack, b"ExtGState", name) else {
-                    continue;
-                };
-                let egs = resolve_dict(doc, egs).ok()?;
-                if let Ok(font_entry) = egs.get(b"Font").and_then(|o| resolve(doc, o)) {
-                    let Object::Array(a) = font_entry else {
-                        return None;
-                    };
-                    let Some(Object::Reference(fid)) = a.first() else {
-                        return None;
-                    };
-                    cur_font = Some(*fid);
-                    usage.strings.entry(*fid).or_default();
-                    walk_type3(doc, *fid, res_stack, usage, depth, budget)?;
+                let mut fonts: Vec<&Object> = Vec::new();
+                let states = resources.find(doc, b"ExtGState", name);
+                for &egs in &states {
+                    let egs = resolve_dict(doc, egs).ok()?;
+                    usage.walked.insert(egs);
+                    if let Ok(font_entry) = egs.get(b"Font").and_then(|o| resolve(doc, o)) {
+                        let Object::Array(a) = font_entry else {
+                            return None;
+                        };
+                        fonts.push(a.first()?);
+                    }
+                    if let Ok(smask) = egs.get(b"SMask").and_then(|o| resolve(doc, o))
+                        && let Object::Dictionary(sm) = smask
+                        && let Ok(g) = sm.get(b"G")
+                    {
+                        walk_form(doc, g, resources, &cur_font, usage, depth, budget)?;
+                    }
                 }
-                if let Ok(smask) = egs.get(b"SMask").and_then(|o| resolve(doc, o))
-                    && let Object::Dictionary(sm) = smask
-                    && let Ok(g) = sm.get(b"G")
-                {
-                    walk_form(doc, g, res_stack, cur_font, usage, depth, budget)?;
+                if !fonts.is_empty() {
+                    let new = set_font(doc, &fonts, resources, usage, depth, budget)?;
+                    // Not every state it may be sets one.
+                    cur_font = match fonts.len() == states.len() {
+                        true => new,
+                        false => cur_font.iter().chain(new.iter()).copied().collect(),
+                    };
                 }
             }
-            "Tj" | "'" => {
+            "Tj" | "'" | "\"" => {
                 let Some(Object::String(bytes, _)) = op.operands.last() else {
                     return None;
                 };
-                record_string(usage, cur_font?, bytes);
-            }
-            "\"" => {
-                let Some(Object::String(bytes, _)) = op.operands.last() else {
-                    return None;
-                };
-                record_string(usage, cur_font?, bytes);
+                record_string(usage, &cur_font, bytes)?;
             }
             "TJ" => {
                 let Some(Object::Array(items)) = op.operands.first() else {
@@ -280,7 +388,7 @@ fn walk_ops<'a>(
                 };
                 for item in items {
                     if let Object::String(bytes, _) = item {
-                        record_string(usage, cur_font?, bytes);
+                        record_string(usage, &cur_font, bytes)?;
                     }
                 }
             }
@@ -288,24 +396,26 @@ fn walk_ops<'a>(
                 let Some(Object::Name(name)) = op.operands.first() else {
                     return None;
                 };
-                let xobj = lookup_resource(doc, res_stack, b"XObject", name)?;
-                let Object::Stream(s) = resolve(doc, xobj).ok()? else {
+                let found = resources.find(doc, b"XObject", name);
+                if found.is_empty() {
                     return None;
-                };
-                if matches!(s.dict.get(b"Subtype"), Ok(Object::Name(st)) if st == b"Form") {
-                    walk_form(doc, xobj, res_stack, cur_font, usage, depth, budget)?;
+                }
+                for xobj in found {
+                    let Object::Stream(s) = resolve(doc, xobj).ok()? else {
+                        return None;
+                    };
+                    if !s.dict.has_subtype(b"Image") {
+                        walk_form(doc, xobj, resources, &cur_font, usage, depth, budget)?;
+                    }
                 }
             }
             "scn" | "SCN" => {
                 // Tiling pattern content streams can draw text of their own.
-                if let Some(Object::Name(name)) = op.operands.last()
-                    && let Some(pat) = lookup_resource(doc, res_stack, b"Pattern", name)
-                {
-                    let pat_obj = resolve(doc, pat).ok()?;
-                    if let Object::Stream(ps) = pat_obj
-                        && dict_int(&ps.dict, b"PatternType") == Some(1)
-                    {
-                        walk_form(doc, pat, res_stack, None, usage, depth, budget)?;
+                if let Some(Object::Name(name)) = op.operands.last() {
+                    for pat in resources.find(doc, b"Pattern", name) {
+                        if let Object::Stream(_) = resolve(doc, pat).ok()? {
+                            walk_form(doc, pat, resources, &no_font(), usage, depth, budget)?;
+                        }
                     }
                 }
             }
@@ -316,26 +426,46 @@ fn walk_ops<'a>(
     Some(())
 }
 
+/// Take note of `fonts` (None if there is none, or one that is not modelled).
+fn set_font<'a>(
+    doc: &'a Document,
+    fonts: &[&'a Object],
+    resources: &Resources<'a>,
+    usage: &mut FontUsage,
+    depth: u8,
+    budget: &mut Walk,
+) -> Option<Current> {
+    let mut ids = Vec::new();
+    for font in fonts {
+        let Object::Reference(fid) = font else {
+            return None; // inline font dicts: unmodelled
+        };
+        let fid = doc.follow(*fid).ok()?;
+        ids.push(fid);
+        usage.strings.entry(fid).or_default();
+        // Type 3 glyph procedures can draw with other fonts.
+        walk_type3(doc, fid, resources, usage, depth, budget)?;
+    }
+    (!ids.is_empty()).then(|| ids.into())
+}
+
 /// If `fid` is a Type 3 font, walk all its glyph procedures (they are content
 /// streams and may use other fonts) and taint the font itself.
 fn walk_type3<'a>(
     doc: &'a Document,
     fid: ObjectId,
-    outer_res: &[&'a Dictionary],
+    around: &Resources<'a>,
     usage: &mut FontUsage,
     depth: u8,
     budget: &mut Walk,
 ) -> Option<()> {
     let font = doc.get_dictionary(fid).ok()?;
-    if !matches!(font.get(b"Subtype"), Ok(Object::Name(n)) if n == b"Type3") {
+    if !font.has_subtype(b"Type3") && !font.has(b"CharProcs") {
         return Some(());
     }
+    usage.walked.insert(font);
     usage.tainted.insert(fid);
-    let mut res_stack: Vec<&Dictionary> = Vec::new();
-    if let Ok(rd) = font.get(b"Resources").and_then(|o| resolve_dict(doc, o)) {
-        res_stack.push(rd);
-    }
-    res_stack.extend_from_slice(outer_res);
+    let resources = around.within(doc, font, usage);
     let procs = font
         .get(b"CharProcs")
         .and_then(|o| resolve_dict(doc, o))
@@ -349,141 +479,93 @@ fn walk_type3<'a>(
         }
         budget.forms -= 1;
         let (content, opened) = budget.parse_stream(s)?;
-        walk_ops(doc, &content, &res_stack, None, usage, depth + 1, budget)?;
+        walk_ops(
+            doc,
+            &content,
+            &resources,
+            &no_font(),
+            usage,
+            depth + 1,
+            budget,
+        )?;
         budget.close(opened);
     }
     Some(())
 }
 
-fn record_string(usage: &mut FontUsage, font: ObjectId, bytes: &[u8]) {
-    usage
-        .strings
-        .entry(font)
-        .or_default()
-        .insert(bytes.to_vec());
+fn record_string(usage: &mut FontUsage, fonts: &Current, bytes: &[u8]) -> Option<()> {
+    for &font in fonts.iter() {
+        let shown = usage.strings.entry(font).or_default();
+        if !shown.contains(bytes) {
+            shown.insert(bytes.to_vec());
+        }
+    }
+    (!fonts.is_empty()).then_some(())
+}
+
+/// Whether `dict` is a font. Viewers do not need it to say so.
+pub(crate) fn is_font(dict: &Dictionary) -> bool {
+    dict.has_type(b"Font") || dict.has(b"FontDescriptor") || dict.has(b"DescendantFonts")
+}
+
+/// The fonts text may be shown in whose text is known: all but the CIDFonts,
+/// which count with the fonts above them. The programs of other fonts are the
+/// second value: they must stay as they are.
+pub(crate) fn known_fonts<'a>(
+    doc: &'a Document,
+    usage: &FontUsage,
+) -> (Vec<(ObjectId, &'a Dictionary)>, HashSet<ObjectId>) {
+    let mut known = Vec::new();
+    let mut blocked = HashSet::new();
+    for (&id, object) in &doc.objects {
+        each_dict(object, &mut |dict| {
+            if !is_font(dict) {
+                return;
+            }
+            let top = matches!(object, Object::Dictionary(d) if std::ptr::eq(d, dict));
+            let descendant = dict.has_subtype(b"CIDFontType0") || dict.has_subtype(b"CIDFontType2");
+            let shown = top && usage.strings.contains_key(&id);
+            if descendant && !shown {
+                return;
+            }
+            if top && !descendant && !usage.tainted.contains(&id) {
+                known.push((id, dict));
+            } else {
+                blocked.extend(font_programs(doc, dict));
+            }
+        });
+    }
+    (known, blocked)
+}
+
+/// What `reference` leads to in the end, so that all ways to an object count as
+/// one.
+pub(crate) fn target(doc: &Document, reference: &Object) -> Option<ObjectId> {
+    doc.follow(reference.as_reference().ok()?).ok()
+}
+
+/// All programs a font has, itself or through its descendants.
+pub(crate) fn font_programs(doc: &Document, font: &Dictionary) -> Vec<ObjectId> {
+    let descendants = font.get(b"DescendantFonts").and_then(|o| resolve(doc, o));
+    let descendants = descendants.and_then(Object::as_array).into_iter().flatten();
+    descendants
+        .filter_map(|o| resolve_dict(doc, o).ok())
+        .chain([font])
+        .filter_map(|font| font_descriptor(doc, font))
+        .flat_map(|d| [d.get(b"FontFile2"), d.get(b"FontFile3")])
+        .filter_map(|file| target(doc, file.ok()?))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
 // Character-code to glyph-id resolution.
 
-/// WinAnsiEncoding (CP1252) code -> Unicode. Identity with Latin-1 except in
-/// 0x80-0x9F; codes with no assignment return None.
-fn winansi_to_unicode(code: u8) -> Option<u16> {
-    Some(match code {
-        0x80 => 0x20AC, // Euro
-        0x82 => 0x201A,
-        0x83 => 0x0192,
-        0x84 => 0x201E,
-        0x85 => 0x2026,
-        0x86 => 0x2020,
-        0x87 => 0x2021,
-        0x88 => 0x02C6,
-        0x89 => 0x2030,
-        0x8A => 0x0160,
-        0x8B => 0x2039,
-        0x8C => 0x0152,
-        0x8E => 0x017D,
-        0x91 => 0x2018,
-        0x92 => 0x2019,
-        0x93 => 0x201C,
-        0x94 => 0x201D,
-        0x95 => 0x2022,
-        0x96 => 0x2013,
-        0x97 => 0x2014,
-        0x98 => 0x02DC,
-        0x99 => 0x2122,
-        0x9A => 0x0161,
-        0x9B => 0x203A,
-        0x9C => 0x0153,
-        0x9E => 0x017E,
-        0x9F => 0x0178,
-        0x81 | 0x8D | 0x8F | 0x90 | 0x9D => return None,
-        0x20..=0x7E | 0xA0..=0xFF => code as u16,
-        _ => return None,
-    })
-}
-
-/// Glyph name -> Unicode for /Differences entries. Only names whose meaning
-/// is beyond doubt; anything else makes the font ineligible for subsetting.
-fn glyph_name_to_unicode(name: &[u8]) -> Option<u16> {
-    // uniXXXX / uXXXX with hex digits.
-    let hex4 = |h: &[u8]| -> Option<u16> {
-        (h.len() == 4 && h.iter().all(u8::is_ascii_hexdigit))
-            .then(|| u16::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok())
-            .flatten()
-    };
-    if let Some(h) = name.strip_prefix(b"uni") {
-        return hex4(h);
-    }
-    if let Some(h) = name.strip_prefix(b"u")
-        && h.len() == 4
-    {
-        return hex4(h);
-    }
-    const NAMES: &[(&[u8], u16)] = &[
-        (b"space", 0x20),
-        (b"exclam", 0x21),
-        (b"quotedbl", 0x22),
-        (b"numbersign", 0x23),
-        (b"dollar", 0x24),
-        (b"percent", 0x25),
-        (b"ampersand", 0x26),
-        (b"quotesingle", 0x27),
-        (b"parenleft", 0x28),
-        (b"parenright", 0x29),
-        (b"asterisk", 0x2A),
-        (b"plus", 0x2B),
-        (b"comma", 0x2C),
-        (b"hyphen", 0x2D),
-        (b"period", 0x2E),
-        (b"slash", 0x2F),
-        (b"zero", 0x30),
-        (b"one", 0x31),
-        (b"two", 0x32),
-        (b"three", 0x33),
-        (b"four", 0x34),
-        (b"five", 0x35),
-        (b"six", 0x36),
-        (b"seven", 0x37),
-        (b"eight", 0x38),
-        (b"nine", 0x39),
-        (b"colon", 0x3A),
-        (b"semicolon", 0x3B),
-        (b"less", 0x3C),
-        (b"equal", 0x3D),
-        (b"greater", 0x3E),
-        (b"question", 0x3F),
-        (b"at", 0x40),
-        (b"bracketleft", 0x5B),
-        (b"backslash", 0x5C),
-        (b"bracketright", 0x5D),
-        (b"asciicircum", 0x5E),
-        (b"underscore", 0x5F),
-        (b"grave", 0x60),
-        (b"braceleft", 0x7B),
-        (b"bar", 0x7C),
-        (b"braceright", 0x7D),
-        (b"asciitilde", 0x7E),
-        (b"bullet", 0x2022),
-        (b"emdash", 0x2014),
-        (b"endash", 0x2013),
-        (b"quoteleft", 0x2018),
-        (b"quoteright", 0x2019),
-        (b"quotedblleft", 0x201C),
-        (b"quotedblright", 0x201D),
-        (b"fi", 0xFB01),
-        (b"fl", 0xFB02),
-    ];
-    if name.len() == 1 && (name[0].is_ascii_alphanumeric()) {
-        return Some(name[0] as u16); // single-letter names: A -> U+0041
-    }
-    NAMES.iter().find(|(n, _)| *n == name).map(|&(_, u)| u)
-}
-
 /// The character-code interpretation of one font dictionary.
 enum FontClass {
     /// Simple TrueType: 1-byte codes -> Unicode via WinAnsi (+ Differences).
-    SimpleWinAnsi { differences: HashMap<u8, u16> },
+    SimpleWinAnsi {
+        differences: HashMap<u8, (Vec<u8>, u16)>,
+    },
     /// Simple TrueType flagged symbolic, no /Encoding: codes go directly to
     /// the (3,0) / (1,0) cmap subtables.
     SimpleSymbolic,
@@ -535,7 +617,8 @@ fn classify(doc: &Document, font: &Dictionary) -> Option<(ObjectId, FontClass)> 
                                     if !(0..=255).contains(&code) {
                                         return None;
                                     }
-                                    differences.insert(code as u8, glyph_name_to_unicode(n)?);
+                                    let unicode = glyphnames::unicode(n)?;
+                                    differences.insert(code as u8, (n.clone(), unicode));
                                     code += 1;
                                 }
                                 _ => return None,
@@ -595,10 +678,8 @@ fn font_descriptor<'a>(doc: &'a Document, font: &'a Dictionary) -> Option<&'a Di
 }
 
 fn descriptor_program(doc: &Document, desc: &Dictionary) -> Option<ObjectId> {
-    let Ok(Object::Reference(fid)) = desc.get(b"FontFile2") else {
-        return None;
-    };
-    matches!(doc.get_object(*fid), Ok(Object::Stream(_))).then_some(*fid)
+    let program = target(doc, desc.get(b"FontFile2").ok()?)?;
+    matches!(doc.objects.get(&program), Some(Object::Stream(_))).then_some(program)
 }
 
 /// Resolve the glyph ids a font's shown strings can reach inside `program`.
@@ -608,85 +689,45 @@ fn descriptor_program(doc: &Document, desc: &Dictionary) -> Option<ObjectId> {
 fn used_gids(
     class: &FontClass,
     strings: &HashSet<Vec<u8>>,
-    cmap: &mut CmapIndex,
+    cmap: &CmapIndex,
 ) -> Option<BTreeSet<u16>> {
     let mut gids = BTreeSet::new();
-    // Every code once, however long the text is.
-    let mut shown = [false; 256];
-    if !matches!(class, FontClass::CidIdentity { .. }) {
+    if let FontClass::SimpleWinAnsi { .. } | FontClass::SimpleSymbolic = class {
+        if !cmap.readable {
+            return None;
+        }
+        // Every code once, however long the text is.
+        let mut shown = [false; 256];
         for &code in strings.iter().flatten() {
             shown[code as usize] = true;
         }
+        for code in (0..=255u8).filter(|&c| shown[c as usize]) {
+            let found = cmap.simple(class, code);
+            if found.is_empty() {
+                return None;
+            }
+            gids.extend(found);
+        }
     }
-    let codes = || (0..=255u8).filter(|&c| shown[c as usize]);
-    match class {
-        FontClass::SimpleWinAnsi { differences } => {
-            for code in codes() {
-                let uni = match differences.get(&code) {
-                    Some(&u) => Some(u),
-                    None => winansi_to_unicode(code),
-                };
-                let mut found = false;
-                if let Some(u) = uni
-                    && let Some(g) = cmap.lookup(3, 1, u as u32)
-                {
-                    gids.insert(g);
-                    found = true;
-                }
-                // Symbolic-style fallbacks some viewers try:
-                for (p, e, c) in [
-                    (3u16, 0u16, 0xF000 + code as u32),
-                    (3, 0, code as u32),
-                    (1, 0, code as u32),
-                ] {
-                    if let Some(g) = cmap.lookup(p, e, c) {
-                        gids.insert(g);
-                        found = true;
-                    }
-                }
-                if !found {
-                    return None;
-                }
+    if let FontClass::CidIdentity { cid_to_gid } = class {
+        for s in strings {
+            if s.len() % 2 != 0 {
+                return None;
             }
-        }
-        FontClass::SimpleSymbolic => {
-            for code in codes() {
-                let mut found = false;
-                for (p, e, c) in [
-                    (3u16, 0u16, 0xF000 + code as u32),
-                    (3, 0, code as u32),
-                    (1, 0, code as u32),
-                ] {
-                    if let Some(g) = cmap.lookup(p, e, c) {
-                        gids.insert(g);
-                        found = true;
-                    }
-                }
-                if !found {
-                    return None;
-                }
-            }
-        }
-        FontClass::CidIdentity { cid_to_gid } => {
-            for s in strings {
-                if s.len() % 2 != 0 {
-                    return None;
-                }
-                for pair in s.chunks(2) {
-                    let cid = u16::from_be_bytes([pair[0], pair[1]]);
-                    let gid = match cid_to_gid {
-                        None => cid,
-                        Some(map) => {
-                            let i = cid as usize * 2;
-                            if i + 2 > map.len() {
-                                0
-                            } else {
-                                u16::from_be_bytes([map[i], map[i + 1]])
-                            }
+            for pair in s.chunks(2) {
+                let cid = u16::from_be_bytes([pair[0], pair[1]]);
+                let gid = match cid_to_gid {
+                    None => cid,
+                    Some(map) => {
+                        let i = cid as usize * 2;
+                        if i + 2 > map.len() {
+                            0
+                        } else {
+                            u16::from_be_bytes([map[i], map[i + 1]])
                         }
-                    };
-                    gids.insert(gid);
-                }
+                    }
+                };
+                gids.insert(gid);
             }
         }
     }
@@ -703,85 +744,191 @@ pub(crate) fn be32(d: &[u8], o: usize) -> Option<u32> {
     Some(u32::from_be_bytes(d.get(o..o + 4)?.try_into().ok()?))
 }
 
+/// The ways from a character to a glyph: a font's `cmap`, and the glyph names
+/// of its `post`.
 pub(crate) struct CmapIndex {
-    /// (platform, encoding, absolute subtable offset)
-    pub(crate) subtables: Vec<(u16, u16, usize)>,
-    pub(crate) data: Vec<u8>,
-    /// What lookups found. A lookup may read a long table, and many fonts may
-    /// share a program.
-    found: HashMap<(u16, u16, u32), Option<u16>>,
+    /// (platform, encoding, offset) of the subtables that map characters.
+    subtables: Vec<(u16, u16, usize)>,
+    data: Vec<u8>,
+    /// Whether all subtables are of a format that is read here, and in order.
+    /// If not, viewers may find glyphs that are not found here.
+    readable: bool,
+    by_name: HashMap<Vec<u8>, Vec<u16>>,
+    by_unicode: HashMap<u16, Vec<u16>>,
 }
+
+/// Subtables a `cmap` may have; real ones have a few.
+const MAX_SUBTABLES: usize = 32;
 
 impl CmapIndex {
     pub(crate) fn parse(font: &[u8]) -> CmapIndex {
-        let mut subtables = Vec::new();
-        let mut data = Vec::new();
-        if let Some((off, len)) = find_table(font, b"cmap")
-            && let Some(table) = font.get(off..off + len)
-        {
-            data = table.to_vec();
-            if let Some(n) = be16(table, 2) {
-                for i in 0..n as usize {
-                    let rec = 4 + i * 8;
-                    if let (Some(p), Some(e), Some(o)) =
-                        (be16(table, rec), be16(table, rec + 2), be32(table, rec + 4))
-                    {
-                        subtables.push((p, e, o as usize));
+        let mut index = CmapIndex {
+            subtables: Vec::new(),
+            data: Vec::new(),
+            readable: true,
+            by_name: HashMap::new(),
+            by_unicode: HashMap::new(),
+        };
+        if let Some((off, len)) = find_table(font, b"cmap") {
+            index.data = font[off..off + len].to_vec();
+            index.readable = index.read_subtables().is_some();
+        }
+        if let Some((off, len)) = find_table(font, b"post") {
+            index.read_names(&font[off..off + len]);
+        }
+        index
+    }
+
+    /// None unless [`Self::readable`].
+    fn read_subtables(&mut self) -> Option<()> {
+        let d = &self.data;
+        let n = be16(d, 2)? as usize;
+        if n > MAX_SUBTABLES {
+            return None;
+        }
+        for i in 0..n {
+            let rec = 4 + i * 8;
+            let off = be32(d, rec + 4)? as usize;
+            // Lookups search the ranges of codes by halves, so these have to
+            // be in order.
+            match be16(d, off)? {
+                0 | 6 => {}
+                4 => {
+                    let ends = d.get(off + 14..off + 14 + be16(d, off + 6)? as usize)?;
+                    if !ends.as_chunks::<2>().0.is_sorted() {
+                        return None;
                     }
                 }
+                12 => {
+                    let groups = d.get(off + 16..)?.as_chunks::<12>().0;
+                    let groups = groups.get(..be32(d, off + 12)? as usize)?;
+                    if !groups.is_sorted_by_key(|g| [g[4], g[5], g[6], g[7]]) {
+                        return None;
+                    }
+                }
+                // Only for characters followed by a variation selector.
+                14 => continue,
+                _ => return None,
+            }
+            self.subtables.push((be16(d, rec)?, be16(d, rec + 2)?, off));
+        }
+        Some(())
+    }
+
+    fn read_names(&mut self, post: &[u8]) -> Option<()> {
+        let mut add = |gid: usize, name: &[u8]| {
+            self.by_name
+                .entry(name.to_vec())
+                .or_default()
+                .push(gid as u16);
+            if let Some(u) = glyphnames::unicode(name) {
+                self.by_unicode.entry(u).or_default().push(gid as u16);
+            }
+        };
+        let mac = |i: usize| glyphnames::mac_name(i).map(str::as_bytes);
+        match be32(post, 0)? {
+            0x0001_0000 => (0..258).for_each(|g| add(g, mac(g).unwrap_or(b""))),
+            0x0002_0000 => {
+                let count = be16(post, 32)? as usize;
+                let mut strings = Vec::new();
+                let mut at = 34 + count * 2;
+                while let Some(&len) = post.get(at) {
+                    let Some(name) = post.get(at + 1..at + 1 + len as usize) else {
+                        break;
+                    };
+                    strings.push(name);
+                    at += 1 + len as usize;
+                }
+                for g in 0..count {
+                    let i = be16(post, 34 + g * 2)? as usize;
+                    let name = match i.checked_sub(258) {
+                        Some(i) => strings.get(i).copied(),
+                        None => mac(i),
+                    };
+                    add(g, name.unwrap_or(b""));
+                }
+            }
+            0x0002_5000 => {
+                for g in 0..be16(post, 32)? as usize {
+                    let i = g.checked_add_signed(*post.get(34 + g)? as i8 as isize)?;
+                    add(g, mac(i).unwrap_or(b""));
+                }
+            }
+            _ => {}
+        }
+        Some(())
+    }
+
+    /// Every glyph that a viewer may take for `code` of a simple font. ISO
+    /// 32000, 9.6.5.4, has several ways, depending on what kind of font it is
+    /// and on what the program has, and not all viewers follow it: so all
+    /// characters the code may stand for are looked up in all subtables.
+    fn simple(&self, class: &FontClass, code: u8) -> BTreeSet<u16> {
+        let mut unicodes: Vec<u16> = Vec::new();
+        let mut gids: Vec<u16> = Vec::new();
+        match class {
+            FontClass::SimpleWinAnsi { differences } => match differences.get(&code) {
+                Some((name, unicode)) => {
+                    unicodes.push(*unicode);
+                    gids.extend(self.by_name.get(name).into_iter().flatten());
+                }
+                None => unicodes.extend(glyphnames::win_ansi(code)),
+            },
+            // It has no encoding, but some viewers assume one.
+            _ => {
+                unicodes.extend(glyphnames::standard(code));
+                unicodes.extend(glyphnames::mac_roman(code));
+                unicodes.extend(glyphnames::win_ansi(code));
             }
         }
-        CmapIndex {
-            subtables,
-            data,
-            found: HashMap::new(),
+        let unicodes: BTreeSet<u16> = unicodes.into_iter().flat_map(glyphnames::alike).collect();
+        for &u in &unicodes {
+            gids.extend(self.by_unicode.get(&u).into_iter().flatten());
         }
+        let direct = [0, 0xF000, 0xF100, 0xF200].map(|high| high + code as u16);
+        for &(platform, _, off) in &self.subtables {
+            let mut look = |c: u16| gids.extend(self.read(off, c as u32));
+            unicodes.iter().copied().chain(direct).for_each(&mut look);
+            if platform == 1 {
+                let codes = unicodes.iter().filter_map(|&u| glyphnames::mac_code(u));
+                codes.map(u16::from).for_each(&mut look);
+            }
+        }
+        // Glyph 0 is as good as none (and is kept anyway).
+        gids.into_iter().filter(|&g| g != 0).collect()
     }
 
-    /// Look `code` up in the (platform, encoding) subtable; None when the
-    /// subtable is absent, the format is unsupported, or the code unmapped.
-    /// Glyph 0 is treated as unmapped (it is kept unconditionally anyway).
-    pub(crate) fn lookup(&mut self, platform: u16, encoding: u16, code: u32) -> Option<u16> {
-        let key = (platform, encoding, code);
-        if let Some(&gid) = self.found.get(&key) {
-            return gid;
-        }
-        let gid = self.read(platform, encoding, code);
-        self.found.insert(key, gid);
-        gid
+    /// Look `code` up in the (platform, encoding) subtable.
+    #[cfg(test)]
+    pub(crate) fn lookup(&self, platform: u16, encoding: u16, code: u32) -> Option<u16> {
+        let mut subtables = self.subtables.iter();
+        let &(_, _, off) = subtables.find(|&&(p, e, _)| p == platform && e == encoding)?;
+        self.read(off, code)
     }
 
-    fn read(&self, platform: u16, encoding: u16, code: u32) -> Option<u16> {
-        let &(_, _, off) = self
-            .subtables
-            .iter()
-            .find(|&&(p, e, _)| p == platform && e == encoding)?;
+    /// Look `code` up in the subtable at `off`; None if it is not mapped, or
+    /// to glyph 0.
+    fn read(&self, off: usize, code: u32) -> Option<u16> {
         let d = &self.data;
         let gid = match be16(d, off)? {
-            0
-                // Byte encoding table.
-                if code < 256 => {
-                    *d.get(off + 6 + code as usize)? as u16
-                }
+            // Byte encoding table.
+            0 if code < 256 => *d.get(off + 6 + code as usize)? as u16,
+            // Segment mapping to delta values (BMP).
             4 => {
-                // Segment mapping to delta values (BMP).
-                if code > 0xFFFF {
-                    return None;
-                }
-                let code = code as u16;
+                let code = u16::try_from(code).ok()?;
                 let segx2 = be16(d, off + 6)? as usize;
                 let ends = off + 14;
                 let starts = ends + segx2 + 2;
                 let deltas = starts + segx2;
                 let ranges = deltas + segx2;
-                let mut seg = None;
-                for i in (0..segx2).step_by(2) {
-                    if be16(d, ends + i)? >= code {
-                        seg = Some(i);
-                        break;
-                    }
+                let i = 2 * d
+                    .get(ends..ends + segx2)?
+                    .as_chunks::<2>()
+                    .0
+                    .partition_point(|&end| u16::from_be_bytes(end) < code);
+                if i >= segx2 {
+                    return None;
                 }
-                let i = seg?;
                 let start = be16(d, starts + i)?;
                 if start > code {
                     return None;
@@ -799,14 +946,23 @@ impl CmapIndex {
                     g.wrapping_add(delta)
                 }
             }
+            // Trimmed table mapping.
             6 => {
-                // Trimmed table mapping.
                 let first = be16(d, off + 6)? as u32;
                 let count = be16(d, off + 8)? as u32;
                 if code < first || code >= first + count {
                     return None;
                 }
                 be16(d, off + 10 + 2 * (code - first) as usize)?
+            }
+            // Segmented coverage.
+            12 => {
+                let groups = d.get(off + 16..)?.as_chunks::<12>().0;
+                let groups = groups.get(..be32(d, off + 12)? as usize)?;
+                let i = groups.partition_point(|g| be32(g, 4).is_some_and(|end| end < code));
+                let group = groups.get(i)?;
+                let (start, first) = (be32(group, 0)?, be32(group, 8)?);
+                u16::try_from(first.checked_add(code.checked_sub(start)?)?).ok()?
             }
             _ => return None,
         };
@@ -1282,43 +1438,13 @@ fn subset_truetype_fonts_in(
     // Group font dicts by TrueType program; every user of a program must be
     // fully interpretable or the program is left alone.
     let mut programs: HashMap<ObjectId, Vec<(ObjectId, FontClass)>> = HashMap::new();
-    let mut blocked: HashSet<ObjectId> = HashSet::new();
-    for (&fid, obj) in &doc.objects {
-        let Object::Dictionary(dict) = obj else {
-            continue;
-        };
-        if !matches!(dict.get(b"Type"), Ok(Object::Name(n)) if n == b"Font") {
-            continue;
-        }
-        // Skip descendant CIDFonts; they are handled through their Type0 parent.
-        if matches!(dict.get(b"Subtype"), Ok(Object::Name(n)) if n == b"CIDFontType2") {
-            continue;
-        }
+    let (fonts, mut blocked) = known_fonts(doc, &usage);
+    for (fid, dict) in fonts {
         match classify(doc, dict) {
-            Some((program, class)) => {
-                if usage.tainted.contains(&fid) {
-                    blocked.insert(program);
-                } else {
-                    programs.entry(program).or_default().push((fid, class));
-                }
-            }
-            None => {
-                // Not eligible itself; block its program (if any, reached
-                // directly or through a Type0 descendant) so a shared program
-                // is not shrunk based on partial knowledge.
-                let desc = font_descriptor(doc, dict).or_else(|| {
-                    let descendants = resolve(doc, dict.get(b"DescendantFonts").ok()?).ok()?;
-                    let Object::Array(a) = descendants else {
-                        return None;
-                    };
-                    font_descriptor(doc, resolve_dict(doc, a.first()?).ok()?)
-                });
-                if let Some(desc) = desc
-                    && let Some(p) = descriptor_program(doc, desc)
-                {
-                    blocked.insert(p);
-                }
-            }
+            Some((program, class)) => programs.entry(program).or_default().push((fid, class)),
+            // Not eligible itself, so a program it shares must not be shrunk
+            // based on partial knowledge.
+            None => blocked.extend(font_programs(doc, dict)),
         }
     }
 
@@ -1422,11 +1548,11 @@ fn subset_truetype_fonts_in(
         };
         keep.insert(0);
         let mut resolvable = true;
-        let mut cmap = CmapIndex::parse(&font);
+        let cmap = CmapIndex::parse(&font);
         for (fid, class) in &programs[&program_id] {
             let empty = HashSet::new();
             let strings = usage.strings.get(fid).unwrap_or(&empty);
-            match used_gids(class, strings, &mut cmap) {
+            match used_gids(class, strings, &cmap) {
                 Some(gids) => keep.extend(gids),
                 None => {
                     resolvable = false;
@@ -1789,7 +1915,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![1, 2, 4]
         );
-        let mut cmap = CmapIndex::parse(&font);
+        let cmap = CmapIndex::parse(&font);
         assert_eq!(cmap.lookup(3, 1, 0x41), Some(1));
         assert_eq!(cmap.lookup(3, 1, 0x42), None);
         assert_eq!(cmap.lookup(3, 0, 0x41), None); // subtable absent
@@ -1868,38 +1994,405 @@ mod tests {
         assert_eq!(truncate_truetype(&font, 5, None), None);
     }
 
+    /// A byte table (format 0), and one of single characters of format 4 or 12.
+    fn bytes(map: &[(u8, u8)]) -> Vec<u8> {
+        let mut t = vec![0u8; 262];
+        for &(code, gid) in map {
+            t[6 + code as usize] = gid;
+        }
+        t
+    }
+
+    fn segments(map: &[(u16, u16)]) -> Vec<u8> {
+        let n = map.len() as u16;
+        let mut t: Vec<u16> = vec![4, 16 + 8 * n, 0, 2 * n, 0, 0, 0];
+        t.extend(map.iter().map(|m| m.0));
+        t.push(0);
+        t.extend(map.iter().map(|m| m.0));
+        t.extend(map.iter().map(|m| m.1.wrapping_sub(m.0)));
+        t.extend(map.iter().map(|_| 0));
+        t.iter().flat_map(|v| v.to_be_bytes()).collect()
+    }
+
+    fn groups(map: &[(u32, u32)]) -> Vec<u8> {
+        let mut t = vec![0, 12, 0, 0];
+        let rest = [0, 0, map.len() as u32];
+        let map = map.iter().flat_map(|&(code, gid)| [code, code, gid]);
+        t.extend(rest.into_iter().chain(map).flat_map(u32::to_be_bytes));
+        t
+    }
+
+    fn post(format: u32, count: u16, rest: &[u8]) -> Vec<u8> {
+        let mut t = format.to_be_bytes().to_vec();
+        t.resize(32, 0);
+        t.extend_from_slice(&count.to_be_bytes());
+        t.extend_from_slice(rest);
+        t
+    }
+
+    #[test]
+    fn a_character_is_looked_up_in_all_ways() {
+        let gids = |class: &FontClass, cmap: &CmapIndex, code: u8| -> Option<Vec<u16>> {
+            let strings = HashSet::from([vec![code]]);
+            Some(used_gids(class, &strings, cmap)?.into_iter().collect())
+        };
+        let win = win_ansi(&[]);
+        let dif = win_ansi(&[(1, "A"), (2, "quoteright"), (3, "eacute")]);
+        let sym = FontClass::SimpleSymbolic;
+
+        // ISO 32000, 9.6.5.4: a (1, 0) subtable by the code its name has in
+        // the Macintosh character set (0xD5 is quoteright, 0x8E eacute).
+        let mac = index(
+            &[(1, 0, bytes(&[(0x41, 1), (0xD5, 2), (0x8E, 3), (0x92, 4)]))],
+            None,
+        );
+        assert_eq!(gids(&win, &mac, 0x92), Some(vec![2, 4]));
+        assert_eq!(gids(&win, &mac, 0xE9), Some(vec![3]));
+        assert_eq!(gids(&dif, &mac, 1), Some(vec![1]));
+        assert_eq!(gids(&dif, &mac, 2), Some(vec![2]));
+        assert_eq!(gids(&dif, &mac, 3), Some(vec![3]));
+        assert_eq!(gids(&win, &mac, 0x42), None);
+
+        // Unicode, in any of its subtables.
+        let map = [(0x41, 1), (0xAD, 5), (0x2019, 2), (0x2022, 6)];
+        let wide = map.map(|(c, g)| (c as u32, g as u32));
+        for (p, e, t) in [
+            (3, 1, segments(&map)),
+            (0, 3, segments(&map)),
+            (3, 10, groups(&wide)),
+        ] {
+            let uni = index(&[(0, 5, vec![0, 14]), (p, e, t)], None);
+            assert_eq!(gids(&win, &uni, 0x41), Some(vec![1]));
+            assert_eq!(gids(&dif, &uni, 2), Some(vec![2]));
+            // The hyphen that is written 0xAD, and codes not in use.
+            assert_eq!(gids(&win, &uni, 0xAD), Some(vec![5]));
+            assert_eq!(gids(&win, &uni, 0x2D), Some(vec![5]));
+            assert_eq!(gids(&win, &uni, 0x81), Some(vec![6]));
+            assert_eq!(gids(&win, &uni, 0x7F), Some(vec![6]));
+            // Encodings that may be assumed: 0x27 is quoteright in the
+            // standard one, 0xD5 in the Macintosh one.
+            assert_eq!(gids(&sym, &uni, 0x27), Some(vec![2]));
+            assert_eq!(gids(&sym, &uni, 0xD5), Some(vec![2]));
+        }
+
+        // The ranges a (3, 0) subtable may have.
+        for high in [0, 0xF000, 0xF100, 0xF200] {
+            let map = segments(&[(high + 0x41, 7)]);
+            let cmap = index(&[(3, 0, map)], None);
+            assert_eq!(gids(&sym, &cmap, 0x41), Some(vec![7]));
+            assert_eq!(gids(&win, &cmap, 0x41), Some(vec![7]));
+        }
+
+        // Glyph names: glyph 1 "A" of the Macintosh order, 2 "eacute" and 3
+        // "uni2019" written out.
+        let ids: Vec<u8> = [0u16, 36, 258, 259]
+            .iter()
+            .flat_map(|i| i.to_be_bytes())
+            .collect();
+        let names = [&ids[..], b"\x06eacute\x07uni2019"].concat();
+        let named = index(&[], Some(post(0x0002_0000, 4, &names)));
+        assert_eq!(gids(&win, &named, 0x41), Some(vec![1]));
+        assert_eq!(gids(&win, &named, 0xE9), Some(vec![2]));
+        assert_eq!(gids(&dif, &named, 3), Some(vec![2]));
+        assert_eq!(gids(&win, &named, 0x92), Some(vec![3]));
+        let order = index(&[], Some(post(0x0001_0000, 0, &[])));
+        assert_eq!(gids(&win, &order, 0x41), Some(vec![36]));
+        // Glyph 1 is 35 further on in the order, glyph 40 is 4 before.
+        let mut offsets = vec![0u8; 41];
+        (offsets[1], offsets[40]) = (35, -4i8 as u8);
+        let near = index(&[], Some(post(0x0002_5000, 41, &offsets)));
+        assert_eq!(gids(&win, &near, 0x41), Some(vec![1, 36, 40]));
+    }
+
+    #[test]
+    fn character_maps_that_are_not_understood_stop_it() {
+        let strings = HashSet::from([vec![0x41]]);
+        let a = (1, 0, bytes(&[(0x41, 1)]));
+        let gids = |subtables: &[(u16, u16, Vec<u8>)]| {
+            used_gids(&win_ansi(&[]), &strings, &index(subtables, None)).map(|g| g.len())
+        };
+        assert_eq!(gids(std::slice::from_ref(&a)), Some(1));
+        // Another format; ranges that are not in order; more than there is.
+        assert_eq!(gids(&[a.clone(), (3, 1, vec![0, 2, 0, 0])]), None);
+        let turned = segments(&[(0x42, 1), (0x41, 2)]);
+        assert_eq!(gids(&[a.clone(), (3, 1, turned)]), None);
+        assert_eq!(
+            gids(&[a.clone(), (3, 10, groups(&[(0x42, 1), (0x41, 2)]))]),
+            None
+        );
+        assert_eq!(gids(&[a.clone(), (3, 1, vec![])]), None);
+        assert_eq!(gids(&vec![a.clone(); MAX_SUBTABLES]), Some(1));
+        assert_eq!(gids(&vec![a; MAX_SUBTABLES + 1]), None);
+    }
+
+    use crate::model::dictionary;
+
+    fn name(n: &str) -> Object {
+        Object::Name(n.as_bytes().to_vec())
+    }
+
+    fn drawing(mut dict: Dictionary, fonts: Option<Dictionary>, content: &str) -> Stream {
+        if let Some(fonts) = fonts {
+            dict.set(
+                "Resources",
+                Object::Dictionary(dictionary! { "Font" => fonts }),
+            );
+        }
+        Stream::new(dict, content.as_bytes().to_vec())
+    }
+
+    /// What the walk finds shown in `font`.
+    fn shown(doc: &Document, font: ObjectId) -> Vec<String> {
+        let usage = collect_font_usage(doc).unwrap();
+        let strings = usage.strings.get(&font).into_iter().flatten();
+        let mut text: Vec<String> = strings
+            .map(|s| String::from_utf8(s.clone()).unwrap())
+            .collect();
+        text.sort();
+        text
+    }
+
+    #[test]
+    fn content_without_resources_counts_for_all_it_may_mean() {
+        // A form that has its own F1 draws a pattern that has none: it may
+        // mean that of the form or that of the page.
+        let (mut doc, _, page, f1, f2) = doc_with_text_page();
+        let of_type = |t: &str| dictionary! { "Subtype" => name(t) };
+        let inner = "BT /F1 9 Tf (B) Tj ET";
+        let pattern = doc.add_object(drawing(dictionary! { "PatternType" => 1 }, None, inner));
+        let mut form = drawing(
+            of_type("Form"),
+            Some(dictionary! { "F1" => Object::Reference(f2) }),
+            "/P scn BT /F1 9 Tf (C) Tj ET",
+        );
+        if let Ok(Object::Dictionary(res)) = form.dict.get_mut(b"Resources") {
+            let patterns = dictionary! { "P" => Object::Reference(pattern) };
+            res.set("Pattern", Object::Dictionary(patterns));
+        }
+        let form = doc.add_object(form);
+        let content = doc.add_object(drawing(
+            Dictionary::new(),
+            None,
+            "BT /F1 9 Tf (A) Tj ET /X Do",
+        ));
+        if let Ok(Object::Dictionary(p)) = doc.get_object_mut(page) {
+            p.set("Contents", Object::Reference(content));
+            if let Ok(Object::Dictionary(res)) = p.get_mut(b"Resources") {
+                let forms = dictionary! { "X" => Object::Reference(form) };
+                res.set("XObject", Object::Dictionary(forms));
+            }
+        }
+        assert_eq!(shown(&doc, f1), ["A", "B"]);
+        assert_eq!(shown(&doc, f2), ["B", "C"]);
+    }
+
+    #[test]
+    fn what_no_page_draws_counts_too() {
+        let text = "BT /F2 9 Tf (B) Tj ET";
+        let with = |make: &dyn Fn(&mut Document, Dictionary)| {
+            let (mut doc, _, _, f1, f2) = doc_with_text_page();
+            make(&mut doc, dictionary! { "F2" => Object::Reference(f2) });
+            assert_eq!(shown(&doc, f1), ["A"]);
+            shown(&doc, f2)
+        };
+        // A form (of a redaction, say), with and without saying so; a pattern.
+        for dict in [
+            dictionary! { "Subtype" => name("Form") },
+            dictionary! { "BBox" => vec![Object::Integer(0); 4] },
+            dictionary! { "PatternType" => 1 },
+        ] {
+            let found = with(&|doc, fonts| {
+                doc.add_object(drawing(dict.clone(), Some(fonts), text));
+            });
+            assert_eq!(found, ["B"]);
+        }
+        // A form without resources that only such a form draws. It comes first
+        // here, where nothing tells what F2 is.
+        let found = with(&|doc, fonts| {
+            let form = || dictionary! { "Subtype" => name("Form") };
+            let inner = doc.add_object(drawing(form(), None, text));
+            let mut outer = drawing(form(), Some(fonts), "/X Do");
+            if let Ok(Object::Dictionary(res)) = outer.dict.get_mut(b"Resources") {
+                let forms = dictionary! { "X" => Object::Reference(inner) };
+                res.set("XObject", Object::Dictionary(forms));
+            }
+            doc.add_object(outer);
+        });
+        assert_eq!(found, ["B"]);
+        // The template of a page, and a Type 3 font.
+        let found = with(&|doc, fonts| {
+            let content = doc.add_object(drawing(Dictionary::new(), None, text));
+            doc.add_object(dictionary! {
+                "Type" => name("Template"),
+                "Contents" => Object::Reference(content),
+                "Resources" => Object::Dictionary(dictionary! { "Font" => fonts }),
+            });
+        });
+        assert_eq!(found, ["B"]);
+        let found = with(&|doc, fonts| {
+            let proc = doc.add_object(drawing(Dictionary::new(), None, text));
+            doc.add_object(dictionary! {
+                "CharProcs" => dictionary! { "a" => Object::Reference(proc) },
+                "Resources" => Object::Dictionary(dictionary! { "Font" => fonts }),
+            });
+        });
+        assert_eq!(found, ["B"]);
+
+        // Text whose font nothing tells.
+        let (mut doc, ..) = doc_with_text_page();
+        let form = dictionary! { "Subtype" => name("Form") };
+        doc.add_object(drawing(form, None, text));
+        assert!(collect_font_usage(&doc).is_none());
+    }
+
+    #[test]
+    fn fonts_in_resources_no_content_uses_are_kept_whole() {
+        let (mut doc, _, _, f1, f2) = doc_with_text_page();
+        let usage = collect_font_usage(&doc).unwrap();
+        assert!(usage.tainted.is_empty());
+        let fonts = dictionary! { "Helv" => Object::Reference(f2) };
+        doc.add_object(dictionary! { "Other" => dictionary! { "Font" => fonts } });
+        let f3 = doc.add_object(Dictionary::new());
+        let state = vec![Object::Reference(f3), Object::Integer(9)];
+        doc.add_object(dictionary! { "Font" => state });
+        let usage = collect_font_usage(&doc).unwrap();
+        assert_eq!(usage.tainted, HashSet::from([f2, f3]));
+        assert!(!usage.tainted.contains(&f1));
+    }
+
+    #[test]
+    fn every_font_that_uses_a_program_counts() {
+        let (mut doc, _, _, f1, f2) = doc_with_text_page();
+        let program = doc.add_object(Stream::new(Dictionary::new(), mini_font()));
+        let detour = doc.add_object(Object::Reference(program));
+        let descriptor = dictionary! { "FontFile2" => Object::Reference(detour) };
+        let descriptor = || Object::Dictionary(descriptor.clone());
+        for (font, typed) in [(f1, true), (f2, false)] {
+            if let Ok(Object::Dictionary(f)) = doc.get_object_mut(font) {
+                f.set("FontDescriptor", descriptor());
+                if !typed {
+                    f.remove(b"Type");
+                }
+            }
+        }
+        let known = |doc: &Document| {
+            let usage = collect_font_usage(doc).unwrap();
+            let (fonts, blocked) = known_fonts(doc, &usage);
+            let ids: Vec<ObjectId> = fonts.iter().map(|f| f.0).collect();
+            for (_, font) in fonts {
+                assert_eq!(font_programs(doc, font), [program]);
+            }
+            (ids, blocked)
+        };
+        assert_eq!(known(&doc), (vec![f1, f2], HashSet::new()));
+        // A CIDFont counts through the font above it, unless text is shown in
+        // it directly.
+        let cid = doc.add_object(dictionary! {
+            "Subtype" => name("CIDFontType2"), "FontDescriptor" => descriptor(),
+        });
+        assert_eq!(known(&doc), (vec![f1, f2], HashSet::new()));
+        let direct = doc.clone();
+        let above = dictionary! { "DescendantFonts" => vec![Object::Reference(cid)] };
+        let above = doc.add_object(above);
+        assert_eq!(known(&doc), (vec![f1, f2, above], HashSet::new()));
+        let mut doc = direct;
+        let fonts = dictionary! { "F" => Object::Reference(cid) };
+        let form = dictionary! { "Subtype" => name("Form") };
+        doc.add_object(drawing(form, Some(fonts), "BT /F 9 Tf (A) Tj ET"));
+        assert_eq!(known(&doc), (vec![f1, f2], HashSet::from([program])));
+        // A font written into the resources has no number to go by.
+        let (mut doc, ..) = doc_with_text_page();
+        let program = doc.add_object(Stream::new(Dictionary::new(), mini_font()));
+        let font = dictionary! {
+            "FontDescriptor" => dictionary! { "FontFile2" => Object::Reference(program) },
+        };
+        doc.add_object(dictionary! { "Font" => dictionary! { "F" => font } });
+        let usage = collect_font_usage(&doc).unwrap();
+        assert_eq!(known_fonts(&doc, &usage).1, HashSet::from([program]));
+    }
+
+    #[test]
+    fn a_program_is_shortened_only_if_all_its_fonts_are_understood() {
+        let shortened = |encoding: &str, unseen: bool| {
+            let (mut doc, _, _, f1, f2) = doc_with_text_page();
+            let program = doc.add_object(Stream::new(Dictionary::new(), mini_font()));
+            for (font, encoding) in [(f1, "WinAnsiEncoding"), (f2, encoding)] {
+                let descriptor = dictionary! {
+                    "Flags" => 32, "FontFile2" => Object::Reference(program),
+                };
+                if let Ok(Object::Dictionary(f)) = doc.get_object_mut(font) {
+                    f.set("FontDescriptor", Object::Dictionary(descriptor));
+                    f.set("Encoding", name(encoding));
+                }
+            }
+            if unseen {
+                // Resources of nothing that is known to show text.
+                let fonts = dictionary! { "Helv" => Object::Reference(f2) };
+                doc.add_object(dictionary! { "Other" => dictionary! { "Font" => fonts } });
+            }
+            subset_truetype_fonts(&mut doc, &mut Vec::new(), true).0
+        };
+        assert_eq!(shortened("WinAnsiEncoding", false), 1);
+        assert_eq!(shortened("MacExpertEncoding", false), 0);
+        assert_eq!(shortened("WinAnsiEncoding", true), 0);
+    }
+
+    #[test]
+    fn a_font_behind_a_detour_is_the_font() {
+        let (mut doc, _, _, f1, f2) = doc_with_text_page();
+        let detour = doc.add_object(Object::Reference(f2));
+        let fonts = dictionary! { "F" => Object::Reference(detour) };
+        let form = dictionary! { "Subtype" => name("Form") };
+        doc.add_object(drawing(form, Some(fonts), "BT /F 9 Tf (B) Tj ET"));
+        assert_eq!(shown(&doc, f1), ["A"]);
+        assert_eq!(shown(&doc, f2), ["B"]);
+    }
+
     #[test]
     fn long_text_looks_every_code_up_once() {
-        // 4,000 segments, none of which has the code, and 4 million codes.
-        let segments = 4000usize;
+        // 8,000 segments, none of which has the code, and 4 million codes.
+        let segments = 8000usize;
         let mut sub = vec![0u8; 16 + segments * 8];
         sub[1] = 4;
         sub[6..8].copy_from_slice(&(segments as u16 * 2).to_be_bytes());
-        let mut cmap = CmapIndex {
-            subtables: vec![(1, 0, 0), (3, 1, sub.len()), (3, 0, sub.len())],
-            data: [
-                {
-                    let mut t = vec![0u8; 262];
-                    t[6 + 65] = 1;
-                    t.resize(sub.len(), 0);
-                    t
-                },
-                sub,
-            ]
-            .concat(),
-            found: HashMap::new(),
-        };
+        let mut bytes = vec![0u8; 262];
+        bytes[6 + 65] = 1;
+        let cmap = index(&[(1, 0, bytes), (3, 1, sub.clone()), (3, 0, sub)], None);
         let strings = HashSet::from([vec![65u8; 4_000_000]]);
-        let class = FontClass::SimpleWinAnsi {
-            differences: HashMap::new(),
-        };
+        let class = win_ansi(&[]);
         let t = std::time::Instant::now();
-        for _ in 0..3 {
-            let gids = used_gids(&class, &strings, &mut cmap).unwrap();
+        for _ in 0..20 {
+            let gids = used_gids(&class, &strings, &cmap).unwrap();
             assert_eq!(gids, BTreeSet::from([1]));
         }
-        assert_eq!(cmap.found.len(), 4); // one per subtable and code tried
         assert!(t.elapsed().as_secs() < 2);
+    }
+
+    /// The index of a font with these `cmap` subtables and `post`.
+    fn index(subtables: &[(u16, u16, Vec<u8>)], post: Option<Vec<u8>>) -> CmapIndex {
+        let mut cmap = vec![0, 0];
+        cmap.extend_from_slice(&(subtables.len() as u16).to_be_bytes());
+        let mut off = 4 + 8 * subtables.len();
+        for (p, e, t) in subtables {
+            cmap.extend_from_slice(&p.to_be_bytes());
+            cmap.extend_from_slice(&e.to_be_bytes());
+            cmap.extend_from_slice(&(off as u32).to_be_bytes());
+            off += t.len();
+        }
+        cmap.extend(subtables.iter().flat_map(|(_, _, t)| t));
+        let mut tables = vec![(*b"cmap", cmap)];
+        tables.extend(post.map(|p| (*b"post", p)));
+        CmapIndex::parse(&assemble_font(&tables))
+    }
+
+    fn win_ansi(differences: &[(u8, &str)]) -> FontClass {
+        let entry = |&(code, name): &(u8, &str)| {
+            let unicode = glyphnames::unicode(name.as_bytes()).unwrap();
+            (code, (name.as_bytes().to_vec(), unicode))
+        };
+        FontClass::SimpleWinAnsi {
+            differences: differences.iter().map(entry).collect(),
+        }
     }
 
     #[test]
@@ -1993,16 +2486,5 @@ mod tests {
         // gid 2: advance from the last long metric, its own top bearing.
         assert_eq!(be16(&out, vmtx_o + 8), Some(1000));
         assert_eq!(be16(&out, vmtx_o + 10), Some(12));
-    }
-
-    #[test]
-    fn encodings() {
-        assert_eq!(winansi_to_unicode(b'A'), Some(0x41));
-        assert_eq!(winansi_to_unicode(0x92), Some(0x2019)); // right single quote
-        assert_eq!(winansi_to_unicode(0x81), None);
-        assert_eq!(glyph_name_to_unicode(b"space"), Some(0x20));
-        assert_eq!(glyph_name_to_unicode(b"uni20AC"), Some(0x20AC));
-        assert_eq!(glyph_name_to_unicode(b"A"), Some(0x41));
-        assert_eq!(glyph_name_to_unicode(b"gobbledygook"), None);
     }
 }

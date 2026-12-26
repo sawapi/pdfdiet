@@ -56,6 +56,18 @@
   subsets of a font that were merged place the same glyph differently.
 - Documents with very long text in a font with a very long character map no
   longer take long.
+- **Glyphs could be lost with `--subset-outlines`.** Text did not count, or
+  not for the right glyphs, if viewers find its glyphs in a less common way:
+  through another character map of the font, by the names of the glyphs, or as
+  one of the characters that stand in for others (hyphens, no-break spaces,
+  bullets for unused codes). The same goes for text in patterns and forms that
+  use the fonts of what draws them, for text that no page draws but that may
+  come to light, such as what a redaction puts in its place, and for fonts
+  that do not say that they are fonts. Fonts with character maps that are not
+  understood are kept whole now, as are those that something unknown refers
+  to.
+- Names that are written as objects of their own, such as the type of a font
+  or a form, are read wherever they are used.
 - Gray images in an RGB color space whose tones differ from those of sRGB,
   such as that of old Macs, no longer become lighter or darker.
 - **Content streams are read more strictly.** An image drawn on a page after an
