@@ -435,6 +435,33 @@ impl Document {
         self.get_dictionary(self.trailer.get(b"Root")?.as_reference()?)
     }
 
+    /// Write names in place of references to them, and the numbers that are
+    /// looked at like names (which kind of pattern or font it is). What looks
+    /// for objects of some type needs no care for these then.
+    pub(crate) fn inline_names(&mut self) {
+        /// Longer names are no keywords, and could take much room.
+        const MAX_NAME: usize = 40;
+        let mut names = HashMap::new();
+        let mut numbers = HashMap::new();
+        for (&id, object) in &self.objects {
+            match object {
+                Object::Name(name) if name.len() <= MAX_NAME => names.insert(id, object.clone()),
+                Object::Integer(_) => numbers.insert(id, object.clone()),
+                _ => None,
+            };
+        }
+        if names.is_empty() && numbers.is_empty() {
+            return;
+        }
+        for object in self.objects.values_mut() {
+            // An object that is a reference stays: not all readers follow it,
+            // and they would find the name then.
+            if !matches!(object, Object::Reference(_)) {
+                inline_names(object, &names, &numbers);
+            }
+        }
+    }
+
     /// The pages in order, as readers find them: whatever the tree has that is
     /// not a node, even if it does not say that it is a page.
     pub(crate) fn pages(&self) -> Pages {
@@ -531,6 +558,51 @@ impl Document {
         }
         found
     }
+}
+
+fn inline_names(
+    object: &mut Object,
+    names: &HashMap<ObjectId, Object>,
+    numbers: &HashMap<ObjectId, Object>,
+) {
+    match object {
+        Object::Reference(id) => {
+            if let Some(name) = names.get(id) {
+                *object = name.clone();
+            }
+        }
+        Object::Array(items) => {
+            for item in items {
+                inline_names(item, names, numbers);
+            }
+        }
+        Object::Dictionary(dict) | Object::Stream(Stream { dict, .. }) => {
+            for (key, value) in dict.iter_mut() {
+                match value {
+                    Object::Reference(id) if key == b"PatternType" || key == b"Flags" => {
+                        if let Some(number) = numbers.get(id) {
+                            *value = number.clone();
+                        }
+                    }
+                    _ => inline_names(value, names, numbers),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Call `f` for every dictionary in `object`, itself included. (Objects nest no
+/// deeper than the loader reads them.)
+pub(crate) fn each_dict<'a>(object: &'a Object, f: &mut impl FnMut(&'a Dictionary)) {
+    let dict = match object {
+        Object::Array(items) => return items.iter().for_each(|o| each_dict(o, f)),
+        Object::Dictionary(dict) => dict,
+        Object::Stream(stream) => &stream.dict,
+        _ => return,
+    };
+    f(dict);
+    dict.iter().for_each(|(_, o)| each_dict(o, f));
 }
 
 /// The pages of a document.

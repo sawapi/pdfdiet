@@ -41,7 +41,8 @@ use std::collections::BTreeMap;
 #[cfg(test)]
 use crate::subset::CmapIndex;
 use crate::subset::{
-    add_composite_closure, assemble_font, be16, be32, find_table, outlined_gids, table_tags,
+    add_composite_closure, assemble_font, be16, be32, find_table, is_font, outlined_gids,
+    table_tags,
 };
 use crate::{MAX_INFLATE, MAX_PASS_BYTES, inflate, resolve, resolve_dict};
 
@@ -552,7 +553,7 @@ fn program_users(doc: &Document) -> Option<HashMap<ObjectId, (bool, Vec<u8>, boo
         let Object::Dictionary(font) = obj else {
             continue;
         };
-        if !matches!(font.get(b"Type"), Ok(Object::Name(n)) if n == b"Font") {
+        if !is_font(font) {
             continue;
         }
         match font.get(b"Subtype") {
@@ -1326,7 +1327,7 @@ mod tests {
             &[(*b"cmap", cmap4(&[(0x43, 3)]))],
         );
         let union = build_union(&[&a, &b], true).expect("consistent cmaps merge");
-        let mut idx = CmapIndex::parse(&union);
+        let idx = CmapIndex::parse(&union);
         assert_eq!(idx.lookup(3, 1, 0x41), Some(1));
         assert_eq!(idx.lookup(3, 1, 0x43), Some(3));
         assert_eq!(idx.lookup(3, 1, 0x42), None);
@@ -1344,7 +1345,7 @@ mod tests {
     fn format4_round_trips_runs_and_gaps() {
         let pairs: Vec<(u16, u16)> =
             vec![(0x20, 3), (0x21, 4), (0x22, 5), (0x30, 9), (0x3042, 700)];
-        let mut idx = CmapIndex::parse(&font(&[&[]], &[(*b"cmap", cmap4(&pairs))]));
+        let idx = CmapIndex::parse(&font(&[&[]], &[(*b"cmap", cmap4(&pairs))]));
         for (c, g) in &pairs {
             assert_eq!(idx.lookup(3, 1, *c as u32), Some(*g));
         }

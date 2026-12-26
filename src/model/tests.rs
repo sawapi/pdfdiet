@@ -520,3 +520,33 @@ pub(crate) fn reworded(error: impl fmt::Display) -> String {
     }
     text
 }
+
+#[test]
+fn names_are_written_in_place_of_references() {
+    let mut doc = Document::with_version("1.7");
+    let name = doc.add_object(Object::Name(b"Form".to_vec()));
+    let long = doc.add_object(Object::Name(vec![b'a'; 41]));
+    let number = doc.add_object(Object::Integer(1));
+    let detour = doc.add_object(Object::Reference(name));
+    let refer = Object::Reference;
+    let dict = |form: Object, one: Object| {
+        dictionary! {
+            "Subtype" => form.clone(),
+            "In" => vec![form.clone(), dictionary! { "A" => form, "Flags" => one.clone() }.into()],
+            "PatternType" => one,
+            "Count" => refer(number),
+            "Long" => refer(long),
+            // Readers may not follow this.
+            "Detour" => refer(detour),
+        }
+    };
+    let before = dict(refer(name), refer(number));
+    let after = dict(Object::Name(b"Form".to_vec()), Object::Integer(1));
+    let plain = doc.add_object(before.clone());
+    let stream = doc.add_object(Stream::new(before, Vec::new()));
+    doc.inline_names();
+    assert_eq!(doc.objects[&plain], Object::Dictionary(after.clone()));
+    let after = Stream::new(after, Vec::new());
+    assert_eq!(doc.objects[&stream].as_stream().unwrap().dict, after.dict);
+    assert_eq!(doc.objects[&detour], refer(name));
+}

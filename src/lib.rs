@@ -51,6 +51,7 @@ mod filters;
 mod fontfuzz;
 mod fontmerge;
 mod fontunion;
+mod glyphnames;
 mod images;
 mod jpeg;
 mod limits;
@@ -361,6 +362,7 @@ pub fn inspect_bytes(input: &[u8]) -> Result<Vec<ImageInfo>, Error> {
     if load::is_closed(&doc) {
         return Err(Refusal::Encrypted.into());
     }
+    doc.inline_names();
     filters::normalize(&mut doc);
     Ok(collect_images(&doc))
 }
@@ -399,6 +401,7 @@ pub(crate) fn compress_document(
     opts: &CompressOptions,
 ) -> Result<CompressStats, Refusal> {
     check_document(doc, opts)?;
+    doc.inline_names();
     filters::normalize(doc);
     let images = collect_images(doc);
     let mut stats = CompressStats {
