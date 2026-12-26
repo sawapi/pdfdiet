@@ -16,7 +16,7 @@
 //! feature set — seac, sbw, unknown OtherSubrs, malformed structure — makes
 //! the conversion return None and the original font is kept.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::model::{Dictionary, Document, Object, ObjectId};
 
@@ -51,8 +51,9 @@ struct Type1Font {
     is_fixed_pitch: Option<bool>,
     underline_position: Option<f64>,
     underline_thickness: Option<f64>,
-    /// None = StandardEncoding; Some = the `dup code /name put` entries.
-    encoding: Option<Vec<(u8, Vec<u8>)>>,
+    /// None = StandardEncoding; Some = the glyph name of every code, empty
+    /// for none.
+    encoding: Option<Vec<Vec<u8>>>,
     private: PrivateInfo,
     subrs: Vec<Vec<u8>>,
     /// (name, decrypted charstring) in source order.
@@ -101,10 +102,9 @@ fn parse_number(d: &[u8], i: usize) -> Option<(f64, usize)> {
     Some((v, j))
 }
 
-/// Parse `[..]` or `{..}` (or a bare number as a 1-element array) after `key`.
-fn parse_number_array(d: &[u8], key: &[u8]) -> Option<Vec<f64>> {
-    let mut i = find(d, key)? + key.len();
-    i = skip_ws(d, i);
+/// Parse `[..]` or `{..}` (or a bare number as a 1-element array) at `i`.
+fn parse_number_array(d: &[u8], i: usize) -> Option<Vec<f64>> {
+    let mut i = skip_ws(d, i);
     let close = match d.get(i) {
         Some(b'[') => b']',
         Some(b'{') => b'}',
@@ -126,41 +126,186 @@ fn parse_number_array(d: &[u8], key: &[u8]) -> Option<Vec<f64>> {
     }
 }
 
-fn parse_bool(d: &[u8], key: &[u8]) -> Option<bool> {
-    let i = find(d, key)? + key.len();
-    let i = skip_ws(d, i);
-    if d[i..].starts_with(b"true") {
-        Some(true)
-    } else if d[i..].starts_with(b"false") {
-        Some(false)
-    } else {
-        None
+fn parse_bool(d: &[u8], i: usize) -> Option<bool> {
+    match next_token(d, i)?.0 {
+        Token::Word(b"true") => Some(true),
+        Token::Word(b"false") => Some(false),
+        _ => None,
     }
 }
 
-fn parse_scalar(d: &[u8], key: &[u8]) -> Option<f64> {
-    parse_number_array(d, key)
+fn parse_scalar(d: &[u8], i: usize) -> Option<f64> {
+    parse_number_array(d, i)
         .filter(|a| a.len() == 1)
         .map(|a| a[0])
 }
 
-/// Parse a PostScript name token starting at the '/'.
-fn parse_name(d: &[u8], i: usize) -> Option<(Vec<u8>, usize)> {
-    let i = skip_ws(d, i);
-    if d.get(i) != Some(&b'/') {
-        return None;
+/// A PostScript token.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Token<'a> {
+    /// `/name`, without the slash.
+    Name(&'a [u8]),
+    /// `[`, `]`, `{` or `}`.
+    Bracket(u8),
+    /// A number or an executable name.
+    Word(&'a [u8]),
+    /// A string, or anything else that no part of a font read here has.
+    Other,
+}
+
+/// The token at or after `i`, past whitespace and comments, and the index
+/// after it. None at the end, or in a string that does not end.
+fn next_token(d: &[u8], mut i: usize) -> Option<(Token<'_>, usize)> {
+    loop {
+        match *d.get(i)? {
+            b'%' => {
+                while !matches!(d.get(i), None | Some(b'\r' | b'\n')) {
+                    i += 1;
+                }
+            }
+            b' ' | b'\t' | b'\r' | b'\n' | 0x0C | 0 => i += 1,
+            _ => break,
+        }
     }
-    let mut j = i + 1;
-    while j < d.len()
-        && !(d[j] as char).is_ascii_whitespace()
-        && !matches!(
-            d[j],
-            b'/' | b'{' | b'}' | b'(' | b')' | b'[' | b']' | b'<' | b'>' | b'%'
-        )
-    {
-        j += 1;
+    let word_end = |mut j: usize| {
+        while d.get(j).is_some_and(|c| {
+            !matches!(
+                c,
+                b' ' | b'\t'
+                    | b'\r'
+                    | b'\n'
+                    | 0x0C
+                    | 0
+                    | b'/'
+                    | b'{'
+                    | b'}'
+                    | b'('
+                    | b')'
+                    | b'['
+                    | b']'
+                    | b'<'
+                    | b'>'
+                    | b'%'
+            )
+        }) {
+            j += 1;
+        }
+        j
+    };
+    Some(match d[i] {
+        b'/' => {
+            let end = word_end(i + 1);
+            (Token::Name(&d[i + 1..end]), end)
+        }
+        c @ (b'[' | b']' | b'{' | b'}') => (Token::Bracket(c), i + 1),
+        b'(' => {
+            let mut depth = 0usize;
+            loop {
+                match *d.get(i)? {
+                    b'\\' => i += 1,
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+                if depth == 0 {
+                    break (Token::Other, i);
+                }
+            }
+        }
+        b')' | b'<' | b'>' => (Token::Other, i + 1),
+        _ => {
+            let end = word_end(i);
+            (Token::Word(&d[i..end]), end)
+        }
+    })
+}
+
+/// The index after the first `/key` token of the clear part. Comments and
+/// strings do not count, so a notice that mentions a key is not taken for it.
+fn find_key(clear: &[u8], key: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while let Some((token, next)) = next_token(clear, i) {
+        if token == Token::Name(key) {
+            return Some(next);
+        }
+        i = next;
     }
-    (j > i + 1).then(|| (d[i + 1..j].to_vec(), j))
+    None
+}
+
+/// The glyph name of every code (empty = none) as the value of /Encoding at
+/// `i` gives them; None within = StandardEncoding. The forms read are the one
+/// of the Type 1 specification (an array filled with /.notdef by a loop, then
+/// `dup <code> /<name> put` for each code) and an array written out. None for
+/// any other: an encoding that is only half understood would lose letters.
+#[allow(clippy::type_complexity)]
+fn parse_encoding(d: &[u8], mut i: usize) -> Option<Option<Vec<Vec<u8>>>> {
+    let mut next = || {
+        let (token, j) = next_token(d, i)?;
+        i = j;
+        Some(token)
+    };
+    let mut names = vec![Vec::new(); 256];
+    match next()? {
+        Token::Word(b"StandardEncoding") => {
+            return matches!(next()?, Token::Word(b"def" | b"readonly")).then_some(None);
+        }
+        Token::Bracket(b'[') => {
+            let mut code = 0;
+            loop {
+                match next()? {
+                    Token::Name(n) => {
+                        *names.get_mut(code)? = n.to_vec();
+                        code += 1;
+                    }
+                    Token::Bracket(b']') => break,
+                    _ => return None,
+                }
+            }
+            matches!(next()?, Token::Word(b"def" | b"readonly")).then_some(())?;
+        }
+        Token::Word(b"256") => {
+            (next()? == Token::Word(b"array")).then_some(())?;
+            loop {
+                match next()? {
+                    Token::Word(b"dup") => {
+                        let Token::Word(code) = next()? else {
+                            return None;
+                        };
+                        let code: u8 = std::str::from_utf8(code).ok()?.parse().ok()?;
+                        let Token::Name(name) = next()? else {
+                            return None;
+                        };
+                        (next()? == Token::Word(b"put")).then_some(())?;
+                        names[code as usize] = name.to_vec();
+                    }
+                    Token::Word(b"0") => {
+                        const FILL: [Token<'static>; 10] = [
+                            Token::Word(b"1"),
+                            Token::Word(b"255"),
+                            Token::Bracket(b'{'),
+                            Token::Word(b"1"),
+                            Token::Word(b"index"),
+                            Token::Word(b"exch"),
+                            Token::Name(b".notdef"),
+                            Token::Word(b"put"),
+                            Token::Bracket(b'}'),
+                            Token::Word(b"for"),
+                        ];
+                        for t in FILL {
+                            (next()? == t).then_some(())?;
+                        }
+                        names.fill(Vec::new());
+                    }
+                    Token::Word(b"def" | b"readonly") => break,
+                    _ => return None,
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(Some(names))
 }
 
 /// Binary entries of the form `<int> <int> RD <bytes> ..`, used by both
@@ -208,83 +353,63 @@ fn parse_type1(data: &[u8]) -> Option<Type1Font> {
     };
 
     let font_name = {
-        let i = find(clear, b"/FontName")? + 9;
-        parse_name(clear, skip_ws(clear, i))?.0
+        let Token::Name(name) = next_token(clear, find_key(clear, b"FontName")?)?.0 else {
+            return None;
+        };
+        (!name.is_empty()).then(|| name.to_vec())?
     };
-    let font_matrix = parse_number_array(clear, b"/FontMatrix").and_then(|m| {
-        let m: [f64; 6] = m.try_into().ok()?;
-        (m != [0.001, 0.0, 0.0, 0.001, 0.0, 0.0]).then_some(m)
-    });
-    let font_bbox =
-        parse_number_array(clear, b"/FontBBox").and_then(|b| <[f64; 4]>::try_from(b).ok());
-
-    // Encoding: StandardEncoding, or `dup <code> /<name> put` entries.
-    let encoding = {
-        let i = find(clear, b"/Encoding")? + 9;
-        let i = skip_ws(clear, i);
-        if clear[i..].starts_with(b"StandardEncoding") {
-            None
-        } else {
-            let mut entries = Vec::new();
-            let mut pos = i;
-            while let Some(off) = find(&clear[pos..], b"dup ") {
-                let mut j = pos + off + 4;
-                let Some((code, j2)) = parse_number(clear, j) else {
-                    pos = pos + off + 4;
-                    continue;
-                };
-                j = j2;
-                let Some((name, j3)) = parse_name(clear, j) else {
-                    pos = j;
-                    continue;
-                };
-                let j4 = skip_ws(clear, j3);
-                if !clear[j4..].starts_with(b"put") {
-                    return None;
-                }
-                if !(0.0..=255.0).contains(&code) || code.fract() != 0.0 {
-                    return None;
-                }
-                entries.push((code as u8, name));
-                pos = j4 + 3;
-            }
-            Some(entries)
+    // A matrix that cannot be read (its numbers may be computed) must not be
+    // taken for the default.
+    let font_matrix = match find_key(clear, b"FontMatrix") {
+        Some(i) => {
+            let m: [f64; 6] = parse_number_array(clear, i)?.try_into().ok()?;
+            (m != [0.001, 0.0, 0.0, 0.001, 0.0, 0.0]).then_some(m)
         }
+        None => None,
     };
+    let font_bbox = find_key(clear, b"FontBBox")
+        .and_then(|i| parse_number_array(clear, i))
+        .and_then(|b| <[f64; 4]>::try_from(b).ok());
 
-    let italic_angle = parse_scalar(clear, b"/ItalicAngle");
-    let is_fixed_pitch = parse_bool(clear, b"/isFixedPitch");
-    let underline_position = parse_scalar(clear, b"/UnderlinePosition");
-    let underline_thickness = parse_scalar(clear, b"/UnderlineThickness");
+    let encoding = parse_encoding(clear, find_key(clear, b"Encoding")?)?;
 
-    if find(clear, b"/PaintType").is_some() && parse_scalar(clear, b"/PaintType") != Some(0.0) {
+    let scalar = |key: &[u8]| parse_scalar(clear, find_key(clear, key)?);
+    let italic_angle = scalar(b"ItalicAngle");
+    let is_fixed_pitch = find_key(clear, b"isFixedPitch").and_then(|i| parse_bool(clear, i));
+    let underline_position = scalar(b"UnderlinePosition");
+    let underline_thickness = scalar(b"UnderlineThickness");
+
+    if let Some(i) = find_key(clear, b"PaintType")
+        && parse_scalar(clear, i) != Some(0.0)
+    {
         return None;
     }
 
-    let len_iv = parse_scalar(&plain, b"/lenIV").unwrap_or(4.0);
+    // The private part has binary data in it, so its keys are searched for
+    // as bytes.
+    let after = |key: &[u8]| find(&plain, key).map(|i| i + key.len());
+    let array = |key: &[u8]| parse_number_array(&plain, after(key)?);
+    let scalar = |key: &[u8]| parse_scalar(&plain, after(key)?);
+    let len_iv = scalar(b"/lenIV").unwrap_or(4.0);
     if len_iv.fract() != 0.0 || !(0.0..=16.0).contains(&len_iv) {
         return None;
     }
     let len_iv = len_iv as usize;
 
     let private = PrivateInfo {
-        blue_values: parse_number_array(&plain, b"/BlueValues"),
-        other_blues: parse_number_array(&plain, b"/OtherBlues"),
-        family_blues: parse_number_array(&plain, b"/FamilyBlues"),
-        family_other_blues: parse_number_array(&plain, b"/FamilyOtherBlues"),
-        blue_scale: parse_scalar(&plain, b"/BlueScale"),
-        blue_shift: parse_scalar(&plain, b"/BlueShift"),
-        blue_fuzz: parse_scalar(&plain, b"/BlueFuzz"),
-        std_hw: parse_number_array(&plain, b"/StdHW")
-            .filter(|a| a.len() == 1)
-            .map(|a| a[0]),
-        std_vw: parse_number_array(&plain, b"/StdVW")
-            .filter(|a| a.len() == 1)
-            .map(|a| a[0]),
-        stem_snap_h: parse_number_array(&plain, b"/StemSnapH"),
-        stem_snap_v: parse_number_array(&plain, b"/StemSnapV"),
-        force_bold: parse_bool(&plain, b"/ForceBold"),
-        language_group: parse_scalar(&plain, b"/LanguageGroup"),
+        blue_values: array(b"/BlueValues"),
+        other_blues: array(b"/OtherBlues"),
+        family_blues: array(b"/FamilyBlues"),
+        family_other_blues: array(b"/FamilyOtherBlues"),
+        blue_scale: scalar(b"/BlueScale"),
+        blue_shift: scalar(b"/BlueShift"),
+        blue_fuzz: scalar(b"/BlueFuzz"),
+        std_hw: scalar(b"/StdHW"),
+        std_vw: scalar(b"/StdVW"),
+        stem_snap_h: array(b"/StemSnapH"),
+        stem_snap_v: array(b"/StemSnapV"),
+        force_bold: after(b"/ForceBold").and_then(|i| parse_bool(&plain, i)),
+        language_group: scalar(b"/LanguageGroup"),
     };
 
     // Subrs.
@@ -315,22 +440,33 @@ fn parse_type1(data: &[u8]) -> Option<Type1Font> {
     if declared.fract() != 0.0 || declared < 1.0 || declared as usize > plain.len() / 8 {
         return None;
     }
+    // The number is only how many glyphs the dictionary was made for, and
+    // there may be more: they end where the dictionary does.
     let mut charstrings = Vec::new();
-    // Skip past the `dict dup begin` boilerplate to the first glyph.
-    while charstrings.len() < declared as usize {
-        pos = skip_ws(&plain, pos);
-        if plain.get(pos) != Some(&b'/') {
-            pos += 1;
-            if pos >= plain.len() {
+    let mut names = HashSet::new();
+    loop {
+        let Some((token, next)) = next_token(&plain, pos) else {
+            // No `end`: fine if no glyph is missing.
+            if charstrings.len() < declared as usize {
                 return None;
             }
-            continue;
-        }
-        let (name, j) = parse_name(&plain, pos)?;
-        let (len, j) = parse_number(&plain, j)?;
-        let (bytes, next) = parse_binary_entry(&plain, j, len as usize)?;
-        charstrings.push((name, decrypt(bytes, 4330, len_iv)));
+            break;
+        };
         pos = next;
+        match token {
+            Token::Word(b"end") => break,
+            Token::Name(name) => {
+                let (len, j) = parse_number(&plain, pos)?;
+                let (bytes, next) = parse_binary_entry(&plain, j, len as usize)?;
+                // Which of two glyphs with one name counts is up to the viewer.
+                if name.is_empty() || !names.insert(name) {
+                    return None;
+                }
+                charstrings.push((name.to_vec(), decrypt(bytes, 4330, len_iv)));
+                pos = next;
+            }
+            _ => {}
+        }
     }
 
     Some(Type1Font {
@@ -388,6 +524,8 @@ struct Interp<'a> {
     /// Deltas collected while inside the flex protocol.
     flex: Option<Vec<f64>>,
     moved: bool,
+    /// A moveto has begun a subpath that no closepath has ended.
+    open: bool,
     path_started: bool,
     pending_group: bool,
     ops: Vec<GOp>,
@@ -405,11 +543,19 @@ impl<'a> Interp<'a> {
         Some(std::mem::take(&mut self.stack))
     }
 
+    /// A line or curve. Only a moveto may begin a subpath (the Type 1
+    /// specification says so of closepath too); viewers draw one that has none
+    /// in different ways, and Type 2 has no way to write it.
+    fn draw(&mut self, op: GOp) -> Option<()> {
+        self.open.then(|| self.ops.push(op))
+    }
+
     fn first_move_adjust(&mut self, dx: f64, dy: f64) -> GOp {
         // hsbw leaves the current point at (sbx, 0); Type 2 starts at (0, 0),
         // so the sidebearing folds into the first moveto.
         let sbx = if self.moved { 0.0 } else { self.sbx };
         self.moved = true;
+        self.open = true;
         self.path_started = true;
         if sbx == 0.0 {
             if dx == 0.0 && dy != 0.0 {
@@ -499,37 +645,38 @@ impl<'a> Interp<'a> {
                 }
                 5 => {
                     let a = self.take(2)?;
-                    self.ops.push(GOp::Line([a[0], a[1]]));
+                    self.draw(GOp::Line([a[0], a[1]]))?;
                     i += 1;
                 }
                 6 | 7 => {
                     let a = self.take(1)?;
-                    self.ops.push(if b == 6 {
+                    self.draw(if b == 6 {
                         GOp::HLine(a[0])
                     } else {
                         GOp::VLine(a[0])
-                    });
+                    })?;
                     i += 1;
                 }
                 8 => {
                     let a = self.take(6)?;
-                    self.ops.push(GOp::Curve(a.try_into().ok()?));
+                    self.draw(GOp::Curve(a.try_into().ok()?))?;
                     i += 1;
                 }
                 30 | 31 => {
                     let a = self.take(4)?;
                     let a: [f64; 4] = a.try_into().ok()?;
-                    self.ops.push(if b == 30 {
+                    self.draw(if b == 30 {
                         GOp::VHCurve(a)
                     } else {
                         GOp::HVCurve(a)
-                    });
+                    })?;
                     i += 1;
                 }
                 9 => {
                     // closepath: Type 2 closes subpaths implicitly; the
                     // current point is unchanged, so it simply disappears.
                     self.take(0)?;
+                    self.open = false;
                     i += 1;
                 }
                 10 => {
@@ -614,7 +761,7 @@ impl<'a> Interp<'a> {
                                         d[12],
                                         d[13],
                                     ];
-                                    self.ops.push(GOp::Flex(f, args[0]));
+                                    self.draw(GOp::Flex(f, args[0]))?;
                                     // The two following `pop`s retrieve the
                                     // endpoint for setcurrentpoint.
                                     self.ps_stack.push(args[2]);
@@ -665,6 +812,7 @@ fn interpret(cs: &[u8], subrs: &[Vec<u8>], steps: &mut u64) -> Option<Glyph> {
         width: None,
         flex: None,
         moved: false,
+        open: false,
         path_started: false,
         pending_group: false,
         ops: Vec::new(),
@@ -1045,6 +1193,33 @@ fn dict_delta(out: &mut Vec<u8>, op: u16, vals: &[f64]) {
     dict_op(out, op);
 }
 
+/// Most glyphs the list of an Encoding holds (its count is one byte).
+const MAX_CODES: usize = 255;
+
+/// The first standard strings of CFF, from SID 1 on: the glyph names of
+/// StandardEncoding, in its order.
+#[rustfmt::skip]
+const STANDARD_NAMES: [&str; 149] = [
+    "space", "exclam", "quotedbl", "numbersign", "dollar", "percent", "ampersand", "quoteright",
+    "parenleft", "parenright", "asterisk", "plus", "comma", "hyphen", "period", "slash",
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+    "colon", "semicolon", "less", "equal", "greater", "question", "at",
+    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+    "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+    "bracketleft", "backslash", "bracketright", "asciicircum", "underscore", "quoteleft",
+    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
+    "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
+    "braceleft", "bar", "braceright", "asciitilde",
+    "exclamdown", "cent", "sterling", "fraction", "yen", "florin", "section", "currency",
+    "quotesingle", "quotedblleft", "guillemotleft", "guilsinglleft", "guilsinglright", "fi", "fl",
+    "endash", "dagger", "daggerdbl", "periodcentered", "paragraph", "bullet", "quotesinglbase",
+    "quotedblbase", "quotedblright", "guillemotright", "ellipsis", "perthousand", "questiondown",
+    "grave", "acute", "circumflex", "tilde", "macron", "breve", "dotaccent", "dieresis", "ring",
+    "cedilla", "hungarumlaut", "ogonek", "caron", "emdash",
+    "AE", "ordfeminine", "Lslash", "Oslash", "OE", "ordmasculine",
+    "ae", "dotlessi", "lslash", "oslash", "oe", "germandbls",
+];
+
 /// Convert a Type 1 font program to a bare CFF (Type1C) font.
 pub(crate) fn type1_to_cff(data: &[u8]) -> Option<Vec<u8>> {
     let font = parse_type1(data)?;
@@ -1065,9 +1240,9 @@ pub(crate) fn type1_to_cff(data: &[u8]) -> Option<Vec<u8>> {
     let notdef = glyphs.iter().position(|(n, _)| n == b".notdef")?;
     let mut order: Vec<usize> = vec![notdef];
     let mut codes_of: HashMap<&[u8], Vec<u8>> = HashMap::new();
-    if let Some(entries) = &font.encoding {
-        for (code, name) in entries {
-            codes_of.entry(name).or_default().push(*code);
+    if let Some(names) = &font.encoding {
+        for (code, name) in (0..=255u8).zip(names) {
+            codes_of.entry(name).or_default().push(code);
         }
         let mut encoded: Vec<(u8, usize)> = Vec::new();
         for (i, (name, _)) in glyphs.iter().enumerate() {
@@ -1109,42 +1284,47 @@ pub(crate) fn type1_to_cff(data: &[u8]) -> Option<Vec<u8>> {
     let mut charstrings: Vec<Vec<u8>> = Vec::new();
     let mut strings: Vec<Vec<u8>> = Vec::new(); // custom SIDs from 391
     let mut charset = vec![0u8]; // format 0
+    let mut sids: Vec<u16> = vec![0]; // by glyph
     for (gid, &i) in order.iter().enumerate() {
         let (name, glyph) = &glyphs[i];
         charstrings.push(emit_type2(glyph, default_width, nominal_width)?);
         if gid > 0 {
-            // All names get custom SIDs; matching against the standard
-            // strings would only save bytes, at the cost of a 391-entry
-            // table to get exactly right.
-            let sid = 391 + strings.len() as u16;
-            strings.push(name.clone());
+            // A name of StandardEncoding must have its standard SID: the
+            // predefined encoding looks glyphs up by it.
+            let sid = match STANDARD_NAMES.iter().position(|n| n.as_bytes() == name) {
+                Some(i) => 1 + i as u16,
+                None => {
+                    let sid = u16::try_from(391 + strings.len()).ok()?;
+                    strings.push(name.clone());
+                    sid
+                }
+            };
+            sids.push(sid);
             charset.extend_from_slice(&sid.to_be_bytes());
         }
     }
 
     // Encoding (custom only; StandardEncoding is the CFF default).
     let mut encoding = Vec::new();
-    if let Some(_entries) = &font.encoding {
+    if font.encoding.is_some() {
         let mut codes: Vec<u8> = Vec::new();
         let mut supplements: Vec<(u8, u16)> = Vec::new();
-        let mut ncodes = 0usize;
         for (gid, &i) in order.iter().enumerate().skip(1) {
             let name = &glyphs[i].0;
             match codes_of.get(name.as_slice()) {
-                Some(cs) if ncodes == gid - 1 => {
+                Some(cs) if gid <= MAX_CODES => {
                     codes.push(cs[0]);
-                    ncodes += 1;
                     // A glyph encoded at several codes needs supplements.
-                    let sid = 391 + (gid as u16 - 1);
-                    for &extra in &cs[1..] {
-                        supplements.push((extra, sid));
-                    }
+                    supplements.extend(cs[1..].iter().map(|&extra| (extra, sids[gid])));
                 }
-                _ => break, // unencoded tail
+                // One glyph more than there is room for: 256 codes, each with
+                // a glyph of its own.
+                Some(cs) => supplements.extend(cs.iter().map(|&code| (code, sids[gid]))),
+                None => break, // unencoded tail
             }
         }
         encoding.push(if supplements.is_empty() { 0u8 } else { 0x80 });
-        encoding.push(ncodes as u8);
+        encoding.push(codes.len() as u8);
         encoding.extend_from_slice(&codes);
         if !supplements.is_empty() {
             encoding.push(supplements.len() as u8);
@@ -1284,8 +1464,6 @@ pub(crate) fn type1_to_cff(data: &[u8]) -> Option<Vec<u8>> {
 // ---------------------------------------------------------------------------
 // PDF integration.
 
-/// Convert every eligible Type 1 program (FontDescriptor /FontFile) to CFF
-/// (/FontFile3, Subtype /Type1C). Returns (fonts converted, bytes saved).
 /// Do the stream's /Length1, /Length2 and /Length3 describe the program
 /// exactly as the converter splits it? Length1 must end where the converter
 /// starts decrypting (right after `eexec` and its whitespace), and the three
@@ -1311,23 +1489,35 @@ fn type1_lengths_consistent(dict: &Dictionary, data: &[u8]) -> bool {
     l1 as usize == enc_start && (l1 + l2 + l3) as usize == data.len()
 }
 
+/// Convert every eligible Type 1 program (FontDescriptor /FontFile) to CFF
+/// (/FontFile3, Subtype /Type1C). Returns (fonts converted, bytes saved).
 pub(crate) fn convert_type1_fonts(doc: &mut Document, log: &mut Vec<String>) -> (usize, i64) {
-    // program -> descriptors referencing it (shared programs update all).
-    let mut programs: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
-    for (&id, obj) in &doc.objects {
-        let Object::Dictionary(dict) = obj else {
-            continue;
-        };
-        if !matches!(dict.get(b"Type"), Ok(Object::Name(n)) if n == b"FontDescriptor") {
-            continue;
-        }
-        if let Ok(Object::Reference(fid)) = dict.get(b"FontFile") {
-            programs.entry(*fid).or_default().push(id);
-        }
+    // program -> how often it is a /FontFile, and how often it is referred to
+    // at all. A descriptor counts wherever it is written and whatever /Type it
+    // gives: one that was missed would still call the program Type 1.
+    let mut programs: HashMap<ObjectId, (usize, usize)> = HashMap::new();
+    for obj in doc.objects.values() {
+        each_dict(obj, &mut |d| {
+            if let Ok(Object::Reference(id)) = d.get(b"FontFile") {
+                programs.entry(*id).or_default().0 += 1;
+            }
+        });
     }
-    let mut ids: Vec<ObjectId> = programs.keys().copied().collect();
+    for obj in doc.objects.values() {
+        each_reference(obj, &mut |id| {
+            if let Some((_, all)) = programs.get_mut(&id) {
+                *all += 1;
+            }
+        });
+    }
+    let mut ids: Vec<ObjectId> = programs
+        .iter()
+        .filter(|(_, (as_file, all))| as_file == all)
+        .map(|(&id, _)| id)
+        .collect();
     ids.sort();
 
+    let mut done: HashSet<ObjectId> = HashSet::new();
     let mut converted = 0usize;
     let mut saved = 0i64;
     for program_id in ids {
@@ -1381,12 +1571,7 @@ pub(crate) fn convert_type1_fonts(doc: &mut Document, log: &mut Vec<String>) -> 
             continue;
         }
         doc.objects.insert(program_id, Object::Stream(new_stream));
-        for &desc in &programs[&program_id] {
-            if let Some(Object::Dictionary(d)) = doc.objects.get_mut(&desc) {
-                d.remove(b"FontFile");
-                d.set("FontFile3", Object::Reference(program_id));
-            }
-        }
+        done.insert(program_id);
         log.push(format!(
             "font program {} {}: Type1 -> CFF, {} -> {} bytes stored",
             program_id.0, program_id.1, old_stored, new_stored
@@ -1394,7 +1579,54 @@ pub(crate) fn convert_type1_fonts(doc: &mut Document, log: &mut Vec<String>) -> 
         saved += old_stored as i64 - new_stored as i64;
         converted += 1;
     }
+    if !done.is_empty() {
+        for obj in doc.objects.values_mut() {
+            repoint(obj, &done);
+        }
+    }
     (converted, saved)
+}
+
+/// Call `f` for every dictionary in `obj`, itself included. (Objects nest no
+/// deeper than the loader reads them.)
+fn each_dict(obj: &Object, f: &mut impl FnMut(&Dictionary)) {
+    let dict = match obj {
+        Object::Array(a) => return a.iter().for_each(|o| each_dict(o, f)),
+        Object::Dictionary(d) => d,
+        Object::Stream(s) => &s.dict,
+        _ => return,
+    };
+    f(dict);
+    dict.iter().for_each(|(_, o)| each_dict(o, f));
+}
+
+/// Call `f` for every reference in `obj`.
+fn each_reference(obj: &Object, f: &mut impl FnMut(ObjectId)) {
+    match obj {
+        Object::Reference(id) => f(*id),
+        Object::Array(a) => a.iter().for_each(|o| each_reference(o, f)),
+        Object::Dictionary(d) => d.iter().for_each(|(_, o)| each_reference(o, f)),
+        Object::Stream(s) => s.dict.iter().for_each(|(_, o)| each_reference(o, f)),
+        _ => {}
+    }
+}
+
+/// Make every /FontFile that is one of `programs` a /FontFile3.
+fn repoint(obj: &mut Object, programs: &HashSet<ObjectId>) {
+    let dict = match obj {
+        Object::Array(a) => return a.iter_mut().for_each(|o| repoint(o, programs)),
+        Object::Dictionary(d) => d,
+        Object::Stream(s) => &mut s.dict,
+        _ => return,
+    };
+    if let Ok(Object::Reference(id)) = dict.get(b"FontFile")
+        && programs.contains(id)
+    {
+        let id = *id;
+        dict.remove(b"FontFile");
+        dict.set("FontFile3", Object::Reference(id));
+    }
+    dict.iter_mut().for_each(|(_, o)| repoint(o, programs));
 }
 
 #[cfg(test)]
@@ -1453,6 +1685,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::model::Stream;
 
     /// Inverse of `decrypt`, for building test fonts.
     fn encrypt(plain: &[u8], key: u16, lead: usize) -> Vec<u8> {
@@ -1637,6 +1870,317 @@ mod tests {
         let (tops, at) = read_index(&cff, at);
         assert_eq!(tops.len(), 1);
         let (strings, _) = read_index(&cff, at);
-        assert_eq!(strings, vec![b"a".to_vec()]);
+        assert!(strings.is_empty()); // "a" is a standard string
+    }
+
+    const FILL: &str = "256 array\n0 1 255 {1 index exch /.notdef put} for\n";
+
+    /// A charstring: 0 500 hsbw, `body`, endchar.
+    fn glyph(body: &[u8]) -> Vec<u8> {
+        let mut cs = vec![139, 248, 136, 13];
+        cs.extend_from_slice(body);
+        cs.push(14);
+        cs
+    }
+
+    /// 10 hmoveto 20 vlineto closepath
+    const DOT: [u8; 5] = [149, 22, 159, 7, 9];
+
+    /// A Type 1 font: what /Encoding is, the glyphs, the length /CharStrings
+    /// gives, and what follows the last glyph.
+    fn type1(encoding: &str, glyphs: &[(&str, Vec<u8>)], declared: usize, tail: &str) -> Vec<u8> {
+        let mut plain = format!("/Private\n2 index /CharStrings {declared} dict dup begin\n");
+        let mut plain = std::mem::take(&mut plain).into_bytes();
+        for (name, cs) in glyphs {
+            let cs = encrypt(cs, 4330, 4);
+            plain.extend_from_slice(format!("/{name} {} RD ", cs.len()).as_bytes());
+            plain.extend_from_slice(&cs);
+            plain.extend_from_slice(b" ND\n");
+        }
+        plain.extend_from_slice(tail.as_bytes());
+        let mut font = format!(
+            "%!PS-AdobeFont-1.0: Mini\n/FontName /Mini def\n/PaintType 0 def\n\
+             /FontMatrix [0.001 0 0 0.001 0 0] def\n/Encoding {encoding}\ncurrentfile eexec\n"
+        )
+        .into_bytes();
+        font.extend_from_slice(&encrypt(&plain, 55665, 4));
+        font
+    }
+
+    fn glyphs(names: &[&'static str]) -> Vec<(&'static str, Vec<u8>)> {
+        let mut g = vec![(".notdef", glyph(&[]))];
+        g.extend(names.iter().map(|&n| (n, glyph(&DOT))));
+        g
+    }
+
+    /// What a reader of the CFF specification finds: the SID of each glyph,
+    /// the custom strings, and the glyph of each code (None = the font has the
+    /// predefined StandardEncoding).
+    #[allow(clippy::type_complexity)]
+    fn read_cff(cff: &[u8]) -> (Vec<u16>, Vec<Vec<u8>>, Option<Vec<usize>>) {
+        let (_, at) = read_index(cff, 4);
+        let (tops, at) = read_index(cff, at);
+        let (strings, _) = read_index(cff, at);
+        let top = crate::cffsubset::parse_dict(&tops[0]).unwrap();
+        let int = |op| crate::cffsubset::single_int(&top, op);
+        let count = read_index(cff, int(17).unwrap()).0.len();
+        let charset = int(15).unwrap();
+        assert_eq!(cff[charset], 0);
+        let be = |at: usize| u16::from_be_bytes([cff[at], cff[at + 1]]);
+        let mut sids = vec![0];
+        sids.extend((0..count - 1).map(|i| be(charset + 1 + i * 2)));
+        let encoding = int(16).map(|at| {
+            let mut codes = vec![0; 256];
+            assert_eq!(cff[at] & 0x7F, 0);
+            let n = cff[at + 1] as usize;
+            for i in 0..n {
+                codes[cff[at + 2 + i] as usize] = i + 1;
+            }
+            if cff[at] & 0x80 != 0 {
+                let at = at + 2 + n;
+                for i in 0..cff[at] as usize {
+                    let sid = be(at + 2 + i * 3);
+                    codes[cff[at + 1 + i * 3] as usize] =
+                        sids.iter().position(|&s| s == sid).unwrap();
+                }
+            }
+            codes
+        });
+        (sids, strings, encoding)
+    }
+
+    #[test]
+    fn encodings_are_read_as_postscript_or_not_at_all() {
+        let read = |text: &str| -> Option<Option<Vec<(usize, String)>>> {
+            Some(parse_encoding(text.as_bytes(), 0)?.map(|names| {
+                names
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| !n.is_empty())
+                    .map(|(c, n)| (c, String::from_utf8(n.clone()).unwrap()))
+                    .collect()
+            }))
+        };
+        let of = |pairs: &[(usize, &str)]| {
+            Some(Some(
+                pairs.iter().map(|&(c, n)| (c, n.to_string())).collect(),
+            ))
+        };
+        assert_eq!(read(" StandardEncoding def"), Some(None));
+        let ab = of(&[(65, "A"), (66, "B")]);
+        for body in [
+            "dup 65 /A put\ndup 66 /B put\nreadonly def",
+            "dup\n65/A put dup\t66\r/B\nput def",
+            "% dup 67 /C put\ndup 65 /A put %dup 65 /C put\ndup 66 /B put readonly def",
+            // The loop clears what came before it.
+            "dup 67 /C put 0 1 255{1 index exch/.notdef put}for dup 65 /A put dup 66 /B put def",
+            // The last one counts.
+            "dup 65 /C put dup 66 /B put dup 65 /A put def dup 65 /D put",
+        ] {
+            assert_eq!(read(&format!("{FILL}{body}")), ab, "{body}");
+        }
+        assert_eq!(
+            read("[/a /b/c] readonly def"),
+            of(&[(0, "a"), (1, "b"), (2, "c")])
+        );
+        for text in [
+            "ISOLatin1Encoding def",
+            "StandardEncoding 256 array copy def",
+            "StandardEncoding",
+            "255 array def",
+            "[/a 7] def",
+            "[/a",
+            "256 array 0 1 255 {1 index exch /space put} for def",
+        ] {
+            assert_eq!(read(text), None, "{text}");
+        }
+        for body in [
+            "dup 8#101 /A put def",
+            "dup 256 /A put def",
+            "dup 65 (A) put def",
+            "dup 65 /A pop def",
+            "dup 65 /A put",
+            "Other def",
+        ] {
+            assert_eq!(read(&format!("{FILL}{body}")), None, "{body}");
+        }
+        assert_eq!(read(&format!("[{}] def", "/a ".repeat(257))), None);
+    }
+
+    #[test]
+    fn keys_in_comments_and_strings_do_not_count() {
+        let text = b"%/Key 1\n/Note (\\) /Key 2 (/Key 3) /Key 6 ) def /Keys 4 /Key 5";
+        assert_eq!(
+            parse_scalar(text, find_key(text, b"Key").unwrap()),
+            Some(5.0)
+        );
+        assert_eq!(find_key(b"(/Key 1", b"Key"), None);
+    }
+
+    #[test]
+    fn a_matrix_that_is_computed_is_not_the_default() {
+        let font = type1("StandardEncoding def", &glyphs(&["A"]), 2, "end\n");
+        let text = String::from_utf8_lossy(&font).into_owned();
+        assert!(type1_to_cff(&font).is_some());
+        let at = text.find("[0.001 ").unwrap();
+        let mut odd = font[..at].to_vec();
+        odd.extend_from_slice(b"[1 2000 div ");
+        odd.extend_from_slice(&font[at + 7..]);
+        assert!(type1_to_cff(&odd).is_none());
+    }
+
+    #[test]
+    fn glyphs_past_the_declared_number_are_kept() {
+        let names = ["A", "B", "one"];
+        let count = |declared, tail| {
+            Some(
+                parse_type1(&type1(
+                    "StandardEncoding def",
+                    &glyphs(&names),
+                    declared,
+                    tail,
+                ))?
+                .charstrings
+                .len(),
+            )
+        };
+        assert_eq!(count(1, "end\nend\nreadonly put\n"), Some(4));
+        assert_eq!(count(9, "end\nend\nreadonly put\n"), Some(4));
+        assert_eq!(count(4, ""), Some(4)); // nothing is missing
+        assert_eq!(count(5, ""), None); // cut off
+        let twice = glyphs(&["A", "B", "A"]);
+        assert!(parse_type1(&type1("StandardEncoding def", &twice, 4, "end")).is_none());
+    }
+
+    #[test]
+    fn standard_names_have_their_standard_strings() {
+        // CFF specification, Appendix A.
+        for (sid, name) in [
+            (1, "space"),
+            (8, "quoteright"),
+            (34, "A"),
+            (66, "a"),
+            (95, "asciitilde"),
+            (96, "exclamdown"),
+            (109, "fi"),
+            (124, "grave"),
+            (137, "emdash"),
+            (138, "AE"),
+            (149, "germandbls"),
+        ] {
+            assert_eq!(STANDARD_NAMES[sid - 1], name);
+        }
+        let g = glyphs(&["mine", "B", "yours", "A"]);
+        let cff = type1_to_cff(&type1("StandardEncoding def", &g, 5, "end")).unwrap();
+        let (sids, strings, encoding) = read_cff(&cff);
+        assert_eq!(sids, [0, 391, 35, 392, 34]);
+        assert_eq!(strings, [b"mine".to_vec(), b"yours".to_vec()]);
+        assert_eq!(encoding, None);
+    }
+
+    #[test]
+    fn every_code_finds_its_glyph() {
+        let names: Vec<&'static str> = (0..256)
+            .map(|i| &*Box::leak(format!("c{i}").into_boxed_str()))
+            .collect();
+        let g = glyphs(&names);
+        // Glyphs by name of the converted font, by code.
+        let shown = |puts: &str| -> Vec<String> {
+            let font = type1(&format!("{FILL}{puts}readonly def"), &g, 257, "end");
+            let (sids, strings, encoding) = read_cff(&type1_to_cff(&font).unwrap());
+            assert_eq!(sids.len(), 257);
+            encoding
+                .unwrap()
+                .iter()
+                .map(|&gid| match sids[gid] {
+                    0 => String::new(),
+                    sid => String::from_utf8(strings[sid as usize - 391].clone()).unwrap(),
+                })
+                .collect()
+        };
+        let put = |code: usize, name: usize| format!("dup {code} /c{name} put\n");
+        // As many codes as there are, each with its own glyph.
+        let all: String = (0..256).map(|i| put(i, (i * 7) % 256)).collect();
+        let expected: Vec<String> = (0..256).map(|i| format!("c{}", (i * 7) % 256)).collect();
+        assert_eq!(shown(&all), expected);
+        // All codes with one glyph.
+        let same: String = (0..256).map(|i| put(i, 9)).collect();
+        assert_eq!(shown(&same), vec!["c9"; 256]);
+        // A code given twice has only the last glyph.
+        let mut expected = vec![String::new(); 256];
+        expected[65] = "c2".into();
+        expected[66] = "c1".into();
+        let twice = [put(65, 1), put(66, 1), put(65, 2)].concat();
+        assert_eq!(shown(&twice), expected);
+    }
+
+    #[test]
+    fn a_path_must_begin_with_a_moveto() {
+        let ok = |body: &[u8]| interpret(&glyph(body), &[], &mut MAX_FONT_STEPS.clone()).is_some();
+        let hmove = [149, 22];
+        // The five ways to draw, by their operands and operator.
+        for draw in [
+            &[140, 140, 5][..],
+            &[140, 6],
+            &[140, 7],
+            &[140, 140, 140, 140, 140, 140, 8],
+            &[140, 140, 140, 140, 30],
+            &[140, 140, 140, 140, 31],
+        ] {
+            assert!(!ok(draw));
+            assert!(ok(&[&hmove, draw, draw, &[9]].concat()));
+            assert!(!ok(&[&hmove, draw, &[9], draw].concat()));
+            assert!(ok(&[&hmove, draw, &[9], &hmove, draw].concat()));
+        }
+    }
+
+    fn dict(pairs: Vec<(&str, Object)>) -> Dictionary {
+        let mut d = Dictionary::new();
+        for (k, v) in pairs {
+            d.set(k, v);
+        }
+        d
+    }
+
+    #[test]
+    fn everything_that_uses_a_program_learns_of_its_new_form() {
+        // The program is padded so that converting it saves something.
+        let g: Vec<_> = (0..200)
+            .map(|i| &*Box::leak(format!("glyph{i}").into_boxed_str()))
+            .collect();
+        let font = type1("StandardEncoding def", &glyphs(&g), 201, "end\n");
+        let clear = find(&font, b"eexec").unwrap() + 6;
+        let run = |extra: Option<&str>| {
+            let mut doc = Document::with_version("1.5");
+            let program = doc.add_object(Stream::new(
+                dict(vec![
+                    ("Length1", (clear as i64).into()),
+                    ("Length2", ((font.len() - clear) as i64).into()),
+                ]),
+                font.clone(),
+            ));
+            let file = || dict(vec![("FontFile", Object::Reference(program))]);
+            let mut typed = file();
+            typed.set("Type", Object::Name(b"FontDescriptor".to_vec()));
+            let mut ids = vec![doc.add_object(typed), doc.add_object(file())];
+            ids.push(doc.add_object(dict(vec![("FontDescriptor", file().into())])));
+            ids.push(doc.add_object(Object::Array(vec![file().into()])));
+            if let Some(key) = extra {
+                doc.add_object(dict(vec![(key, Object::Reference(program))]));
+            }
+            let done = convert_type1_fonts(&mut doc, &mut Vec::new()).0;
+            let mut files = [0, 0];
+            for id in ids {
+                each_dict(&doc.objects[&id], &mut |d| {
+                    files[0] += d.has(b"FontFile") as usize;
+                    files[1] += d.has(b"FontFile3") as usize;
+                });
+            }
+            let form = doc.get_object(program).unwrap().as_stream().unwrap();
+            (done, files, form.dict.has_subtype(b"Type1C"))
+        };
+        assert_eq!(run(None), (1, [0, 4], true));
+        // Something else that uses it may not expect the new form.
+        assert_eq!(run(Some("FontFile2")), (0, [4, 0], false));
     }
 }

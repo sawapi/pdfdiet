@@ -608,60 +608,67 @@ fn descriptor_program(doc: &Document, desc: &Dictionary) -> Option<ObjectId> {
 fn used_gids(
     class: &FontClass,
     strings: &HashSet<Vec<u8>>,
-    program: &[u8],
+    cmap: &mut CmapIndex,
 ) -> Option<BTreeSet<u16>> {
-    let cmap = CmapIndex::parse(program);
     let mut gids = BTreeSet::new();
-    for s in strings {
-        match class {
-            FontClass::SimpleWinAnsi { differences } => {
-                for &code in s {
-                    let uni = match differences.get(&code) {
-                        Some(&u) => Some(u),
-                        None => winansi_to_unicode(code),
-                    };
-                    let mut found = false;
-                    if let Some(u) = uni
-                        && let Some(g) = cmap.lookup(3, 1, u as u32)
-                    {
+    // Every code once, however long the text is.
+    let mut shown = [false; 256];
+    if !matches!(class, FontClass::CidIdentity { .. }) {
+        for &code in strings.iter().flatten() {
+            shown[code as usize] = true;
+        }
+    }
+    let codes = || (0..=255u8).filter(|&c| shown[c as usize]);
+    match class {
+        FontClass::SimpleWinAnsi { differences } => {
+            for code in codes() {
+                let uni = match differences.get(&code) {
+                    Some(&u) => Some(u),
+                    None => winansi_to_unicode(code),
+                };
+                let mut found = false;
+                if let Some(u) = uni
+                    && let Some(g) = cmap.lookup(3, 1, u as u32)
+                {
+                    gids.insert(g);
+                    found = true;
+                }
+                // Symbolic-style fallbacks some viewers try:
+                for (p, e, c) in [
+                    (3u16, 0u16, 0xF000 + code as u32),
+                    (3, 0, code as u32),
+                    (1, 0, code as u32),
+                ] {
+                    if let Some(g) = cmap.lookup(p, e, c) {
                         gids.insert(g);
                         found = true;
                     }
-                    // Symbolic-style fallbacks some viewers try:
-                    for (p, e, c) in [
-                        (3u16, 0u16, 0xF000 + code as u32),
-                        (3, 0, code as u32),
-                        (1, 0, code as u32),
-                    ] {
-                        if let Some(g) = cmap.lookup(p, e, c) {
-                            gids.insert(g);
-                            found = true;
-                        }
-                    }
-                    if !found {
-                        return None;
-                    }
+                }
+                if !found {
+                    return None;
                 }
             }
-            FontClass::SimpleSymbolic => {
-                for &code in s {
-                    let mut found = false;
-                    for (p, e, c) in [
-                        (3u16, 0u16, 0xF000 + code as u32),
-                        (3, 0, code as u32),
-                        (1, 0, code as u32),
-                    ] {
-                        if let Some(g) = cmap.lookup(p, e, c) {
-                            gids.insert(g);
-                            found = true;
-                        }
-                    }
-                    if !found {
-                        return None;
+        }
+        FontClass::SimpleSymbolic => {
+            for code in codes() {
+                let mut found = false;
+                for (p, e, c) in [
+                    (3u16, 0u16, 0xF000 + code as u32),
+                    (3, 0, code as u32),
+                    (1, 0, code as u32),
+                ] {
+                    if let Some(g) = cmap.lookup(p, e, c) {
+                        gids.insert(g);
+                        found = true;
                     }
                 }
+                if !found {
+                    return None;
+                }
             }
-            FontClass::CidIdentity { cid_to_gid } => {
+        }
+        FontClass::CidIdentity { cid_to_gid } => {
+            for s in strings {
                 if s.len() % 2 != 0 {
                     return None;
                 }
@@ -700,6 +707,9 @@ pub(crate) struct CmapIndex {
     /// (platform, encoding, absolute subtable offset)
     pub(crate) subtables: Vec<(u16, u16, usize)>,
     pub(crate) data: Vec<u8>,
+    /// What lookups found. A lookup may read a long table, and many fonts may
+    /// share a program.
+    found: HashMap<(u16, u16, u32), Option<u16>>,
 }
 
 impl CmapIndex {
@@ -721,13 +731,27 @@ impl CmapIndex {
                 }
             }
         }
-        CmapIndex { subtables, data }
+        CmapIndex {
+            subtables,
+            data,
+            found: HashMap::new(),
+        }
     }
 
     /// Look `code` up in the (platform, encoding) subtable; None when the
     /// subtable is absent, the format is unsupported, or the code unmapped.
     /// Glyph 0 is treated as unmapped (it is kept unconditionally anyway).
-    pub(crate) fn lookup(&self, platform: u16, encoding: u16, code: u32) -> Option<u16> {
+    pub(crate) fn lookup(&mut self, platform: u16, encoding: u16, code: u32) -> Option<u16> {
+        let key = (platform, encoding, code);
+        if let Some(&gid) = self.found.get(&key) {
+            return gid;
+        }
+        let gid = self.read(platform, encoding, code);
+        self.found.insert(key, gid);
+        gid
+    }
+
+    fn read(&self, platform: u16, encoding: u16, code: u32) -> Option<u16> {
         let &(_, _, off) = self
             .subtables
             .iter()
@@ -833,7 +857,8 @@ pub(crate) fn find_table(font: &[u8], tag: &[u8; 4]) -> Option<(usize, usize)> {
     None
 }
 
-/// Tables that never index by glyph id: safe to carry over unchanged.
+/// Tables that never index by glyph id: safe to carry over unchanged, but
+/// for the glyph names in `post` (see truncate_post).
 const CARRY_TABLES: &[&[u8; 4]] = &[
     b"cmap", b"cvt ", b"fpgm", b"prep", b"name", b"post", b"OS/2", b"gasp", b"PCLT", b"STAT",
 ];
@@ -899,6 +924,17 @@ fn truncate_truetype(font: &[u8], count: u16, keep: Option<&BTreeSet<u16>>) -> O
     }
 
     // glyf/loca: glyph data below the cutoff is carried over verbatim.
+    // Offsets must not go backwards anywhere: the data of a glyph could then
+    // lie past the cutoff, and overlapping glyphs would each be copied in
+    // full, growing the table far beyond its size.
+    let mut prev = 0;
+    for i in 0..=old_count {
+        let v = loca_at(i)?;
+        if v < prev {
+            return None;
+        }
+        prev = v;
+    }
     let glyf_end = loca_at(count)?;
     if glyf_end > glyf_l {
         return None;
@@ -920,16 +956,6 @@ fn truncate_truetype(font: &[u8], count: u16, keep: Option<&BTreeSet<u16>>) -> O
         }
         Some(keep) => {
             // Rebuilt glyph by glyph, long offsets, each glyph 4-aligned.
-            // Offsets must not go backwards: overlapping glyphs would each
-            // be copied in full, growing the table far beyond its size.
-            let mut prev = 0;
-            for i in 0..=count {
-                let v = loca_at(i)?;
-                if v < prev {
-                    return None;
-                }
-                prev = v;
-            }
             out_long = true;
             new_glyf = Vec::new();
             for i in 0..count {
@@ -1039,6 +1065,10 @@ fn truncate_truetype(font: &[u8], count: u16, keep: Option<&BTreeSet<u16>>) -> O
             b"head" => new_head.clone(),
             b"vhea" => vertical.as_ref()?.0.clone(),
             b"vmtx" => vertical.as_ref()?.1.clone(),
+            b"post" => {
+                let (o, l) = find_table(font, b"post")?;
+                truncate_post(font.get(o..o + l)?, old_count, count)?
+            }
             _ => {
                 let (o, l) = find_table(font, &tag)?;
                 font.get(o..o + l)?.to_vec()
@@ -1047,6 +1077,43 @@ fn truncate_truetype(font: &[u8], count: u16, keep: Option<&BTreeSet<u16>>) -> O
         tables.push((tag, content));
     }
     Some(assemble_font(&tables))
+}
+
+/// A `post` table for the first `count` of `old_count` glyphs. The formats
+/// that name glyphs start with their number, which must be that of `maxp`:
+/// otherwise viewers ignore the names, and may find glyphs by name only. None
+/// = the table cannot be read.
+fn truncate_post(post: &[u8], old_count: usize, count: usize) -> Option<Vec<u8>> {
+    const HEADER: usize = 32;
+    /// Names that need no string: the Macintosh glyph order.
+    const MAC_NAMES: usize = 258;
+    let named = match be32(post, 0)? {
+        0x0002_0000 => 2,
+        0x0002_5000 => 1, // an offset per glyph, of one byte
+        _ => return Some(post.to_vec()),
+    };
+    if be16(post, HEADER)? as usize != old_count {
+        return Some(post.to_vec()); // ignored as it is
+    }
+    let list = HEADER + 2;
+    let mut out = post.get(..HEADER)?.to_vec();
+    out.extend_from_slice(&(count as u16).to_be_bytes());
+    out.extend_from_slice(post.get(list..list + count * named)?);
+    if named == 1 {
+        return Some(out);
+    }
+    // The strings of glyphs that are gone usually come last.
+    let used = (0..count)
+        .filter_map(|g| (be16(post, list + g * 2)? as usize + 1).checked_sub(MAC_NAMES))
+        .max()
+        .unwrap_or(0);
+    let start = list + old_count * 2;
+    let mut end = start;
+    for _ in 0..used {
+        end += 1 + *post.get(end)? as usize;
+    }
+    out.extend_from_slice(post.get(start..end)?);
+    Some(out)
 }
 
 fn table_checksum(data: &[u8]) -> u32 {
@@ -1355,10 +1422,11 @@ fn subset_truetype_fonts_in(
         };
         keep.insert(0);
         let mut resolvable = true;
+        let mut cmap = CmapIndex::parse(&font);
         for (fid, class) in &programs[&program_id] {
             let empty = HashSet::new();
             let strings = usage.strings.get(fid).unwrap_or(&empty);
-            match used_gids(class, strings, &font) {
+            match used_gids(class, strings, &mut cmap) {
                 Some(gids) => keep.extend(gids),
                 None => {
                     resolvable = false;
@@ -1721,7 +1789,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![1, 2, 4]
         );
-        let cmap = CmapIndex::parse(&font);
+        let mut cmap = CmapIndex::parse(&font);
         assert_eq!(cmap.lookup(3, 1, 0x41), Some(1));
         assert_eq!(cmap.lookup(3, 1, 0x42), None);
         assert_eq!(cmap.lookup(3, 0, 0x41), None); // subtable absent
@@ -1733,6 +1801,105 @@ mod tests {
         let mut keep: BTreeSet<u16> = [0u16, 2].into_iter().collect();
         add_composite_closure(&font, &mut keep).unwrap();
         assert!(keep.contains(&4), "composite component must be kept");
+    }
+
+    #[test]
+    fn glyph_names_are_cut_with_the_glyphs() {
+        let post = |format: u32, count: u16, rest: &[u8]| {
+            let mut t = format.to_be_bytes().to_vec();
+            t.resize(32, 7);
+            t.extend_from_slice(&count.to_be_bytes());
+            t.extend_from_slice(rest);
+            t
+        };
+        // Glyphs 0 .notdef, 1 "bb", 2 "a", 3 A (a Macintosh name), 4 "ccc".
+        let list = |ids: &[u16]| ids.iter().flat_map(|i| i.to_be_bytes()).collect::<Vec<_>>();
+        let names = [&list(&[0, 259, 258, 36, 260])[..], b"\x01a\x02bb\x03ccc"].concat();
+        let full = post(0x0002_0000, 5, &names);
+        assert_eq!(truncate_post(&full, 5, 5).unwrap(), full);
+        let cut = |count, ids: &[u16], text: &[u8]| {
+            assert_eq!(
+                truncate_post(&full, 5, count as usize).unwrap(),
+                post(0x0002_0000, count, &[&list(ids), text].concat())
+            );
+        };
+        cut(4, &[0, 259, 258, 36], b"\x01a\x02bb");
+        cut(1, &[0], b"");
+        // One byte a glyph; none; a number that is not the font's.
+        let short = post(0x0002_5000, 5, &[1, 2, 3, 4, 5]);
+        assert_eq!(
+            truncate_post(&short, 5, 2).unwrap(),
+            post(0x0002_5000, 2, &[1, 2])
+        );
+        let none = post(0x0003_0000, 5, &[]);
+        assert_eq!(truncate_post(&none, 5, 2).unwrap(), none);
+        assert_eq!(truncate_post(&full, 6, 2).unwrap(), full);
+        // Names that are not all there.
+        assert_eq!(truncate_post(&full[..full.len() - 9], 5, 4), None);
+        assert_eq!(truncate_post(&full[..40], 5, 5), None);
+
+        // The whole font.
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = table_tags(&mini_font())
+            .unwrap()
+            .iter()
+            .map(|t| {
+                let font = mini_font();
+                let (o, l) = find_table(&font, t).unwrap();
+                (*t, font[o..o + l].to_vec())
+            })
+            .collect();
+        tables.push((*b"post", full));
+        let out = truncate_truetype(&assemble_font(&tables), 2, None).unwrap();
+        let (o, _) = find_table(&out, b"post").unwrap();
+        assert_eq!(be16(&out, o + 32), Some(2));
+    }
+
+    #[test]
+    fn outlines_that_are_not_in_order_are_left_alone() {
+        // Glyph 1 after glyph 4 in the table: cutting at glyph 2 would keep
+        // only what is before glyph 2's start.
+        let mut font = mini_font();
+        let (o, _) = find_table(&font, b"loca").unwrap();
+        for (i, v) in [30u32, 30, 0, 18, 18, 30].iter().enumerate() {
+            font[o + i * 4..o + i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+        }
+        assert_eq!(truncate_truetype(&font, 2, None), None);
+        assert_eq!(truncate_truetype(&font, 1, None), None);
+        assert_eq!(truncate_truetype(&font, 5, None), None);
+    }
+
+    #[test]
+    fn long_text_looks_every_code_up_once() {
+        // 4,000 segments, none of which has the code, and 4 million codes.
+        let segments = 4000usize;
+        let mut sub = vec![0u8; 16 + segments * 8];
+        sub[1] = 4;
+        sub[6..8].copy_from_slice(&(segments as u16 * 2).to_be_bytes());
+        let mut cmap = CmapIndex {
+            subtables: vec![(1, 0, 0), (3, 1, sub.len()), (3, 0, sub.len())],
+            data: [
+                {
+                    let mut t = vec![0u8; 262];
+                    t[6 + 65] = 1;
+                    t.resize(sub.len(), 0);
+                    t
+                },
+                sub,
+            ]
+            .concat(),
+            found: HashMap::new(),
+        };
+        let strings = HashSet::from([vec![65u8; 4_000_000]]);
+        let class = FontClass::SimpleWinAnsi {
+            differences: HashMap::new(),
+        };
+        let t = std::time::Instant::now();
+        for _ in 0..3 {
+            let gids = used_gids(&class, &strings, &mut cmap).unwrap();
+            assert_eq!(gids, BTreeSet::from([1]));
+        }
+        assert_eq!(cmap.found.len(), 4); // one per subtable and code tried
+        assert!(t.elapsed().as_secs() < 2);
     }
 
     #[test]

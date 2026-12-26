@@ -21,7 +21,8 @@
 //!   they both map, and glyph names (post) must agree or be absent;
 //! - no descriptor carries a /CIDSet, which would have to describe the
 //!   program exactly;
-//! - outlines present in several subsets are byte-identical, and every
+//! - outlines present in several subsets are byte-identical and have the
+//!   same metrics, and every
 //!   composite glyph's components are present in the subset providing it;
 //! - every table other than the per-glyph ones rebuilt here, the identity
 //!   tables carried over from the first subset, and acceleration tables
@@ -253,10 +254,11 @@ fn union_cid_truetype_subsets_in(
 }
 
 /// Split a group into subgroups whose members agree on the metrics of
-/// every glyph that none of them draws an outline for (the space, say).
-/// Text extraction reads word gaps off those advances, and subsetters zero
-/// the metrics of glyphs a subset does not use, so subsets that disagree
-/// there must keep their own programs. Greedy, in object order; members
+/// every glyph that none of them draws an outline for (the space, say) or
+/// that several do. Text extraction reads word gaps off the former, and an
+/// outline is moved to its left side bearing. Subsetters zero the metrics of
+/// glyphs a subset does not use, so where only one has the outline they may
+/// differ; subsets that disagree elsewhere must keep their own programs. Greedy, in object order; members
 /// that cannot be parsed stay alone.
 fn metric_compatible_subgroups(
     group: &[(ObjectId, Vec<u8>, usize)],
@@ -267,7 +269,7 @@ fn metric_compatible_subgroups(
     let compatible = |a: &Parsed, b: &Parsed| {
         (0..count).all(|g| {
             let empty = |p: &Parsed| p.loca[g] == p.loca[g + 1];
-            !(empty(a) && empty(b)) || a.metrics[g] == b.metrics[g]
+            empty(a) != empty(b) || a.metrics[g] == b.metrics[g]
         })
     };
     let mut subgroups: Vec<Vec<usize>> = Vec::new();
@@ -799,7 +801,9 @@ fn build_union_why(fonts: &[&[u8]], cmap_used: bool, why: &mut &'static str) -> 
                 None => provider[gid] = Some(i),
                 Some(j) => {
                     let q = &parsed[j];
-                    if q.glyf[q.loca[gid]..q.loca[gid + 1]] != p.glyf[s..e] {
+                    if q.glyf[q.loca[gid]..q.loca[gid + 1]] != p.glyf[s..e]
+                        || q.metrics[gid] != p.metrics[gid]
+                    {
                         return None;
                     }
                 }
@@ -1322,7 +1326,7 @@ mod tests {
             &[(*b"cmap", cmap4(&[(0x43, 3)]))],
         );
         let union = build_union(&[&a, &b], true).expect("consistent cmaps merge");
-        let idx = CmapIndex::parse(&union);
+        let mut idx = CmapIndex::parse(&union);
         assert_eq!(idx.lookup(3, 1, 0x41), Some(1));
         assert_eq!(idx.lookup(3, 1, 0x43), Some(3));
         assert_eq!(idx.lookup(3, 1, 0x42), None);
@@ -1340,7 +1344,7 @@ mod tests {
     fn format4_round_trips_runs_and_gaps() {
         let pairs: Vec<(u16, u16)> =
             vec![(0x20, 3), (0x21, 4), (0x22, 5), (0x30, 9), (0x3042, 700)];
-        let idx = CmapIndex::parse(&font(&[&[]], &[(*b"cmap", cmap4(&pairs))]));
+        let mut idx = CmapIndex::parse(&font(&[&[]], &[(*b"cmap", cmap4(&pairs))]));
         for (c, g) in &pairs {
             assert_eq!(idx.lookup(3, 1, *c as u32), Some(*g));
         }
@@ -1433,6 +1437,31 @@ mod tests {
     }
 
     /// A descriptor naming `program` as its FontFile2.
+    #[test]
+    fn an_outline_is_not_moved_to_another_side_bearing() {
+        // Both have glyph 1; `lsb` is where its left edge goes.
+        let g = glyph(1);
+        let with = |lsb: u16, second: &[u8]| {
+            let f = font(&[&[], &g, second], &[]);
+            let (o, _) = find_table(&f, b"hmtx").unwrap();
+            let mut f = f.clone();
+            f[o + 6..o + 8].copy_from_slice(&lsb.to_be_bytes());
+            f
+        };
+        let (a, b, moved) = (with(0, &[]), with(0, &g), with(9, &g));
+        assert!(build_union(&[&a, &b], false).is_some());
+        assert!(build_union(&[&a, &moved], false).is_none());
+        // It does not keep the others from being merged.
+        let id = |n| (n, 0);
+        let group = [(id(1), a, 0), (id(2), moved, 0), (id(3), b, 0)];
+        let split: Vec<Vec<ObjectId>> =
+            metric_compatible_subgroups(&group, 3, &mut u64::MAX.clone())
+                .iter()
+                .map(|g| g.iter().map(|m| m.0).collect())
+                .collect();
+        assert_eq!(split, [vec![id(1), id(3)], vec![id(2)]]);
+    }
+
     fn descriptor(doc: &mut Document, name: &str, program: ObjectId) -> ObjectId {
         let mut desc = Dictionary::new();
         desc.set("Type", Object::Name(b"FontDescriptor".to_vec()));
