@@ -132,7 +132,7 @@ fn matte_pair(
         return out;
     };
     if !mask.is_gray()
-        || matte_len(doc, mask_id) != Some(parent.channels.into())
+        || matte_len(doc, mask_id) != Some(parent.channels)
         || (parent.width, parent.height) != (mask.width, mask.height)
         || parent.width as i64 != info.width
         || parent.height as i64 != info.height

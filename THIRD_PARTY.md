@@ -23,9 +23,8 @@ output comparison; only their inputs and outputs were observed.
 | crate | license | role |
 |---|---|---|
 | miniz_oxide | MIT OR Zlib OR Apache-2.0 | Deflate compression |
-| image | MIT OR Apache-2.0 | JPEG decoding (kept deliberately on a widely-used decoder) |
 | clap | MIT OR Apache-2.0 | CLI argument parsing (CLI builds only) |
-| smallpeg | MIT OR Apache-2.0 | JPEG encoding, lossless JPEG re-optimization, resampling |
+| smallpeg | MIT OR Apache-2.0 | JPEG decoding and encoding, lossless JPEG re-optimization, resampling |
 | wasm-bindgen | MIT OR Apache-2.0 | WASM bindings (browser builds only) |
 
 The full transitive inventory of everything linked into the published

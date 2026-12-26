@@ -516,6 +516,52 @@ pub(crate) fn encode_jpeg(img: &Pixels, quality: u8, sharp_chroma: bool) -> Opti
     huffman_symbols_baseline(&jpeg).then_some(jpeg)
 }
 
+/// Whether viewers agree on what the three components of a JPEG are: YCbCr, or
+/// red, green and blue. The usual hints are an Adobe segment, a JFIF segment
+/// and components named R, G and B. Where these contradict each other, or only
+/// the names say RGB, some go by one and some by another.
+pub(crate) fn colors_are_sure(jpeg: &[u8]) -> bool {
+    let (mut has_jfif, mut adobe, mut is_named_rgb) = (false, None, false);
+    let mut rest = jpeg.get(2..).unwrap_or_default();
+    while let [0xFF, marker, after @ ..] = rest {
+        match marker {
+            // A byte to fill up.
+            0xFF => {
+                rest = &rest[1..];
+                continue;
+            }
+            // Without a length.
+            0x01 | 0xD0..=0xD7 => {
+                rest = after;
+                continue;
+            }
+            0xDA => break,
+            _ => {}
+        }
+        let len = after
+            .first_chunk()
+            .map_or(0, |&len| u16::from_be_bytes(len));
+        let Some(segment) = after.get(2..len.into()) else {
+            return false;
+        };
+        match marker {
+            0xE0 => has_jfif |= segment.starts_with(b"JFIF\0"),
+            0xEE if segment.starts_with(b"Adobe") => adobe = segment.get(11).copied(),
+            0xC0..=0xC2 => {
+                let names = segment.get(6..).unwrap_or_default().chunks(3);
+                is_named_rgb = names.map(|component| component[0]).eq(*b"RGB");
+            }
+            _ => {}
+        }
+        rest = &after[len.into()..];
+    }
+    match adobe {
+        None => !is_named_rgb,
+        Some(0) => is_named_rgb && !has_jfif,
+        Some(_) => true,
+    }
+}
+
 /// Do the JPEG's Huffman tables stay within what baseline decoders accept?
 /// DC symbols are magnitude categories 0..=11; AC symbols are run/size bytes
 /// with size 1..=10, plus EOB (0x00) and ZRL (0xF0). A table that declares
@@ -579,6 +625,49 @@ mod tests {
         let all = (0..h).flat_map(|y| (0..w).map(move |x| (x, y)));
         let samples = all.flat_map(|(x, y)| pixel(x, y)).collect();
         Pixels::new(w, h, 3, samples).unwrap()
+    }
+
+    /// A JPEG up to its first scan, with these segments and component names.
+    fn header(segments: &[(u8, &[u8])], names: &[u8]) -> Vec<u8> {
+        let mut frame = vec![8, 0, 8, 0, 8, names.len() as u8];
+        frame.extend(names.iter().flat_map(|&name| [name, 0x11, 0]));
+        let mut jpeg = vec![0xFF, 0xD8];
+        for (marker, data) in segments.iter().copied().chain([(0xC0, &frame[..])]) {
+            jpeg.extend([0xFF, marker]);
+            jpeg.extend((data.len() as u16 + 2).to_be_bytes());
+            jpeg.extend(data);
+        }
+        jpeg.extend([0xFF, 0xDA]);
+        jpeg
+    }
+
+    #[test]
+    fn colors_are_sure_where_all_hints_agree() {
+        let jfif = (0xE0, &b"JFIF\0\x01\x02\0\0\x01\0\x01\0\0"[..]);
+        let adobe = |transform: u8| [&b"Adobe\0\x64\0\0\0\0"[..], &[transform]].concat();
+        let (rgb, ycc) = (adobe(0), adobe(1));
+        let (rgb, ycc) = ((0xEE, &rgb[..]), (0xEE, &ycc[..]));
+        let sure = |segments: &[_], names| colors_are_sure(&header(segments, names));
+        for (segments, by_number, by_name) in [
+            (&[][..], true, false),
+            (&[jfif], true, false),
+            (&[ycc], true, true),
+            (&[jfif, ycc], true, true),
+            (&[rgb], false, true),
+            (&[jfif, rgb], false, false),
+            (&[rgb, jfif], false, false),
+        ] {
+            assert_eq!(sure(segments, b"\x01\x02\x03"), by_number, "{segments:?}");
+            assert_eq!(sure(segments, b"RGB"), by_name, "{segments:?}");
+        }
+        // Bytes to fill up, and a marker without a length, change nothing.
+        let mut filled = header(&[rgb], b"RGB");
+        filled.splice(2..2, [0xFF, 0x01, 0xFF, 0xFF]);
+        assert!(colors_are_sure(&filled));
+        // A segment that is longer than the file, or shorter than its length.
+        assert!(!colors_are_sure(&header(&[ycc], b"RGB")[..8]));
+        assert!(!colors_are_sure(&[0xFF, 0xD8, 0xFF, 0xEE, 0, 1, 0, 0]));
+        colors_are_sure(&[]);
     }
 
     #[test]

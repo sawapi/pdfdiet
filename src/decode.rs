@@ -150,7 +150,7 @@ pub(crate) fn decode_samples(doc: &Document, id: ObjectId) -> Result<Pixels, &'s
             // convention, which a generic decoder does not apply, so the
             // "conversion" silently turns white into black.
             let components = colorspace_components(doc, dict).ok_or("unsupported color space")?;
-            let data = if filters.len() == 2 {
+            let mut data = if filters.len() == 2 {
                 inflate_dct_wrapper(stream).ok_or("undecodable or oversized Flate wrapper")?
             } else {
                 stream.content.clone()
@@ -158,24 +158,20 @@ pub(crate) fn decode_samples(doc: &Document, id: ObjectId) -> Result<Pixels, &'s
             if !jpeg_plausible(&data, Some((w as u32, h as u32))) {
                 return Err("JPEG header disagrees with the image or is implausible");
             }
-            // The decoder trusts the JPEG's own header, so bound it too.
-            let mut reader = image::ImageReader::with_format(
-                std::io::Cursor::new(&data),
-                image::ImageFormat::Jpeg,
-            );
-            let mut limits = image::Limits::default();
-            limits.max_image_width = Some(65_535);
-            limits.max_image_height = Some(65_535);
-            limits.max_alloc = Some(512 << 20);
-            reader.limits(limits);
-            let img = reader
-                .decode()
-                .map_err(|_| "undecodable or oversized JPEG")?;
+            if components == 3 && !crate::jpeg::colors_are_sure(&data) {
+                return Err("JPEG that viewers show in different colors");
+            }
+            // Some files lack only the marker at the end. If more is missing,
+            // the decoder refuses them.
+            if !data.ends_with(&[0xFF, 0xD9]) {
+                data.extend([0xFF, 0xD9]);
+            }
+            let img = smallpeg::decode_jpeg_with(&data, &jpeg_limits())
+                .ok_or("damaged JPEG, or of a kind that is not read")?;
             // The JPEG's own component layout must agree with the PDF color
-            // space; anything else (CMYK data under an RGB ICC profile, 16-bit,
-            // alpha) would need a conversion we cannot do faithfully.
-            let channels = img.color().channel_count();
-            Pixels::new(img.width(), img.height(), channels, img.into_bytes())
+            // space; anything else would need a conversion we cannot do
+            // faithfully.
+            Pixels::new(img.width, img.height, img.channels, img.pixels)
                 .filter(|img| img.channels == components)
                 .ok_or("JPEG components do not match color space")
         }
@@ -491,6 +487,42 @@ pub(crate) mod tests {
         build(&mut dict);
         let id = doc.add_object(Stream::new(dict, data.to_vec()));
         (doc, id)
+    }
+
+    #[test]
+    fn jpegs_are_read_in_full_or_not_at_all() {
+        let (w, h) = (40u32, 24u32);
+        let samples: Vec<u8> = (0..w * h)
+            .flat_map(|i| [(i % w * 6) as u8, 90, 160])
+            .collect();
+        let encoder = || smallpeg::Encoder::new(90);
+        let color = encoder().encode_rgb(&samples, w, h);
+        let gray = encoder().encode_gray(&samples[..(w * h) as usize], w, h);
+        let read = |jpeg: &[u8], space: &str| {
+            let set = |dict: &mut Dictionary| {
+                dict.set("Width", w as i64);
+                dict.set("Height", h as i64);
+                dict.set("BitsPerComponent", 8i64);
+                dict.set("ColorSpace", Object::Name(space.as_bytes().to_vec()));
+                dict.set("Filter", Object::Name(b"DCTDecode".to_vec()));
+            };
+            let (doc, id) = doc_with_image(set, jpeg);
+            decode_image(&doc, id)
+        };
+        let image = read(&color, "DeviceRGB").unwrap();
+        assert_eq!((image.width, image.height, image.channels), (w, h, 3));
+        let near = |(a, b): (&u8, &u8)| a.abs_diff(*b) < 24;
+        assert!(image.samples.iter().zip(&samples).all(near));
+        assert_eq!(read(&gray, "DeviceGray").unwrap().channels, 1);
+        // Without the marker at the end, and with something after it.
+        let cut = &color[..color.len() - 2];
+        assert_eq!(read(cut, "DeviceRGB").as_ref(), Ok(&image));
+        let more = [&color[..], b"more"].concat();
+        assert_eq!(read(&more, "DeviceRGB").as_ref(), Ok(&image));
+        // With less of the image, or of another kind than the document says.
+        assert!(read(&color[..color.len() / 2], "DeviceRGB").is_err());
+        assert!(read(&color, "DeviceGray").is_err());
+        assert!(read(&gray, "DeviceRGB").is_err());
     }
 
     #[test]
