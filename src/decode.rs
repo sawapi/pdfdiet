@@ -2,8 +2,8 @@
 //! decode arrays, color spaces, premultiplied masks) is refused, and the image
 //! is then left alone.
 
+use crate::model::{Dictionary, Document, Object, ObjectId, Stream};
 use image::DynamicImage;
-use lopdf::{Dictionary, Document, Object, ObjectId};
 
 use crate::limits::{MAX_INFLATE, inflate};
 use crate::{dict_int, filter_names, resolve};
@@ -52,23 +52,18 @@ fn is_cmyk_object(doc: &Document, cs: &Object) -> bool {
     }
 }
 
-/// The JPEG inside a /Filter [/FlateDecode /DCTDecode] stream: lopdf
-/// refuses to decode a chain that ends in a filter it cannot decode, so only
-/// the Flate layer is undone here (bounded by MAX_INFLATE). Streams with
+/// The JPEG inside a /Filter [/FlateDecode /DCTDecode] stream: [`inflate`]
+/// refuses a chain that ends in a filter it cannot decode, so only the
+/// Flate layer is undone here (bounded by MAX_INFLATE). Streams with
 /// DecodeParms are refused: their parameters' positions would have to be
 /// matched to the layers.
-pub(crate) fn inflate_dct_wrapper(stream: &lopdf::Stream) -> lopdf::Result<Vec<u8>> {
+pub(crate) fn inflate_dct_wrapper(stream: &Stream) -> Option<Vec<u8>> {
     if stream.dict.get(b"DecodeParms").is_ok() {
-        return Err(lopdf::Error::Unimplemented(
-            "DecodeParms on a Flate-wrapped JPEG",
-        ));
+        return None;
     }
     let mut dict = Dictionary::new();
     dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
-    inflate(
-        &lopdf::Stream::new(dict, stream.content.clone()),
-        MAX_INFLATE,
-    )
+    inflate(&Stream::new(dict, stream.content.clone()), MAX_INFLATE).ok()
 }
 
 /// Is a JPEG safe to hand to a decoder or optimizer? Its frame header must
@@ -156,7 +151,7 @@ pub(crate) fn decode_samples(doc: &Document, id: ObjectId) -> Result<DynamicImag
             // "conversion" silently turns white into black.
             let components = colorspace_components(doc, dict).ok_or("unsupported color space")?;
             let data = if filters.len() == 2 {
-                inflate_dct_wrapper(stream).map_err(|_| "undecodable or oversized Flate wrapper")?
+                inflate_dct_wrapper(stream).ok_or("undecodable or oversized Flate wrapper")?
             } else {
                 stream.content.clone()
             };
@@ -195,7 +190,7 @@ pub(crate) fn decode_samples(doc: &Document, id: ObjectId) -> Result<DynamicImag
                 return Err("unsupported bit depth");
             }
             // Inflate no further than the index data the image needs (plus
-            // one PNG-predictor filter byte per row, which lopdf strips).
+            // one PNG-predictor filter byte per row, which inflating strips).
             let expected = (w as usize * bpc as usize).div_ceil(8) * h as usize + h as usize;
             let data = if filters.is_empty() {
                 stream.content.clone()
@@ -212,7 +207,7 @@ pub(crate) fn decode_samples(doc: &Document, id: ObjectId) -> Result<DynamicImag
             let (w, h) = (w as u32, h as u32);
             let components = colorspace_components(doc, dict).ok_or("unsupported color space")?;
             // Inflate no further than the sample data the image needs (plus
-            // one PNG-predictor filter byte per row, which lopdf strips).
+            // one PNG-predictor filter byte per row, which inflating strips).
             let expected = w as usize * h as usize * components as usize + h as usize;
             let data = if filters.is_empty() {
                 stream.content.clone()
@@ -491,6 +486,7 @@ pub(crate) fn colorspace_name(doc: &Document, dict: &Dictionary) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::model::StringFormat;
 
     /// Build a one-image document in memory (no PDF parsing needed).
     pub(crate) fn doc_with_image(
@@ -506,7 +502,7 @@ pub(crate) mod tests {
         dict.set("BitsPerComponent", 8i64);
         dict.set("ColorSpace", Object::Name(b"DeviceRGB".to_vec()));
         build(&mut dict);
-        let id = doc.add_object(lopdf::Stream::new(dict, data.to_vec()));
+        let id = doc.add_object(Stream::new(dict, data.to_vec()));
         (doc, id)
     }
 
@@ -524,7 +520,7 @@ pub(crate) mod tests {
         let mut mask = Dictionary::new();
         mask.set("Subtype", Object::Name(b"Image".to_vec()));
         mask.set("Matte", Object::Array(vec![0.into(), 0.into(), 0.into()]));
-        let mask_id = doc.add_object(lopdf::Stream::new(mask, vec![0u8; 16]));
+        let mask_id = doc.add_object(Stream::new(mask, vec![0u8; 16]));
         if let Ok(Object::Stream(s)) = doc.get_object_mut(id) {
             s.dict.set("SMask", Object::Reference(mask_id));
         }
@@ -600,8 +596,8 @@ pub(crate) mod tests {
                 rows.extend([1u8, 1, 1]);
             }
         }
-        let mut enc = lopdf::Stream::new(Dictionary::new(), rows);
-        enc.compress().unwrap();
+        let mut enc = Stream::new(Dictionary::new(), rows);
+        crate::filters::compress(&mut enc);
         assert!(
             enc.dict.get(b"Filter").is_ok(),
             "test data must actually be Flate"
@@ -714,7 +710,7 @@ pub(crate) mod tests {
             Object::Name(b"Indexed".to_vec()),
             Object::Name(b"DeviceRGB".to_vec()),
             3.into(),
-            Object::String(palette, lopdf::StringFormat::Hexadecimal),
+            Object::String(palette, StringFormat::Hexadecimal),
         ]);
         let (doc, id) = doc_with_image(
             |d| {
@@ -741,7 +737,7 @@ pub(crate) mod tests {
                         Object::Name(b"Indexed".to_vec()),
                         Object::Name(b"DeviceRGB".to_vec()),
                         0.into(),
-                        Object::String(vec![1, 2, 3], lopdf::StringFormat::Literal),
+                        Object::String(vec![1, 2, 3], StringFormat::Literal),
                     ]),
                 );
                 d.set("BitsPerComponent", 8i64);

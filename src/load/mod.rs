@@ -1,5 +1,5 @@
 //! Reading a document from untrusted bytes, within bounds on the work it may
-//! take. What is read, from broken documents too, is what lopdf's loader read
+//! take. What is read, from broken documents too, is what the library used before read
 //! up to version 0.5.2, but for the differences each module lists.
 
 #[cfg(test)]
@@ -12,13 +12,16 @@ pub(crate) mod xref;
 
 use std::fmt;
 
-use lopdf::{Dictionary, Document, EncryptionState, Object, Stream};
+use crate::model::{Document, Object, ObjectId, Stream, XrefEntry};
 
 use parse::{Budget, Parser};
 
-use crate::limits::{MAX_INFLATE, predictor_row};
+use crate::filters;
+use crate::filters::predictor_row;
+use crate::limits::MAX_INFLATE;
 
-/// Why a document cannot be read. Messages match those lopdf's loader gave.
+/// Why a document cannot be read. Messages match those given before
+/// this loader existed.
 #[derive(Debug)]
 pub(crate) enum LoadError {
     Header,
@@ -29,8 +32,22 @@ pub(crate) enum LoadError {
     Xref,
     /// Cross-reference stream data ended inside a row.
     Truncated,
-    /// A stream could not be decoded.
-    Lopdf(lopdf::Error),
+    /// A cross-reference stream or an object stream could not be decoded.
+    Filter(filters::Error),
+    /// Objects of an object stream are lost.
+    ObjectStream(String),
+    /// An object that the document needs cannot be read.
+    Object(ObjectId),
+    /// Nothing in the cross-reference sections of an encrypted document leads
+    /// anywhere.
+    NoEntry,
+    /// The encryption dictionary does not name its handler.
+    NoHandler,
+    /// It names another than the standard one.
+    Handler,
+    /// The file key opens the document, but the permissions stored with it are
+    /// not those in the dictionary.
+    Permissions,
     /// The document needs more work than one document may take.
     Budget(&'static str),
     /// The document was read, but the result is too large to write.
@@ -53,7 +70,18 @@ impl fmt::Display for LoadError {
             LoadError::Trailer => f.write_str("couldn't parse input: invalid file trailer"),
             LoadError::Xref => f.write_str("couldn't parse input: invalid cross reference table"),
             LoadError::Truncated => f.write_str("IO error: failed to fill whole buffer"),
-            LoadError::Lopdf(e) => e.fmt(f),
+            LoadError::Filter(e) => e.fmt(f),
+            LoadError::ObjectStream(what) => write!(f, "invalid object stream: {what}"),
+            LoadError::Object((number, generation)) => write!(
+                f,
+                "object {number} {generation} could not be read and would be lost"
+            ),
+            LoadError::NoEntry => f.write_str("missing xref entry"),
+            LoadError::NoHandler => f.write_str("missing required dictionary key \"Filter\""),
+            LoadError::Handler => f.write_str("unsupported security handler"),
+            LoadError::Permissions => {
+                f.write_str("decryption error: the supplied password is incorrect")
+            }
             LoadError::Budget(what) => write!(f, "too much work reading {what}"),
             LoadError::Output => f.write_str("the output would be larger than 4 GiB"),
         }
@@ -88,21 +116,22 @@ const MAX_NUMBER: u32 = 100_000_000;
 /// Read a document from untrusted bytes.
 ///
 /// An encrypted document that opens with the empty password is decrypted:
-/// it has an `encryption_state` (which only says so, and holds nothing) and
-/// no `/Encrypt`. One that does not open keeps its `/Encrypt`, and that
+/// it is marked as `decrypted` and has no `/Encrypt`. One that does not open keeps its `/Encrypt`, and that
 /// dictionary is the only object read, if it could be.
 pub(crate) fn load(input: &[u8]) -> Result<Loaded, LoadError> {
     load_with(input, true)
 }
 
-/// [`load`], with or without repairs: to streams (see [`objects::read`]), and
+/// [`load`], with or without repairs: to objects and streams (see
+/// [`objects::read`] and [`Parser::lenient`]), to deleted objects, which came
+/// back before if an older section lists them, and
 /// to a document whose cross-reference sections cannot be read or lead to no
-/// page (see [`rebuild`]). The tests compare documents read without to how
+/// page or not to all objects (see [`rebuild`]). The tests compare documents read without to how
 /// they were read before.
 fn load_with(input: &[u8], repair: bool) -> Result<Loaded, LoadError> {
     let first = load_listed(input, repair);
     let failed = match &first {
-        Ok(loaded) => !is_usable(&loaded.doc),
+        Ok(loaded) => !is_usable(&loaded.doc) || loaded.missing.is_some(),
         Err(LoadError::Header | LoadError::Budget(_)) => false,
         Err(_) => true,
     };
@@ -126,7 +155,7 @@ fn is_usable(doc: &Document) -> bool {
     if is_closed(doc) {
         !doc.objects.is_empty()
     } else {
-        doc.page_iter().next().is_some()
+        doc.has_page()
     }
 }
 
@@ -135,8 +164,9 @@ fn load_listed(input: &[u8], repair: bool) -> Result<Loaded, LoadError> {
     let buf = &input[xref::document_start(input)..];
     let allowed = allowance(input.len());
     let mut parser = Parser::new(buf, allowed);
+    parser.lenient = repair;
     let sections = xref::read(input, &mut parser)?;
-    if sections.xref.size - 1 > MAX_NUMBER {
+    if sections.xref.max_id() > MAX_NUMBER {
         return Err(LoadError::Budget("object numbers"));
     }
     load_objects(buf, sections, repair, allowed, parser.budget())
@@ -173,7 +203,7 @@ fn load_objects(
     allowed: Budget,
     mut budget: Budget,
 ) -> Result<Loaded, LoadError> {
-    let mut encryption_state = None;
+    let mut decrypted = false;
     // An entry that is null is as good as none.
     if let Ok(Object::Null) = sections.trailer.get(b"Encrypt") {
         sections.trailer.remove(b"Encrypt");
@@ -182,7 +212,7 @@ fn load_objects(
         let read =
             objects::read_encrypted(buf, &sections.xref, &sections.trailer, repair, &mut budget)?;
         if read.opened {
-            encryption_state = Some(EncryptionState::default());
+            decrypted = true;
             sections.trailer.remove(b"Encrypt");
         }
         read
@@ -194,14 +224,17 @@ fn load_objects(
     if let Some(mark) = sections.binary_mark {
         doc.binary_mark = mark;
     }
-    doc.xref_start = sections.xref_start;
-    doc.max_id = sections.xref.size - 1;
     doc.trailer = sections.trailer;
     doc.reference_table = sections.xref;
     doc.objects = read.objects;
-    doc.encryption_state = encryption_state;
+    doc.decrypted = decrypted;
+    if repair {
+        drop_old_generations(&mut doc);
+    }
+    let missing = if repair { missing(&doc) } else { None };
     Ok(Loaded {
         doc,
+        missing,
         lost: read.lost,
         repaired: read.repaired,
         rebuilt: false,
@@ -212,6 +245,53 @@ fn load_objects(
             objstm: read.objstm,
         },
     })
+}
+
+/// Leave out objects whose number is in use again, with another generation. A
+/// reference to one of them is null.
+fn drop_old_generations(doc: &mut Document) {
+    let mut last = None;
+    let numbers = doc.objects.keys().map(|id| id.0);
+    let twice: Vec<u32> = numbers
+        .filter(|&number| last.replace(number) == Some(number))
+        .collect();
+    for number in twice {
+        let current = match doc.reference_table.get(number) {
+            Some(XrefEntry::Normal { generation, .. }) => *generation,
+            _ => 0,
+        };
+        if doc.objects.contains_key(&(number, current)) {
+            let all = doc.objects.range((number, 0)..=(number, u16::MAX));
+            let old: Vec<_> = all
+                .map(|(&id, _)| id)
+                .filter(|id| id.1 != current)
+                .collect();
+            old.iter().for_each(|id| drop(doc.objects.remove(id)));
+        }
+    }
+}
+
+/// The first object that `doc` refers to and lists, but that could not be
+/// read. (Those in object streams are looked after elsewhere.)
+fn missing(doc: &Document) -> Option<ObjectId> {
+    if is_closed(doc) {
+        return None;
+    }
+    let entries = doc.reference_table.entries.iter();
+    let mut missing = entries
+        .filter_map(|(&number, entry)| match *entry {
+            // Nothing can be at 0. Some writers list what they left out so.
+            XrefEntry::Normal {
+                offset: 1..,
+                generation,
+            } => Some((number, generation)),
+            _ => None,
+        })
+        .filter(|id| !doc.objects.contains_key(id))
+        .peekable();
+    missing.peek()?;
+    let reached = crate::reachable(doc);
+    missing.find(|id| reached.contains(id))
 }
 
 /// Whether `doc` is encrypted and was not decrypted. Its `/Encrypt` need not
@@ -226,8 +306,10 @@ pub(crate) struct Loaded {
     pub(crate) doc: Document,
     /// An object stream not read in full, see [`objects::Read::lost`].
     pub(crate) lost: Option<u32>,
+    /// An object that is needed and could not be read, see [`missing`].
+    pub(crate) missing: Option<ObjectId>,
     /// Streams read up to their end though their `/Length` says otherwise.
-    pub(crate) repaired: Vec<lopdf::ObjectId>,
+    pub(crate) repaired: Vec<ObjectId>,
     /// Whether its objects were looked for, as nothing usable lists them.
     pub(crate) rebuilt: bool,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -252,62 +334,66 @@ pub(crate) struct Limits {
     pub(crate) rows: &'static str,
 }
 
-/// Decode `stream` in place as lopdf's loader did, one filter
+/// Decode `stream` in place as the loader before did, one filter
 /// at a time with the same parameters for each, but charging every layer's
 /// output to `room`, the bytes the document may still inflate. A PNG
 /// predictor applies only after Flate or LZW, so only those layers have its
 /// rows checked; a row is charged too, since it is set aside however little
 /// data there is.
-fn inflate(stream: &mut Stream, room: &mut usize, limits: Limits) -> Result<(), LoadError> {
-    let filters: Option<Vec<Vec<u8>>> = stream
-        .filters()
-        .ok()
-        .map(|f| f.iter().map(|n| n.to_vec()).collect());
+///
+/// With `lenient`, an empty list of filters leaves the data as it is, where it
+/// gave nothing before, and every filter has its own parameters if there is a
+/// list of them. Else, and if there is only one set, it counts for all.
+fn inflate(
+    stream: &mut Stream,
+    lenient: bool,
+    room: &mut usize,
+    limits: Limits,
+) -> Result<(), LoadError> {
+    let filters = filters::names(&stream.dict);
     let over = |limit: usize| {
         if limit < MAX_INFLATE {
             LoadError::Budget(limits.bytes)
         } else {
-            LoadError::Lopdf(lopdf::DecompressError::MemoryLimitExceeded { limit }.into())
+            LoadError::Filter(filters::Error::TooLarge { limit })
         }
     };
     let mut data = std::mem::take(&mut stream.content);
+    let is_list = matches!(stream.dict.get(b"Filter"), Ok(Object::Array(_)));
     match filters {
-        // A /Filter that is not a name or an array leaves the data as it is.
-        None => {
-            let limit = MAX_INFLATE.min(*room);
-            if data.len() > limit {
-                return Err(over(limit));
-            }
-        }
         // No filter at all decodes to nothing.
-        Some(filters) if filters.is_empty() => data.clear(),
-        Some(filters) => {
-            // One stream for all layers: the parameters may be large, and are
-            // copied once however many filters there are.
-            let mut layer = Stream::new(Dictionary::new(), Vec::new());
-            if let Ok(params @ Object::Dictionary(_)) = stream.dict.get(b"DecodeParms") {
-                layer.dict.set("DecodeParms", params.clone());
-            }
-            let row = predictor_row(&layer.dict);
-            for filter in filters {
-                if matches!(&filter[..], b"FlateDecode" | b"LZWDecode") {
-                    *room = row
+        Ok(filters) if filters.is_empty() && is_list && !lenient => data.clear(),
+        Ok(filters) if !filters.is_empty() => {
+            let params = stream.dict.get(b"DecodeParms").ok();
+            for (i, filter) in filters.into_iter().enumerate() {
+                let params = match params {
+                    Some(Object::Dictionary(params)) => Some(params),
+                    Some(Object::Array(all)) if lenient => {
+                        all.get(i).and_then(|params| params.as_dict().ok())
+                    }
+                    _ => None,
+                };
+                if matches!(filter, b"FlateDecode" | b"LZWDecode") {
+                    *room = predictor_row(params)
                         .and_then(|row| room.checked_sub(row))
                         .ok_or(LoadError::Budget(limits.rows))?;
                 }
-                layer.dict.set("Filter", Object::Name(filter));
-                layer.content = data;
                 let limit = MAX_INFLATE.min(*room);
-                data = match crate::predict::decode(&layer, limit) {
+                data = match filters::undo(filter, params, &data, limit) {
                     Ok(data) => data,
-                    Err(lopdf::Error::Decompress(
-                        lopdf::DecompressError::MemoryLimitExceeded { .. },
-                    )) => {
+                    Err(filters::Error::TooLarge { .. }) => {
                         return Err(over(limit));
                     }
-                    Err(e) => return Err(LoadError::Lopdf(e)),
+                    Err(e) => return Err(LoadError::Filter(e)),
                 };
                 *room -= data.len().min(*room);
+            }
+        }
+        // A /Filter that is not a name or an array leaves the data as it is.
+        _ => {
+            let limit = MAX_INFLATE.min(*room);
+            if data.len() > limit {
+                return Err(over(limit));
             }
         }
     }

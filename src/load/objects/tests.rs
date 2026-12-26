@@ -1,16 +1,15 @@
 use std::collections::BTreeMap;
 
-use lopdf::Object;
-
 use crate::load::crypt::tests::Scheme;
 use crate::load::{LoadError, Spent};
+use crate::model::{Document, Object, XrefEntry};
 
 /// The document in `pdf`, for tests that do not ask what it took.
-pub(in crate::load) fn load(pdf: &[u8]) -> Result<lopdf::Document, LoadError> {
+pub(in crate::load) fn load(pdf: &[u8]) -> Result<Document, LoadError> {
     crate::load::load(pdf).map(|loaded| loaded.doc)
 }
 
-pub(in crate::load) fn load_spending(pdf: &[u8]) -> Result<(lopdf::Document, Spent), LoadError> {
+pub(in crate::load) fn load_spending(pdf: &[u8]) -> Result<(Document, Spent), LoadError> {
     crate::load::load(pdf).map(|loaded| (loaded.doc, loaded.spent))
 }
 
@@ -23,13 +22,14 @@ pub(in crate::load) fn difference(pdf: &[u8]) -> Option<String> {
     }
     let ours = crate::load::load_with(pdf, false).map(|loaded| loaded.doc);
     match (ours, theirs) {
-        (Ok(mut ours), Ok((mut doc, _))) => {
+        (Ok(mut ours), Ok((doc, _))) => {
+            let mut doc = Document::from(doc);
             // In an encrypted document this used to count from the object,
             // and strings in stream dictionaries were not decrypted.
             for objects in [&mut ours.objects, &mut doc.objects] {
                 for object in objects.values_mut() {
                     if let Object::Stream(stream) = object
-                        && doc.encryption_state.is_some()
+                        && doc.decrypted
                     {
                         stream.start_position = None;
                         if !stream.dict.has_type(b"XRef") {
@@ -41,21 +41,11 @@ pub(in crate::load) fn difference(pdf: &[u8]) -> Option<String> {
             let checks = [
                 ("version", ours.version == doc.version),
                 ("binary mark", ours.binary_mark == doc.binary_mark),
-                ("xref start", ours.xref_start == doc.xref_start),
-                ("max id", ours.max_id == doc.max_id),
                 ("trailer", ours.trailer == doc.trailer),
-                (
-                    "decrypted",
-                    ours.encryption_state.is_some() == doc.encryption_state.is_some(),
-                ),
+                ("decrypted", ours.decrypted == doc.decrypted),
                 (
                     "entries",
-                    format!("{:?}", ours.reference_table.entries)
-                        == format!("{:?}", doc.reference_table.entries),
-                ),
-                (
-                    "size",
-                    ours.reference_table.size == doc.reference_table.size,
+                    ours.reference_table.entries == doc.reference_table.entries,
                 ),
                 ("objects", ours.objects == doc.objects),
             ];
@@ -76,7 +66,9 @@ pub(in crate::load) fn difference(pdf: &[u8]) -> Option<String> {
             }
             Some(why)
         }
-        (Err(ours), Err(theirs)) if ours.to_string() == theirs.to_string() => None,
+        (Err(ours), Err(theirs)) if ours.to_string() == crate::model::tests::reworded(&theirs) => {
+            None
+        }
         (ours, theirs) => Some(format!(
             "ours {:?}, theirs {:?}",
             ours.map(|d| d.objects.len()).map_err(|e| e.to_string()),
@@ -498,7 +490,7 @@ fn a_long_chain_of_filters_is_cheap_or_refused() {
 fn the_copy_its_own_entry_leads_to_counts() {
     // An update replaced object 4, and the entry for object 0, wrongly in
     // use, leads to the first object in the file: the old one.
-    let text = |doc: &lopdf::Document, n| doc.objects[&(n, 0)].as_str().unwrap().to_vec();
+    let text = |doc: &Document, n| doc.objects[&(n, 0)].as_str().unwrap().to_vec();
     let mut pdf = Pdf::new();
     pdf.object(4, b"(old)");
     pdf.object(4, b"(new)");
@@ -731,8 +723,29 @@ fn repairs_change_nothing_else() {
         };
         if repaired.repaired.is_empty() && repaired.lost.is_none() {
             for (id, object) in &before.doc.objects {
+                let found = repaired.doc.objects.get(id);
+                let table = &repaired.doc.reference_table;
+                if found.is_none() {
+                    // A copy that is out of date, or in an object stream that
+                    // is: then the document is refused.
+                    let has = |number| repaired.doc.objects.keys().any(|id| id.0 == number);
+                    assert!(match table.get(id.0) {
+                        Some(XrefEntry::Normal { .. }) => true,
+                        Some(XrefEntry::Compressed { container, .. }) => !has(*container),
+                        None => table.freed.contains(&id.0) || has(id.0),
+                    });
+                    continue;
+                }
+                // Where the entry leads to something else, either copy that
+                // was found is a guess.
+                if let Some(XrefEntry::Normal { offset, .. }) = table.get(id.0)
+                    && let header = format!("{} {} obj", id.0, id.1)
+                    && !pdf[*offset as usize..].starts_with(header.as_bytes())
+                {
+                    continue;
+                }
                 if !matches!(object, Object::Dictionary(_)) {
-                    assert_eq!(repaired.doc.objects.get(id), Some(object));
+                    assert_eq!(found, Some(object));
                     whole += 1;
                 }
             }
@@ -1024,8 +1037,7 @@ fn random_documents_read_as_before() {
         }
         if let Ok(doc) = load(&pdf)
             && doc.reference_table.entries.iter().any(|(&n, entry)| {
-                matches!(entry, lopdf::xref::XrefEntry::Compressed { .. })
-                    && doc.objects.contains_key(&(n, 0))
+                matches!(entry, XrefEntry::Compressed { .. }) && doc.objects.contains_key(&(n, 0))
             })
         {
             with_members += 1;
@@ -1055,8 +1067,8 @@ fn random_encrypted_documents_read_as_before() {
         let doc = load(&pdf).unwrap();
         // Object streams were unpacked in no fixed order, which showed when
         // one held another.
-        let placed = |entry: &lopdf::xref::XrefEntry| match *entry {
-            lopdf::xref::XrefEntry::Compressed { container, .. } => Some(container),
+        let placed = |entry: &XrefEntry| match *entry {
+            XrefEntry::Compressed { container, .. } => Some(container),
             _ => None,
         };
         let entries = &doc.reference_table.entries;
@@ -1071,7 +1083,7 @@ fn random_encrypted_documents_read_as_before() {
         if let Some(why) = difference(&pdf) {
             panic!("case {case}: {why}\n{}", String::from_utf8_lossy(&pdf));
         }
-        assert!(doc.encryption_state.is_some());
+        assert!(doc.decrypted);
         if entries
             .iter()
             .any(|(&n, entry)| placed(entry).is_some() && doc.objects.contains_key(&(n, 0)))
@@ -1088,7 +1100,6 @@ fn random_encrypted_documents_read_as_before() {
 /// Whether an entry leads to a copy of an object that has another entry of
 /// its own. Which copy counted used to depend on their numbers.
 fn has_strays(pdf: &[u8]) -> bool {
-    use lopdf::xref::XrefEntry;
     let Ok(doc) = load(pdf) else { return false };
     let xref = &doc.reference_table;
     xref.entries.iter().any(|(&n, entry)| {
@@ -1113,7 +1124,6 @@ fn has_strays(pdf: &[u8]) -> bool {
 /// it in another object stream, and a stream's length is read through the
 /// entry it names. Rings of entries only at offsets are caught there.
 fn lopdf_would_recurse(pdf: &[u8]) -> bool {
-    use lopdf::xref::XrefEntry;
     let Ok(doc) = load(pdf) else { return false };
     let xref = &doc.reference_table;
     let mut next = BTreeMap::new();
@@ -1134,7 +1144,6 @@ fn lopdf_would_recurse(pdf: &[u8]) -> bool {
                     next.insert(n, target);
                 }
             }
-            _ => {}
         }
     }
     let compressed = |n: &u32| matches!(xref.get(*n), Some(XrefEntry::Compressed { .. }));
@@ -1182,7 +1191,7 @@ fn objects_of_real_documents_read_as_before() {
                 pdf.len()
             );
         }
-        if load(&pdf).is_ok_and(|doc| doc.encryption_state.is_some() || doc.is_encrypted()) {
+        if load(&pdf).is_ok_and(|doc| doc.decrypted || crate::load::is_closed(&doc)) {
             encrypted += 1;
             println!("ENCRYPTED {path}");
         }
@@ -1193,4 +1202,253 @@ fn objects_of_real_documents_read_as_before() {
     }
     println!("compared {compared}, of them encrypted {encrypted}, worst {worst:?}");
     assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
+/// What the dictionary `body` of object 1 reads as.
+fn dictionary(body: &str) -> Option<crate::model::Dictionary> {
+    let mut pdf = Pdf::new();
+    pdf.object(1, format!("<< {body} >>").as_bytes());
+    let doc = load(&pdf.finish()).unwrap();
+    let object = doc.objects.get(&(1, 0))?;
+    Some(object.as_dict().unwrap().clone())
+}
+
+#[test]
+fn odd_numbers_are_read_as_viewers_do() {
+    let integers = [
+        ("--5", -5),
+        ("12-3", 123),
+        ("-1-2", -12),
+        ("+7", 7),
+        ("9223372036854775807", i64::MAX),
+    ];
+    for (text, value) in integers {
+        let read = dictionary(&format!("/K {text} /Z 7")).unwrap();
+        assert_eq!(read.get(b"K").unwrap(), &Object::Integer(value), "{text}");
+        assert_eq!(read.get(b"Z").unwrap(), &Object::Integer(7), "{text}");
+    }
+    let reals = [
+        ("1e-05", 1e-5),
+        ("1.5E3", 1500.0),
+        ("-2e+2", -200.0),
+        ("--.5", -0.5),
+        ("4.", 4.0),
+        ("99999999999999999999", 1e20),
+        ("1e99", f32::MAX),
+        ("-1e99", f32::MIN),
+    ];
+    for (text, value) in reals {
+        let read = dictionary(&format!("/K {text} /Z 7")).unwrap();
+        assert_eq!(read.get(b"K").unwrap(), &Object::Real(value), "{text}");
+        assert_eq!(read.get(b"Z").unwrap(), &Object::Integer(7), "{text}");
+    }
+    // No viewer reads these.
+    for text in ["-", ".", "+-5", "-."] {
+        assert!(dictionary(&format!("/K {text} /Z 7")).is_none(), "{text}");
+    }
+}
+
+#[test]
+fn what_is_not_well_formed_does_not_take_its_object_along() {
+    let null = Object::Null;
+    let name = |name: &[u8]| Object::Name(name.to_vec());
+    let int = Object::Integer;
+    let deep = format!("{}x{}", "(".repeat(300), ")".repeat(300));
+    let cases = [
+        ("/K /A#", name(b"A#")),
+        ("/K /A#1", name(b"A#1")),
+        ("/K /A#G1#42", name(b"A#G1B")),
+        // References to objects that cannot be.
+        ("/K 18446744073386459286 0 R", null.clone()),
+        ("/K 5 65536 R", null.clone()),
+        (
+            "/K [1 5 65536 R 2]",
+            vec![int(1), null.clone(), int(2)].into(),
+        ),
+        // Words that are no objects.
+        ("/K foo", null.clone()),
+        ("/K [1 foo 2]", vec![int(1), null.clone(), int(2)].into()),
+        ("/K { /L 1", int(1)),
+        ("foo /K 1", int(1)),
+        ("5 /K 1", int(1)),
+        ("/K 1.2.3", Object::Real(1.2)),
+    ];
+    for (body, value) in cases {
+        let read = dictionary(&format!("{body} /Z 7")).unwrap_or_else(|| panic!("{body}"));
+        let key: &[u8] = if body.contains("/L") { b"L" } else { b"K" };
+        assert_eq!(read.get(key).unwrap(), &value, "{body}");
+        assert_eq!(read.get(b"Z").unwrap(), &int(7), "{body}");
+    }
+    let read = dictionary("/K <4G1> /L <4142>").unwrap();
+    assert_eq!(read.get(b"K").unwrap().as_str().unwrap(), b"A");
+    assert_eq!(read.get(b"L").unwrap().as_str().unwrap(), b"AB");
+    let read = dictionary(&format!("/K {deep} /Z 7")).unwrap();
+    assert_eq!(read.get(b"K").unwrap().as_str().unwrap().len(), 599);
+    // An object that is cut off is not made up from what follows.
+    for body in ["<< /K endobj", "<< /K 1 /L endobj", "[1 endobj", "<< /K"] {
+        let mut pdf = Pdf::new();
+        pdf.object(1, body.as_bytes());
+        pdf.object(2, b"<< /Z 7 >>");
+        let doc = load(&pdf.finish()).unwrap();
+        assert!(!doc.objects.contains_key(&(1, 0)), "{body}");
+        assert!(doc.objects.contains_key(&(2, 0)), "{body}");
+    }
+    let mut pdf = Pdf::new();
+    for (n, body) in [(1, "<< /K 1"), (2, ">>"), (3, "[1"), (4, "]")] {
+        pdf.object(n, body.as_bytes());
+    }
+    let doc = load(&pdf.finish()).unwrap();
+    assert!(!doc.objects.contains_key(&(1, 0)) && !doc.objects.contains_key(&(3, 0)));
+    // None at all is null.
+    let mut pdf = Pdf::new();
+    pdf.object(1, b"");
+    assert_eq!(load(&pdf.finish()).unwrap().objects[&(1, 0)], null);
+}
+
+/// A page that needs object 5, whose content is `five`.
+fn page_with(five: &[u8]) -> Pdf {
+    let mut pdf = Pdf::new();
+    pdf.trailer = "/Root 1 0 R".into();
+    pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>");
+    pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pdf.object(3, b"<< /Type /Page /Parent 2 0 R /Resources 5 0 R >>");
+    pdf.object(5, five);
+    pdf
+}
+
+#[test]
+fn needed_objects_that_cannot_be_read_are_not_lost_silently() {
+    let missing = |pdf: Pdf| {
+        let pdf = pdf.finish();
+        let missing = crate::load::load(&pdf).unwrap().missing;
+        let refused = crate::compress_bytes(&pdf, &Default::default()).err();
+        assert_eq!(missing.is_some(), refused.is_some(), "{refused:?}");
+        if let Some((number, _)) = missing {
+            let why = refused.unwrap().to_string();
+            assert!(
+                why.contains(&format!("object {number} 0 could not")),
+                "{why}"
+            );
+        }
+        missing
+    };
+    let bad = b"<< /A 1 ) >>";
+    assert_eq!(missing(page_with(b"<< /A 1 >>")), None);
+    assert_eq!(missing(page_with(bad)), Some((5, 0)));
+    // What nothing refers to does not matter.
+    let mut pdf = page_with(b"<< /A 1 >>");
+    pdf.object(6, bad);
+    assert_eq!(missing(pdf), None);
+    // Nor does what is said to be nowhere, or not at all.
+    let mut pdf = page_with(b"<< /A 6 0 R /B 9 0 R >>");
+    pdf.entries.insert(6, (1, 0, 0));
+    assert_eq!(missing(pdf), None);
+    // An entry that leads past the end does.
+    let mut pdf = page_with(b"<< /A 6 0 R >>");
+    pdf.entries.insert(6, (1, 1 << 30, 0));
+    assert_eq!(missing(pdf), Some((6, 0)));
+}
+
+#[test]
+fn old_copies_do_not_stand_in_for_what_cannot_be_read() {
+    let bad = b"<< /A 1 ) >>";
+    // In an object stream.
+    let mut pdf = page_with(b"null");
+    pdf.object_stream(9, &[(5, "<< /Old 1 >>")], false);
+    pdf.object(5, bad);
+    let loaded = crate::load::load(&pdf.finish()).unwrap();
+    assert_eq!(loaded.missing, Some((5, 0)));
+    // At an offset that another entry leads to.
+    let mut pdf = page_with(b"<< /Old 1 >>");
+    let old = pdf.entries[&5].1;
+    pdf.object(5, bad);
+    pdf.entries.insert(8, (1, old, 0));
+    let loaded = crate::load::load(&pdf.finish()).unwrap();
+    assert_eq!(loaded.missing, Some((5, 0)));
+}
+
+#[test]
+fn deleted_members_of_object_streams_stay_deleted() {
+    let mut pdf = page_with(b"<< /A 6 0 R /B 7 0 R >>");
+    pdf.object_stream(9, &[(6, "(six)"), (7, "(seven)")], false);
+    pdf.entries.remove(&6);
+    let doc = load(&pdf.finish()).unwrap();
+    assert!(!doc.objects.contains_key(&(6, 0)));
+    assert!(doc.objects.contains_key(&(7, 0)));
+}
+
+#[test]
+fn numbers_in_use_again_name_the_new_object() {
+    // The entry says generation 1; entry 8 leads to the old object.
+    let mut pdf = page_with(b"(old)");
+    let old = pdf.entries[&5].1;
+    let at = pdf.object(6, b"(new)");
+    let header = at as usize..at as usize + 7;
+    pdf.bytes[header].copy_from_slice(b"5 1 obj");
+    pdf.entries.remove(&6);
+    pdf.entries.insert(5, (1, at, 1));
+    pdf.entries.insert(8, (1, old, 0));
+    let doc = load(&pdf.finish()).unwrap();
+    let five: Vec<_> = doc.objects.keys().filter(|id| id.0 == 5).collect();
+    assert_eq!(five, [&(5, 1)]);
+}
+
+#[test]
+fn encrypted_objects_with_a_comment_in_the_header_are_read() {
+    let mut pdf = page_with(b"null");
+    pdf.encrypt(13, Scheme::rc4(128));
+    pdf.trailer += " /Root 1 0 R";
+    let at = pdf.object(5, b"<< /A 1 >>") as usize;
+    pdf.bytes.splice(at..at + 7, *b"5 0 %c\nobj");
+    let loaded = crate::load::load(&pdf.finish()).unwrap();
+    assert_eq!(loaded.missing, None);
+    assert!(loaded.doc.decrypted);
+    assert!(loaded.doc.objects.contains_key(&(5, 0)));
+    // And one that cannot be read is missed.
+    let mut pdf = page_with(b"null");
+    pdf.encrypt(13, Scheme::rc4(128));
+    pdf.trailer += " /Root 1 0 R";
+    pdf.object(5, b"<< /A 1 ) >>");
+    let loaded = crate::load::load(&pdf.finish()).unwrap();
+    assert_eq!(loaded.missing, Some((5, 0)));
+}
+
+#[test]
+fn object_streams_with_unusual_filters_are_read() {
+    let (first, data) = object_stream_data(&[(2, "(two)"), (3, "(three)")]);
+    let padded = [&data[..], &[b' '; 8][..]].concat();
+    let rows: Vec<u8> = padded[..padded.len() / 4 * 4]
+        .chunks(4)
+        .flat_map(|row| [&[0], row].concat())
+        .collect();
+    let rows = stored_zlib(&rows);
+    let params = "<< /Predictor 12 /Columns 4 >>";
+    let good = [
+        (" /Filter []".to_string(), &data),
+        (" /Filter null".to_string(), &data),
+        (" /Filter /Fl".to_string(), &stored_zlib(&data)),
+        (
+            format!(" /Filter [/FlateDecode] /DecodeParms [{params}]"),
+            &rows,
+        ),
+        // Not what viewers do, but what was read before.
+        (
+            format!(" /Filter [/FlateDecode] /DecodeParms {params}"),
+            &rows,
+        ),
+    ];
+    for (filter, data) in good {
+        let mut pdf = Pdf::new();
+        let dict = format!(
+            "/Type /ObjStm /N 2 /First {first} /Length {}{filter}",
+            data.len()
+        );
+        pdf.stream(9, &dict, data);
+        pdf.entries.insert(2, (2, 9, 0));
+        pdf.entries.insert(3, (2, 9, 1));
+        let loaded = crate::load::load(&pdf.finish()).unwrap();
+        assert_eq!(loaded.lost, None, "{filter}");
+        let three = loaded.doc.objects.get(&(3, 0));
+        assert_eq!(three.unwrap().as_str().unwrap(), b"three", "{filter}");
+    }
 }

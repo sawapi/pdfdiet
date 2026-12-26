@@ -16,11 +16,11 @@
 //! Implemented from Adobe Technical Notes #5176 (CFF) and #5177 (Type 2
 //! charstrings) and ISO 32000.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
-use lopdf::{Dictionary, Document, Object, ObjectId};
+use crate::model::{Dictionary, Document, Object, ObjectId};
 
-use crate::subset::collect_font_usage;
+use crate::subset::{collect_font_usage, font_programs, known_fonts, target};
 use crate::{MAX_INFLATE, inflate, resolve, resolve_dict};
 
 /// Empty the unused outlines of every eligible CID-keyed CFF program.
@@ -33,21 +33,11 @@ pub(crate) fn subset_cff_cid_fonts(doc: &mut Document, log: &mut Vec<String>) ->
     };
 
     let mut users: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
-    let mut blocked: HashSet<ObjectId> = HashSet::new();
-    for (&fid, obj) in &doc.objects {
-        let Object::Dictionary(font) = obj else {
-            continue;
-        };
-        if !matches!(font.get(b"Type"), Ok(Object::Name(n)) if n == b"Font") {
-            continue;
-        }
-        let Some((program, eligible)) = reach_program(doc, font) else {
-            continue;
-        };
-        if eligible && !usage.tainted.contains(&fid) {
-            users.entry(program).or_default().push(fid);
-        } else {
-            blocked.insert(program);
+    let (fonts, mut blocked) = known_fonts(doc, &usage);
+    for (fid, font) in fonts {
+        match reach_program(doc, font) {
+            Some((program, true)) => users.entry(program).or_default().push(fid),
+            _ => blocked.extend(font_programs(doc, font)),
         }
     }
 
@@ -130,10 +120,7 @@ fn reach_program(doc: &Document, font: &Dictionary) -> Option<(ObjectId, bool)> 
             Object::Dictionary(dd) => dd,
             _ => return None,
         };
-        match desc.get(b"FontFile3").ok()? {
-            Object::Reference(p) => Some(*p),
-            _ => None,
-        }
+        target(doc, desc.get(b"FontFile3").ok()?)
     };
     match font.get(b"Subtype") {
         Ok(Object::Name(n)) if n == b"Type0" => {
@@ -686,6 +673,55 @@ mod tests {
         let subrs = read_index(&out, off + single_int(&private, SUBRS).unwrap()).unwrap();
         assert_eq!(subrs.items.len(), 2);
         assert_eq!(subrs.end, out.len());
+    }
+
+    #[test]
+    fn a_program_that_another_kind_of_font_uses_is_kept() {
+        use crate::model::{Stream, dictionary};
+        let name = |n: &str| Object::Name(n.as_bytes().to_vec());
+        let rewritten = |other: Option<&str>| {
+            let mut doc = Document::with_version("1.7");
+            let program = dictionary! { "Subtype" => name("CIDFontType0C") };
+            let program = doc.add_object(Stream::new(program, mini_cid_cff()));
+            let descriptor = || dictionary! { "FontFile3" => Object::Reference(program) };
+            let cid = doc.add_object(dictionary! {
+                "Type" => name("Font"), "Subtype" => name("CIDFontType0"),
+                "FontDescriptor" => descriptor(),
+            });
+            let font = doc.add_object(dictionary! {
+                "Type" => name("Font"), "Subtype" => name("Type0"),
+                "Encoding" => name("Identity-H"),
+                "DescendantFonts" => vec![Object::Reference(cid)],
+            });
+            if let Some(subtype) = other {
+                doc.add_object(dictionary! {
+                    "Type" => name("Font"), "Subtype" => name(subtype),
+                    "FontDescriptor" => descriptor(),
+                });
+            }
+            let fonts = dictionary! { "F" => Object::Reference(font) };
+            let content = b"BT /F 9 Tf <0006> Tj ET".to_vec();
+            let content = doc.add_object(Stream::new(Dictionary::new(), content));
+            let pages = doc.new_object_id();
+            let page = doc.add_object(dictionary! {
+                "Type" => name("Page"), "Parent" => Object::Reference(pages),
+                "Contents" => Object::Reference(content),
+                "Resources" => dictionary! { "Font" => fonts },
+            });
+            let node = dictionary! {
+                "Type" => name("Pages"), "Count" => 1,
+                "Kids" => vec![Object::Reference(page)],
+            };
+            doc.objects.insert(pages, Object::Dictionary(node));
+            let root = dictionary! {
+                "Type" => name("Catalog"), "Pages" => Object::Reference(pages),
+            };
+            let root = doc.add_object(root);
+            doc.trailer.set("Root", Object::Reference(root));
+            subset_cff_cid_fonts(&mut doc, &mut Vec::new()).0
+        };
+        assert_eq!(rewritten(None), 1);
+        assert_eq!(rewritten(Some("Type1")), 0);
     }
 
     #[test]

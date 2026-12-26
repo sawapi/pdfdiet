@@ -14,7 +14,7 @@
 //! Implemented from Adobe Technical Notes #5176 (CFF) and #5177 (Type 2
 //! charstrings).
 
-use lopdf::{Document, Object, ObjectId};
+use crate::model::{Document, Object, ObjectId};
 
 use crate::cffsubset::{
     CHARSET, CHARSTRING_TYPE, CHARSTRINGS, Entry, FD_ARRAY, FD_SELECT, PRIVATE, ROS, SUBRS,

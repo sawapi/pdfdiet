@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use lopdf::{Dictionary, Document, Object, ObjectId};
+use crate::model::{Dictionary, Document, Object, ObjectId};
 
 use crate::dedup::{remap_refs, remap_refs_in_dict, write_dict_key};
 use crate::limits::{MAX_INFLATE, MAX_PASS_BYTES, inflate};

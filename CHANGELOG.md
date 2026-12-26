@@ -1,5 +1,102 @@
 # Changelog
 
+## Unreleased
+
+### All builds
+
+- Streams whose compressed data is damaged are read up to the damage. Before,
+  a part of what comes ahead of it was dropped too, so an image that only has
+  a wrong checksum was left as it is; now it is recompressed.
+- **Images could shrink too much if not all that draws them was seen.** An
+  image drawn small in one place and large in another lost its detail if the
+  large one was in the appearance of an annotation (a stamp, say), a tiling
+  pattern, a glyph or a soft mask, in deeply nested forms, or on a page with
+  something that cannot be read. Such images now keep their size.
+- **The size of a page's units (`/UserUnit`) counts.** Before, images on
+  pages with units larger than usual were made too small.
+- **Small marks in color no longer turn gray.** A scan with nothing colored
+  but a red seal or a line of a pen was taken for a gray image. Scans on paper
+  with a visible tint keep it too. Such images are a little larger now.
+- **Pages and other parts could be lost without a word.** An object with
+  something in it that is not quite right (`/A#`, `--5`, `1e-05`, a number or
+  a reference that is too large, a word that means nothing) was left out, and
+  with it all that only it leads to, such as a page. These are read now as
+  viewers read them. If an object that is needed cannot be read or is not
+  where the document says, the document is put together from the objects in
+  it if that is safe, and refused otherwise.
+- An older copy no longer takes the place of an object that cannot be read.
+- Objects that an update deleted no longer come back, such as an annotation
+  that was removed; nor do old objects whose number is in use again.
+- **Filters written in unusual ways are read right.** The parameters of a
+  filter in a list or behind a reference, the predictor of TIFF files and rows
+  of samples with less than 8 bits were ignored, so indexed images whose
+  palette uses these came out in wrong colors, and an image could shrink too
+  much. An empty list of filters no longer stands for no data. More images
+  with predicted rows are recompressed.
+- **Resources named `Thumb`, `Alternates` or `PieceInfo` are kept.** They were
+  taken for thumbnails and the like, which only pages and images have.
+  Versions of images for printing are kept too.
+- Parameters for a filter that is not there no longer count once a stream is
+  compressed, which made it unreadable.
+- Documents made to take very long, with contents behind several filters that
+  many pages share, no longer do.
+- **Letters could be lost or swapped in Type 1 fonts.** Converting such a font
+  to CFF went wrong if it has a glyph for each of the 256 codes, more glyphs
+  than it says, a font matrix that is computed, or an encoding written in a
+  less common way (with comments, with line breaks in other places, as a
+  literal array). Encodings that are not understood, and glyphs whose path has
+  no starting point, now leave the font as it is.
+- Text no longer disappears if two fonts share a Type 1 program and one of them
+  describes it in an unusual way.
+- Fonts converted to CFF use its standard glyph names, as their encoding needs
+  them to. They are a little smaller, too.
+- **Glyphs could be lost or moved in TrueType fonts.** This was so for fonts
+  whose outlines are not in the order of the glyphs, for fonts whose glyphs are
+  found by name only (the names no longer matched the shortened font), and if
+  subsets of a font that were merged place the same glyph differently.
+- Documents with very long text in a font with a very long character map no
+  longer take long.
+- **Glyphs could be lost with `--subset-outlines`.** Text did not count, or
+  not for the right glyphs, if viewers find its glyphs in a less common way:
+  through another character map of the font, by the names of the glyphs, or as
+  one of the characters that stand in for others (hyphens, no-break spaces,
+  bullets for unused codes). The same goes for text in patterns and forms that
+  use the fonts of what draws them, for text that no page draws but that may
+  come to light, such as what a redaction puts in its place, and for fonts
+  that do not say that they are fonts. Fonts with character maps that are not
+  understood are kept whole now, as are those that something unknown refers
+  to.
+- Names that are written as objects of their own, such as the type of a font
+  or a form, are read wherever they are used.
+- Gray images in an RGB color space whose tones differ from those of sRGB,
+  such as that of old Macs, no longer become lighter or darker.
+- **Content streams are read more strictly.** An image drawn on a page after an
+  inline image whose data contains ` EI ` could be taken for much smaller than
+  it is and lose its detail. If a page has operators or numbers that viewers
+  read in different ways, its images keep their size and fonts are not subset.
+- Comments and whitespace in content streams are read wherever they may be.
+- An inline image without a color space no longer ends in a panic.
+- **Images could shrink too much on pages that are not found the usual way.**
+  A page may take its resources from the page tree above it, and some files
+  have pages that do not say that they are pages. Such pages did not count, so
+  an image that is drawn small on another page was made too small for them.
+- If the page tree is broken in ways that readers handle differently, images
+  keep their size and fonts are not subset.
+- A page under a very long chain of parents no longer ends in a stack
+  overflow.
+- Reading documents takes less memory.
+
+### Rust crate
+
+- **Far fewer dependencies.** The PDF object model is pdfdiet's own now, so
+  the library needs 11 other crates, not 62.
+- `ImageInfo::drawn_size` is also `None` if the size is not known for sure:
+  if something other than the content of pages may draw the image, or if a page
+  that uses it or the page tree cannot be read. Before, the size of the page
+  was given in some of these cases.
+- An encrypted document with an empty list of filters no longer ends in a
+  panic in builds with overflow checks.
+
 ## 0.7.1
 
 ### All builds

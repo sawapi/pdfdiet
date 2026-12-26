@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::{Document, XrefEntry};
 
 const PLENTY: Budget = Budget {
     values: u64::MAX,
@@ -25,7 +26,8 @@ fn document(body: &[u8]) -> (Vec<u8>, usize) {
 
 /// Object 1 as the loader replaced reads it.
 fn theirs(pdf: &[u8]) -> Option<Object> {
-    lopdf::Document::load_mem(pdf).ok()?.objects.remove(&(1, 0))
+    let object = lopdf::Document::load_mem(pdf).ok()?.objects.remove(&(1, 0));
+    object.map(Object::from)
 }
 
 /// Object 1 as this parser reads it. No other object exists, so a
@@ -460,7 +462,8 @@ fn object_stream_members_read_as_before() {
         let (pdf, _) = document(&body);
         let theirs = lopdf::Document::load_mem(&pdf)
             .ok()
-            .and_then(|mut doc| doc.objects.remove(&(3, 0)));
+            .and_then(|mut doc| doc.objects.remove(&(3, 0)))
+            .map(Object::from);
         let mut start = 4;
         while content.get(start).is_some_and(u8::is_ascii_whitespace) {
             start += 1;
@@ -586,7 +589,6 @@ fn copied_bytes_spend_the_budget() {
 #[test]
 #[ignore]
 fn objects_of_real_documents_read_as_before() {
-    use lopdf::xref::XrefEntry;
     let list = std::env::var("PDFDIET_PDF_LIST").expect("PDFDIET_PDF_LIST names a file of paths");
     let (mut documents, mut objects, mut members, mut unread) = (0, 0, 0, 0);
     let mut differ = Vec::new();
@@ -597,6 +599,7 @@ fn objects_of_real_documents_read_as_before() {
         let Ok(doc) = lopdf::Document::load_mem(&bytes) else {
             continue;
         };
+        let doc = Document::from(doc);
         if doc.trailer.get(b"Encrypt").is_ok() {
             continue;
         }
@@ -628,8 +631,8 @@ fn objects_of_real_documents_read_as_before() {
                         .dict
                         .get(b"Length")
                         .ok()
-                        .and_then(|v| doc.dereference(v).ok())
-                    && let Ok(n) = n.1.as_i64()
+                        .and_then(|v| crate::resolve(&doc, v).ok())
+                    && let Ok(n) = n.as_i64()
                     && let Some(data) = usize::try_from(n)
                         .ok()
                         .and_then(|n| buf.get(start..start + n))
@@ -653,16 +656,16 @@ fn objects_of_real_documents_read_as_before() {
 }
 
 fn object_stream_members(
-    doc: &lopdf::Document,
+    doc: &Document,
     container: ObjectId,
     stream: &Stream,
     path: &str,
     differ: &mut Vec<String>,
 ) -> usize {
-    use lopdf::xref::XrefEntry;
-    let mut stream = stream.clone();
-    let _ = stream.decompress();
-    let content = &stream.content;
+    let Ok(content) = crate::filters::decode(stream, crate::MAX_INFLATE) else {
+        return 0;
+    };
+    let content = &content;
     let Some(first) = stream.dict.get(b"First").ok().and_then(|v| v.as_i64().ok()) else {
         return 0;
     };

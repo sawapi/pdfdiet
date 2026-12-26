@@ -21,7 +21,8 @@
 //!   they both map, and glyph names (post) must agree or be absent;
 //! - no descriptor carries a /CIDSet, which would have to describe the
 //!   program exactly;
-//! - outlines present in several subsets are byte-identical, and every
+//! - outlines present in several subsets are byte-identical and have the
+//!   same metrics, and every
 //!   composite glyph's components are present in the subset providing it;
 //! - every table other than the per-glyph ones rebuilt here, the identity
 //!   tables carried over from the first subset, and acceleration tables
@@ -33,14 +34,15 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use lopdf::{Dictionary, Document, Object, ObjectId};
+use crate::model::{Dictionary, Document, Object, ObjectId, Stream};
 
 use std::collections::BTreeMap;
 
 #[cfg(test)]
 use crate::subset::CmapIndex;
 use crate::subset::{
-    add_composite_closure, assemble_font, be16, be32, find_table, outlined_gids, table_tags,
+    add_composite_closure, assemble_font, be16, be32, find_table, is_font, outlined_gids,
+    table_tags,
 };
 use crate::{MAX_INFLATE, MAX_PASS_BYTES, inflate, resolve, resolve_dict};
 
@@ -142,7 +144,7 @@ fn union_cid_truetype_subsets_in(
             ids: Vec<ObjectId>,
             before: usize,
             raw_len: usize,
-            stream: lopdf::Stream,
+            stream: Stream,
         },
     }
     let mut merged = 0usize;
@@ -165,7 +167,7 @@ fn union_cid_truetype_subsets_in(
                         ids,
                         before,
                         raw_len,
-                        stream: lopdf::Stream::new(Dictionary::new(), Vec::new()),
+                        stream: Stream::new(Dictionary::new(), Vec::new()),
                     }
                 }
                 note => note,
@@ -186,10 +188,7 @@ fn union_cid_truetype_subsets_in(
                     ..
                 } => (name, ids, before, raw_len),
             };
-            let (stream, ok) = compressed.next().expect("one stream per union");
-            if !ok {
-                continue;
-            }
+            let stream = compressed.next().expect("one stream per union");
             let after = stream.content.len();
             if after >= before {
                 continue;
@@ -242,7 +241,7 @@ fn union_cid_truetype_subsets_in(
                 ids: group.iter().map(|(id, _, _)| *id).collect(),
                 before: group.iter().map(|(_, _, stored)| stored).sum(),
                 raw_len: union.len(),
-                stream: lopdf::Stream::new(Dictionary::new(), union),
+                stream: Stream::new(Dictionary::new(), union),
             });
             // Compressed a batch at a time (see parallel::batch_bytes).
             if held > batch {
@@ -256,10 +255,11 @@ fn union_cid_truetype_subsets_in(
 }
 
 /// Split a group into subgroups whose members agree on the metrics of
-/// every glyph that none of them draws an outline for (the space, say).
-/// Text extraction reads word gaps off those advances, and subsetters zero
-/// the metrics of glyphs a subset does not use, so subsets that disagree
-/// there must keep their own programs. Greedy, in object order; members
+/// every glyph that none of them draws an outline for (the space, say) or
+/// that several do. Text extraction reads word gaps off the former, and an
+/// outline is moved to its left side bearing. Subsetters zero the metrics of
+/// glyphs a subset does not use, so where only one has the outline they may
+/// differ; subsets that disagree elsewhere must keep their own programs. Greedy, in object order; members
 /// that cannot be parsed stay alone.
 fn metric_compatible_subgroups(
     group: &[(ObjectId, Vec<u8>, usize)],
@@ -270,7 +270,7 @@ fn metric_compatible_subgroups(
     let compatible = |a: &Parsed, b: &Parsed| {
         (0..count).all(|g| {
             let empty = |p: &Parsed| p.loca[g] == p.loca[g + 1];
-            !(empty(a) && empty(b)) || a.metrics[g] == b.metrics[g]
+            empty(a) != empty(b) || a.metrics[g] == b.metrics[g]
         })
     };
     let mut subgroups: Vec<Vec<usize>> = Vec::new();
@@ -308,10 +308,10 @@ fn metric_compatible_subgroups(
 }
 
 /// Store a rebuilt program of `raw_len` bytes in `target`, from `packed`,
-/// the result of `Stream::compress` on it: Flate-compressed when that
-/// compressed it, and without a filter when it did not (lopdf leaves the
+/// the result of `filters::compress` on it: Flate-compressed when that
+/// compressed it, and without a filter when it did not (that leaves the
 /// bytes as they are when deflate saves too little).
-fn store_program(target: &mut lopdf::Stream, packed: lopdf::Stream, raw_len: usize) {
+fn store_program(target: &mut Stream, packed: Stream, raw_len: usize) {
     target.dict.set("Length1", raw_len as i64);
     if packed.dict.get(b"Filter").is_ok() {
         target
@@ -420,7 +420,7 @@ fn strip_unused_font_tables_in(
         before: usize,
         raw_len: usize,
         dropped: Vec<[u8; 4]>,
-        stream: lopdf::Stream,
+        stream: Stream,
     }
     let mut rewritten = 0usize;
     let mut saved = 0i64;
@@ -430,8 +430,8 @@ fn strip_unused_font_tables_in(
             .map(|r| ((r.id, r.before, r.raw_len, r.dropped), r.stream))
             .unzip();
         let compressed = crate::parallel::compress_streams(streams);
-        for ((id, before, raw_len, dropped), (stream, ok)) in meta.into_iter().zip(compressed) {
-            if !ok || stream.content.len() >= before {
+        for ((id, before, raw_len, dropped), stream) in meta.into_iter().zip(compressed) {
+            if stream.content.len() >= before {
                 continue;
             }
             let after = stream.content.len();
@@ -526,7 +526,7 @@ fn strip_unused_font_tables_in(
             before,
             raw_len: rebuilt.len(),
             dropped,
-            stream: lopdf::Stream::new(Dictionary::new(), rebuilt),
+            stream: Stream::new(Dictionary::new(), rebuilt),
         });
         // Compressed a batch at a time (see parallel::batch_bytes).
         if held > batch {
@@ -553,7 +553,7 @@ fn program_users(doc: &Document) -> Option<HashMap<ObjectId, (bool, Vec<u8>, boo
         let Object::Dictionary(font) = obj else {
             continue;
         };
-        if !matches!(font.get(b"Type"), Ok(Object::Name(n)) if n == b"Font") {
+        if !is_font(font) {
             continue;
         }
         match font.get(b"Subtype") {
@@ -802,7 +802,9 @@ fn build_union_why(fonts: &[&[u8]], cmap_used: bool, why: &mut &'static str) -> 
                 None => provider[gid] = Some(i),
                 Some(j) => {
                     let q = &parsed[j];
-                    if q.glyf[q.loca[gid]..q.loca[gid + 1]] != p.glyf[s..e] {
+                    if q.glyf[q.loca[gid]..q.loca[gid + 1]] != p.glyf[s..e]
+                        || q.metrics[gid] != p.metrics[gid]
+                    {
                         return None;
                     }
                 }
@@ -1273,7 +1275,7 @@ mod tests {
         let mut doc = Document::with_version("1.5");
         for i in 0..=MAX_SUBSETS_PER_FONT {
             let f = font(&[&[], &glyph((i % 200) as u8)], &[]);
-            let program = doc.add_object(lopdf::Stream::new(Dictionary::new(), f));
+            let program = doc.add_object(Stream::new(Dictionary::new(), f));
             let mut desc = Dictionary::new();
             desc.set("FontName", Object::Name(format!("T{i:05}+X").into_bytes()));
             desc.set("FontFile2", Object::Reference(program));
@@ -1362,8 +1364,8 @@ mod tests {
             ],
         );
         let mut doc = Document::with_version("1.5");
-        let mut st = lopdf::Stream::new(Dictionary::new(), f.clone());
-        st.compress().unwrap();
+        let mut st = Stream::new(Dictionary::new(), f.clone());
+        crate::filters::compress(&mut st);
         let program = doc.add_object(st);
         let mut desc = Dictionary::new();
         desc.set("FontFile2", Object::Reference(program));
@@ -1373,7 +1375,7 @@ mod tests {
         let Ok(Object::Stream(s)) = doc.get_object(program) else {
             panic!()
         };
-        let out = s.decompressed_content().unwrap();
+        let out = crate::filters::decode(s, usize::MAX).unwrap();
         let t = tags(&out).unwrap();
         assert!(!t.contains(b"GPOS") && !t.contains(b"GSUB") && t.contains(b"fpgm"));
         assert_eq!(table(&out, b"glyf"), table(&f, b"glyf"));
@@ -1396,11 +1398,11 @@ mod tests {
     #[test]
     fn incompressible_rebuilt_programs_are_not_labelled_flate() {
         // A program of noise, stored without a filter: dropping GPOS
-        // shrinks it, but deflate cannot (lopdf then leaves it as is), so
+        // shrinks it, but deflate cannot (it is then left as it is), so
         // it must be stored without a filter, not labelled FlateDecode.
         let f = assemble_font(&[(*b"glyf", noise(3000, 1)), (*b"GPOS", noise(3000, 2))]);
         let mut doc = Document::with_version("1.5");
-        let program = doc.add_object(lopdf::Stream::new(Dictionary::new(), f.clone()));
+        let program = doc.add_object(Stream::new(Dictionary::new(), f.clone()));
         let mut desc = Dictionary::new();
         desc.set("FontFile2", Object::Reference(program));
         doc.add_object(desc);
@@ -1436,6 +1438,31 @@ mod tests {
     }
 
     /// A descriptor naming `program` as its FontFile2.
+    #[test]
+    fn an_outline_is_not_moved_to_another_side_bearing() {
+        // Both have glyph 1; `lsb` is where its left edge goes.
+        let g = glyph(1);
+        let with = |lsb: u16, second: &[u8]| {
+            let f = font(&[&[], &g, second], &[]);
+            let (o, _) = find_table(&f, b"hmtx").unwrap();
+            let mut f = f.clone();
+            f[o + 6..o + 8].copy_from_slice(&lsb.to_be_bytes());
+            f
+        };
+        let (a, b, moved) = (with(0, &[]), with(0, &g), with(9, &g));
+        assert!(build_union(&[&a, &b], false).is_some());
+        assert!(build_union(&[&a, &moved], false).is_none());
+        // It does not keep the others from being merged.
+        let id = |n| (n, 0);
+        let group = [(id(1), a, 0), (id(2), moved, 0), (id(3), b, 0)];
+        let split: Vec<Vec<ObjectId>> =
+            metric_compatible_subgroups(&group, 3, &mut u64::MAX.clone())
+                .iter()
+                .map(|g| g.iter().map(|m| m.0).collect())
+                .collect();
+        assert_eq!(split, [vec![id(1), id(3)], vec![id(2)]]);
+    }
+
     fn descriptor(doc: &mut Document, name: &str, program: ObjectId) -> ObjectId {
         let mut desc = Dictionary::new();
         desc.set("Type", Object::Name(b"FontDescriptor".to_vec()));
@@ -1444,9 +1471,9 @@ mod tests {
         doc.add_object(desc)
     }
 
-    fn compressed(content: Vec<u8>) -> lopdf::Stream {
-        let mut st = lopdf::Stream::new(Dictionary::new(), content);
-        st.compress().unwrap();
+    fn compressed(content: Vec<u8>) -> Stream {
+        let mut st = Stream::new(Dictionary::new(), content);
+        crate::filters::compress(&mut st);
         st
     }
 
@@ -1461,7 +1488,7 @@ mod tests {
         )));
         let p2 = doc.add_object(Object::Reference(p1));
         // Incompressible: stored without a filter.
-        let p3 = doc.add_object(lopdf::Stream::new(
+        let p3 = doc.add_object(Stream::new(
             Dictionary::new(),
             assemble_font(&[(*b"glyf", noise(3000, 1)), (*b"GPOS", noise(3000, 2))]),
         ));

@@ -1,9 +1,10 @@
 //! Bounds on the work done for untrusted input: stream inflation, content
 //! parsing and form recursion.
 
-use lopdf::content::Content;
-use lopdf::{Document, Object, ObjectId};
+use crate::filters;
+use crate::model::{Document, Object, ObjectId, Stream};
 
+use crate::content::{self, Operation};
 use crate::resolve;
 
 /// Upper bound for inflating any one stream whose expected size is not
@@ -21,11 +22,10 @@ pub(crate) const MAX_PASS_BYTES: usize = 1 << 30;
 /// largest real page seen is 4.7 MB).
 pub(crate) const MAX_CONTENT: usize = 32 << 20;
 /// Parse cost (see `parse_cost`) a walk may hold at once: a page plus the
-/// forms open inside it. lopdf takes ~650 bytes per parsed operation and
-/// ~250-370 per array element, far more than the source (780k "q"
-/// operations, 1.6 MB, peak at ~500 MB), so this, not the byte size, bounds
-/// the walkers' memory. The costliest real page seen (two nested forms)
-/// holds 0.41M.
+/// forms open inside it. Parsed operations take far more than their source,
+/// so this, not the byte size, bounds the walkers' memory (at some 360 MB,
+/// for one array of numbers). The costliest real page seen (two nested
+/// forms) holds 0.41M.
 pub(crate) const MAX_LIVE_COST: usize = 800_000;
 /// Parse cost one walk of a document may spend in total, counting every
 /// invocation of a reused form. Repeated large parses also grow the heap
@@ -33,18 +33,20 @@ pub(crate) const MAX_LIVE_COST: usize = 800_000;
 /// memory as well as time. The costliest real document seen spends 1.5M;
 /// past this, pages take the walkers' conservative fallbacks.
 pub(crate) const MAX_WALK_COST: usize = 6_000_000;
-/// Bytes one walk may inflate from form and glyph-procedure streams in
-/// total, counting every invocation. Parse cost alone does not bound this:
+/// Bytes one walk may inflate from content, form and glyph-procedure streams
+/// in total, counting every use and what every filter gives. Parse cost alone does not bound this:
 /// whitespace costs nothing to parse but still has to be inflated and
 /// scanned, and a reused form is inflated again at every use.
 pub(crate) const MAX_WALK_BYTES: usize = 1 << 30;
+/// What inflating a stream counts for besides, in bytes: an empty one takes
+/// time too.
+const STREAM_COST: usize = 2 << 10;
 
-/// Upper estimate of what lopdf's parse of content bytes costs, in
-/// operations: one per operator-like token (a run starting with a letter,
-/// ' or "), half one per token or delimiter inside an array or dictionary,
-/// an eighth one per other operand token (measured: "0 0 m" costs what "q"
-/// does, while array elements take ~300 bytes each). String contents and inline image
-/// data count too, which only overestimates.
+/// Upper estimate of what parsing content bytes costs, in operations: one
+/// per operator-like token (a run starting with a letter, ' or "), half one
+/// per token or delimiter inside an array or dictionary, an eighth one per
+/// other operand token (few of those are kept). String contents and inline
+/// image data count too, which only overestimates.
 fn parse_cost(data: &[u8]) -> usize {
     let (mut ops, mut in_array, mut other) = (0usize, 0usize, 0usize);
     let mut depth = 0usize;
@@ -121,7 +123,7 @@ impl Walk {
 
     /// Parse content bytes within both bounds. On success the cost counts
     /// as open until `close` (callers that abandon the walk need not).
-    pub(crate) fn parse(&mut self, data: &[u8]) -> Option<(Content, Opened)> {
+    pub(crate) fn parse(&mut self, data: &[u8]) -> Option<(Vec<Operation>, Opened)> {
         let cost = parse_cost(data);
         let live = self
             .live
@@ -135,17 +137,52 @@ impl Walk {
         // that succeeds, so it is charged to the walk's total all the same;
         // it holds nothing open.
         self.parsed = parsed;
-        let content = Content::decode_strict(data).ok()?;
+        let operations = content::parse(data)?;
         self.live = live;
-        Some((content, Opened(cost)))
+        Some((operations, Opened(cost)))
+    }
+
+    /// The data of a stream, charged to the walk with all that its filters
+    /// give on the way and what it takes to look at any stream.
+    fn inflate(&mut self, stream: &Stream) -> Option<Vec<u8>> {
+        let room = MAX_WALK_BYTES - self.inflated;
+        let mut room = room.checked_sub(STREAM_COST.saturating_add(stream.content.len()))?;
+        let data = filters::decode_charged(stream, MAX_CONTENT, &mut room);
+        self.inflated = MAX_WALK_BYTES - room;
+        data.ok()
     }
 
     /// Inflate and parse a form or glyph-procedure stream.
-    pub(crate) fn parse_stream(&mut self, stream: &lopdf::Stream) -> Option<(Content, Opened)> {
-        let room = MAX_WALK_BYTES - self.inflated;
-        let data = inflate(stream, MAX_CONTENT.min(room)).ok()?;
-        self.inflated += data.len();
+    pub(crate) fn parse_stream(&mut self, stream: &Stream) -> Option<(Vec<Operation>, Opened)> {
+        let data = self.inflate(stream)?;
         self.parse(&data)
+    }
+
+    /// A page's content streams, concatenated, inflated with MAX_CONTENT
+    /// applied to each stream and to the total (a Contents array may name the
+    /// same stream any number of times, and so may other pages). None if
+    /// anything cannot be read.
+    pub(crate) fn page_content(&mut self, doc: &Document, page_id: ObjectId) -> Option<Vec<u8>> {
+        let page = doc.get_dictionary(page_id).ok()?;
+        let mut data = Vec::new();
+        let Ok(contents) = page.get(b"Contents") else {
+            return Some(data);
+        };
+        let streams = match resolve(doc, contents).ok()? {
+            Object::Array(streams) => streams.as_slice(),
+            one => std::slice::from_ref(one),
+        };
+        for stream in streams {
+            let Object::Stream(stream) = resolve(doc, stream).ok()? else {
+                return None;
+            };
+            data.extend(self.inflate(stream)?);
+            data.push(b'\n');
+            if data.len() > MAX_CONTENT {
+                return None;
+            }
+        }
+        Some(data)
     }
 
     pub(crate) fn close(&mut self, opened: Opened) {
@@ -153,100 +190,67 @@ impl Walk {
     }
 }
 
-/// Bytes one row of a PNG predictor may take. A row is set aside as
-/// /DecodeParms says before reading any data and outside the output bound, so a
-/// few bytes of parameters could ask for gigabytes. Real rows are a few
-/// pixels (cross-reference streams) up to a wide image's scanline.
-const MAX_PREDICTOR_ROW: u64 = 16 << 20;
-
-/// Whether the PNG predictor rows of this stream stay within
-/// MAX_PREDICTOR_ROW (only a direct /DecodeParms dictionary is read).
-pub(crate) fn predictor_rows_bounded(dict: &lopdf::Dictionary) -> bool {
-    predictor_row(dict).is_some()
-}
-
-/// The bytes of such a row, 0 without a PNG predictor; None if they are more
-/// than MAX_PREDICTOR_ROW.
-pub(crate) fn predictor_row(dict: &lopdf::Dictionary) -> Option<usize> {
-    let Ok(params) = dict.get(b"DecodeParms").and_then(Object::as_dict) else {
-        return Some(0);
-    };
-    let get =
-        |key: &[u8], default: i64| params.get(key).and_then(Object::as_i64).unwrap_or(default);
-    if !(10..=15).contains(&get(b"Predictor", 1)) {
-        return Some(0);
-    }
-    let columns = get(b"Columns", 1).max(1) as u64;
-    let colors = get(b"Colors", 1).max(1) as u64;
-    let bits = get(b"BitsPerComponent", 8).max(8) as u64;
-    columns
-        .checked_mul(colors)
-        .and_then(|n| n.checked_mul(bits))
-        .map(|n| n / 8)
-        .filter(|&row| row <= MAX_PREDICTOR_ROW)
-        .map(|row| row as usize)
-}
-
 /// Inflate a stream, refusing output beyond `limit` bytes.
-pub(crate) fn inflate(stream: &lopdf::Stream, limit: usize) -> lopdf::Result<Vec<u8>> {
-    if !predictor_rows_bounded(&stream.dict) {
-        return Err(lopdf::Error::Unimplemented("PNG predictor rows too large"));
-    }
-    crate::predict::decode(stream, limit)
-}
-
-/// A page's content streams, concatenated, inflated with MAX_CONTENT
-/// applied to each stream and to the total (a Contents array may name the
-/// same stream any number of times). None if anything cannot be read.
-pub(crate) fn page_content_bounded(doc: &Document, page_id: ObjectId) -> Option<Vec<u8>> {
-    let page = doc.get_dictionary(page_id).ok()?;
-    let mut data = Vec::new();
-    let Ok(contents) = page.get(b"Contents") else {
-        return Some(data);
-    };
-    let streams: Vec<&Object> = match resolve(doc, contents).ok()? {
-        Object::Array(a) => a.iter().collect(),
-        one => vec![one],
-    };
-    for s in streams {
-        let Object::Stream(s) = resolve(doc, s).ok()? else {
-            return None;
-        };
-        data.extend(inflate(s, MAX_CONTENT).ok()?);
-        data.push(b'\n');
-        if data.len() > MAX_CONTENT {
-            return None;
-        }
-    }
-    Some(data)
+pub(crate) fn inflate(stream: &Stream, limit: usize) -> Result<Vec<u8>, filters::Error> {
+    filters::decode(stream, limit)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Dictionary;
 
     #[test]
     fn form_inflation_is_charged_to_the_walk() {
         // Whitespace costs nothing to parse, so a form of 32 MiB of spaces
         // reused over and over was bounded only by the invocation count.
-        let mut form = lopdf::Stream::new(Dictionary::new(), vec![b' '; MAX_CONTENT]);
-        form.compress().unwrap();
+        let mut form = Stream::new(Dictionary::new(), vec![b' '; MAX_CONTENT]);
+        crate::filters::compress(&mut form);
         let mut walk = Walk::new(u32::MAX);
         let mut n = 0;
         while let Some((_c, opened)) = walk.parse_stream(&form) {
             walk.close(opened);
             n += 1;
-            assert!(n <= MAX_WALK_BYTES / MAX_CONTENT);
+            assert!(n < MAX_WALK_BYTES / MAX_CONTENT);
         }
-        assert_eq!(n, MAX_WALK_BYTES / MAX_CONTENT);
+        // Looking at a stream costs a little too.
+        assert_eq!(n, MAX_WALK_BYTES / MAX_CONTENT - 1);
     }
 
-    use lopdf::Dictionary;
+    #[test]
+    fn page_contents_and_what_filters_give_are_charged() {
+        // 32 MiB that come to nothing in the end, named over and over.
+        let mut bytes = miniz_oxide::deflate::compress_to_vec_zlib(b"", 6);
+        bytes.resize(MAX_CONTENT, 0);
+        let bytes = miniz_oxide::deflate::compress_to_vec_zlib(&bytes, 6);
+        let mut stream = Stream::new(Dictionary::new(), bytes);
+        let twice = vec!["FlateDecode".into(), "FlateDecode".into()];
+        stream.dict.set("Filter", Object::Array(twice));
+        let mut doc = Document::with_version("1.7");
+        let page = |doc: &mut Document, stream: Stream, times| {
+            let id = doc.add_object(Object::Stream(stream));
+            let mut page = Dictionary::new();
+            page.set("Contents", vec![Object::Reference(id); times]);
+            doc.add_object(Object::from(page))
+        };
+        let few = page(&mut doc, stream.clone(), 3);
+        let many = page(&mut doc, stream, 40);
+        assert_eq!(Walk::new(0).page_content(&doc, few).unwrap(), b"\n\n\n");
+        assert!(Walk::new(0).page_content(&doc, many).is_none());
+        // Pages that share it have one budget.
+        let mut walk = Walk::new(0);
+        let read = (0..40).take_while(|_| walk.page_content(&doc, few).is_some());
+        assert_eq!(read.count(), 10);
+        // Nor are streams of nothing free.
+        let nothing = Stream::new(Dictionary::new(), Vec::new());
+        let empty = page(&mut doc, nothing, MAX_WALK_BYTES / STREAM_COST + 1);
+        assert!(Walk::new(0).page_content(&doc, empty).is_none());
+    }
 
     #[test]
     fn content_walks_are_bounded_by_parse_cost() {
         // A 2 MB form of 1M "q" operations parses to ~650 MB: over the live
-        // bound on its own, so the walk stops before lopdf parses it.
+        // bound on its own, so the walk stops before it is parsed.
         let q = b"q\n".repeat(1_000_000);
         assert!(parse_cost(&q) > MAX_LIVE_COST);
         assert!(Walk::new(1).parse(&q).is_none());
@@ -272,7 +276,7 @@ mod tests {
         // succeeds: the total bound stops a walk over such content too.
         let mut bad = b"q\n".repeat(500_000);
         bad.extend_from_slice(b")");
-        assert!(Content::decode_strict(&bad).is_err());
+        assert!(content::parse(&bad).is_none());
         // Each failure costs a little over 500k, so after all but one of
         // the parses the total allows, a good one of 500k no longer fits.
         let good = b"q\n".repeat(500_000);
@@ -286,8 +290,8 @@ mod tests {
 
     #[test]
     fn inflation_is_bounded() {
-        let mut st = lopdf::Stream::new(Dictionary::new(), vec![0u8; 1 << 20]);
-        st.compress().unwrap();
+        let mut st = Stream::new(Dictionary::new(), vec![0u8; 1 << 20]);
+        crate::filters::compress(&mut st);
         assert!(inflate(&st, 1 << 20).is_ok());
         assert!(inflate(&st, 1000).is_err());
     }

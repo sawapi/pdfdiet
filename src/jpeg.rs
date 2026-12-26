@@ -1,8 +1,8 @@
 //! JPEG paths: CMYK re-encoding, lossless optimization, metadata stripping,
 //! and the encoder settings for re-encoded images.
 
+use crate::model::{Dictionary, Document, Object, Stream};
 use image::DynamicImage;
-use lopdf::{Dictionary, Document, Object};
 
 use crate::decode::{
     MAX_PIXELS, decode_is_default, decode_parms_understood, expand_indices, indexed_palette,
@@ -125,8 +125,8 @@ pub(crate) fn recompress_cmyk_jpeg(
                 match filters.as_slice() {
                     ["DCTDecode"] => CmykSource::Jpeg(stream.content.clone()),
                     ["FlateDecode", "DCTDecode"] => match inflate_dct_wrapper(stream) {
-                        Ok(d) => CmykSource::Jpeg(d),
-                        Err(_) => return CmykOutcome::NotApplicable,
+                        Some(d) => CmykSource::Jpeg(d),
+                        None => return CmykOutcome::NotApplicable,
                     },
                     [] => CmykSource::Raw(stream.content.clone()),
                     ["FlateDecode"] => match inflate(stream, w * h * 4 + h) {
@@ -199,8 +199,9 @@ pub(crate) fn recompress_cmyk_jpeg(
     // Palette images are mostly flat-color art: once resampled, lossless
     // Flate can beat JPEG, and then it wins (as for gray/RGB palettes).
     if indexed_base.is_some() && resized {
-        let mut flate = lopdf::Stream::new(Dictionary::new(), pixels);
-        if flate.compress().is_ok() && flate.content.len() < jpeg.len() {
+        let mut flate = Stream::new(Dictionary::new(), pixels);
+        crate::filters::compress(&mut flate);
+        if flate.content.len() < jpeg.len() {
             filter = flate
                 .dict
                 .get(b"Filter")
@@ -275,11 +276,7 @@ pub(crate) fn try_lossless_jpeg_optimize(
                 if stream.dict.get(b"DecodeParms").is_ok() {
                     return None;
                 }
-                (
-                    inflate_dct_wrapper(stream).ok()?,
-                    stream.content.len(),
-                    true,
-                )
+                (inflate_dct_wrapper(stream)?, stream.content.len(), true)
             }
             _ => return None,
         }
@@ -347,7 +344,7 @@ pub(crate) fn strip_jpeg_metadata(doc: &mut Document) -> (usize, i64) {
             _ => continue,
         };
         let jpeg = if wrapped {
-            let Ok(d) = inflate_dct_wrapper(stream) else {
+            let Some(d) = inflate_dct_wrapper(stream) else {
                 continue;
             };
             d
@@ -363,11 +360,9 @@ pub(crate) fn strip_jpeg_metadata(doc: &mut Document) -> (usize, i64) {
         // A Flate wrapper stays if it still pays (small JPEGs' tables
         // deflate well); otherwise the bare JPEG is stored.
         let rewrapped = if wrapped {
-            let mut s = lopdf::Stream::new(Dictionary::new(), clean.clone());
-            s.compress()
-                .ok()
-                .map(|_| s.content)
-                .filter(|c| c.len() < clean.len())
+            let mut s = Stream::new(Dictionary::new(), clean.clone());
+            crate::filters::compress(&mut s);
+            Some(s.content).filter(|c| c.len() < clean.len())
         } else {
             None
         };
@@ -426,11 +421,71 @@ pub(crate) fn classify_chroma(rgb: &image::RgbImage) -> ChromaClass {
     }
     // Calibrated on scan (0.00% / 0.00), smooth photo (0.63), sharp graphics (5.50).
     if colored * 2000 < total {
-        ChromaClass::Gray
+        match color_seen(rgb) {
+            Seen::Nothing => ChromaClass::Gray,
+            Seen::Tint => ChromaClass::SmoothColor,
+            Seen::Mark => ChromaClass::SharpColor,
+        }
     } else if edge_acc as f64 / edge_n.max(1) as f64 > 2.0 {
         ChromaClass::SharpColor
     } else {
         ChromaClass::SmoothColor
+    }
+}
+
+/// The color in an image with almost no colored pixels.
+enum Seen {
+    Nothing,
+    /// All of it has a tint, such as yellowed paper.
+    Tint,
+    /// Something small is colored: a seal on a contract, a line in red ink.
+    Mark,
+}
+
+/// Look for color in averages. The noise of a scan or a JPEG goes in all
+/// directions and disappears in them, a mark or a tint does not. In gray
+/// images the average of a block is off by 6 at most, in one with a thin line
+/// of a pen or a seal by 60 and more.
+fn color_seen(rgb: &image::RgbImage) -> Seen {
+    const SIDE: u32 = 8;
+    const MARK: f64 = 12.0;
+    // The eye tells smaller differences apart on a large area.
+    const TINT: f64 = 8.0;
+    let spread = |red: i64, blue: i64, count: i64| {
+        // Against green.
+        (red.max(blue).max(0) - red.min(blue).min(0)) as f64 / count as f64
+    };
+    let (w, h) = rgb.dimensions();
+    let (mut red, mut blue) = (0i64, 0i64);
+    for top in (0..h).step_by(SIDE as usize) {
+        for left in (0..w).step_by(SIDE as usize) {
+            // The last ones overlap others, so that none is small.
+            let (x, y) = (
+                left.min(w.saturating_sub(SIDE)),
+                top.min(h.saturating_sub(SIDE)),
+            );
+            let (mut block_red, mut block_blue, mut count) = (0i64, 0i64, 0i64);
+            for y in y..(y + SIDE).min(h) {
+                for x in x..(x + SIDE).min(w) {
+                    let [r, g, b] = rgb.get_pixel(x, y).0.map(i64::from);
+                    block_red += r - g;
+                    block_blue += b - g;
+                    count += 1;
+                }
+            }
+            if spread(block_red, block_blue, count) > MARK {
+                return Seen::Mark;
+            }
+            red += block_red;
+            blue += block_blue;
+        }
+    }
+    let count = i64::from(w.max(SIDE).div_ceil(SIDE)) * i64::from(h.max(SIDE).div_ceil(SIDE));
+    let size = i64::from(w.min(SIDE)) * i64::from(h.min(SIDE));
+    if spread(red, blue, count * size) > TINT {
+        Seen::Tint
+    } else {
+        Seen::Nothing
     }
 }
 
@@ -531,6 +586,56 @@ mod tests {
     use crate::decode::tests::doc_with_image;
 
     #[test]
+    fn small_marks_and_tints_are_color() {
+        // A scan: paper with noise of all colors, and lines of black text.
+        let page =
+            |w: u32, h: u32, paper: [i32; 3], grain: i32, mark: &dyn Fn(u32, u32) -> bool| {
+                let mut state = 1u32;
+                let mut noise = || {
+                    state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    (state >> 16) as i32 % (2 * grain + 1) - grain
+                };
+                let image = image::RgbImage::from_fn(w, h, |x, y| {
+                    let base = if mark(x, y) {
+                        [200, 40, 40]
+                    } else if y % 20 < 8 && x % 6 < 3 {
+                        [30; 3]
+                    } else {
+                        paper
+                    };
+                    image::Rgb(base.map(|value| (value + noise()).clamp(0, 255) as u8))
+                });
+                match classify_chroma(&image) {
+                    ChromaClass::Gray => "gray",
+                    ChromaClass::SmoothColor => "smooth",
+                    ChromaClass::SharpColor => "sharp",
+                }
+            };
+        let nothing = |_, _| false;
+        let paper = [244; 3];
+        assert_eq!(page(1003, 805, paper, 4, &nothing), "gray");
+        assert_eq!(page(3, 2, paper, 4, &nothing), "gray");
+        // A ring, two pixels wide, and a short line in the last pixels.
+        let ring = |x: u32, y: u32| {
+            let from = f64::from(x).hypot(f64::from(y) - 400.0);
+            (24.0..26.0).contains(&from)
+        };
+        assert_eq!(page(1003, 805, paper, 4, &ring), "sharp");
+        let line = |x: u32, y: u32| x > 995 && y == 804;
+        assert_eq!(page(1003, 805, paper, 4, &line), "sharp");
+        // Next to nothing at the edges, where only one line is left for a block.
+        for (w, h) in [(1001, 8), (8, 1001)] {
+            let image = image::RgbImage::from_fn(w, h, |x, y| {
+                image::Rgb([if x.max(y) == 1000 { 214 } else { 200 }, 200, 200])
+            });
+            assert!(matches!(color_seen(&image), Seen::Nothing));
+        }
+        // Paper that is not white, by much and by next to nothing.
+        assert_eq!(page(1003, 805, [251, 246, 240], 0, &nothing), "smooth");
+        assert_eq!(page(1003, 805, [246, 244, 241], 1, &nothing), "gray");
+    }
+
+    #[test]
     fn non_baseline_huffman_symbols_are_rejected() {
         // A sharp black/white pattern at quality 100 (quant value 1).
         let px: Vec<u8> = (0..64 * 64)
@@ -573,15 +678,15 @@ mod tests {
             .dict
             .clone();
         wd.remove(b"Filter");
-        let mut ws = lopdf::Stream::new(wd.clone(), tagged.clone());
-        ws.compress().unwrap();
+        let mut ws = Stream::new(wd.clone(), tagged.clone());
+        crate::filters::compress(&mut ws);
         assert!(ws.content.len() < tagged.len(), "deflated");
         ws.dict.set(
             "Filter",
             Object::Array(vec!["FlateDecode".into(), "DCTDecode".into()]),
         );
         let wrapped = doc.add_object(ws);
-        let untouched = doc.add_object(lopdf::Stream::new(
+        let untouched = doc.add_object(Stream::new(
             {
                 let mut d = wd.clone();
                 d.set("Filter", "DCTDecode");
@@ -590,7 +695,7 @@ mod tests {
             clean.clone(),
         ));
 
-        let inflate_unless_bare = |s: &lopdf::Stream| match s.dict.get(b"Filter").unwrap() {
+        let inflate_unless_bare = |s: &Stream| match s.dict.get(b"Filter").unwrap() {
             Object::Name(_) => s.content.clone(),
             _ => inflate_dct_wrapper(s).unwrap(),
         };

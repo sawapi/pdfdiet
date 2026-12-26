@@ -1,10 +1,9 @@
 use std::sync::Arc;
 
-use lopdf::Document;
-
 use crate::load::crypt::tests::{Scheme, page_with_a_palette};
 use crate::load::objects::tests::Pdf;
 use crate::load::{LoadError, Loaded, load, load_with};
+use crate::model::Document;
 use crate::{Error, Refusal, compress_bytes, inspect_bytes};
 
 /// The objects of a document of one page with the content `old`.
@@ -84,8 +83,9 @@ fn root(doc: &Document) -> u32 {
 }
 
 fn content(doc: &Document) -> Vec<u8> {
-    let page = doc.page_iter().next().unwrap();
-    doc.get_page_content(page)
+    let page = doc.pages().ids[0];
+    let mut walk = crate::limits::Walk::new(0);
+    walk.page_content(doc, page).unwrap()
 }
 
 #[track_caller]
@@ -95,10 +95,7 @@ fn same(pdf: Vec<u8>) {
     let doc = rebuilt(&lost(pdf));
     assert_eq!(doc.objects, listed.doc.objects);
     assert_eq!(root(&doc), root(&listed.doc));
-    assert_eq!(
-        doc.encryption_state.is_some(),
-        listed.doc.encryption_state.is_some()
-    );
+    assert_eq!(doc.decrypted, listed.doc.decrypted);
 }
 
 #[test]
@@ -444,6 +441,7 @@ fn rebuilt_documents_are_refused_like_others() {
 #[test]
 fn rebuilding_is_logged() {
     let pdf = first(&[]).replace("/Contents", "/MediaBox [0 0 9 9] /Contents");
+    let pdf = pdf.replace("\nold\n", "\nq Q\n");
     let (out, stats) = compress_bytes(pdf.as_bytes(), &Default::default()).unwrap();
     assert_eq!(
         stats.log,
@@ -473,4 +471,21 @@ fn looking_for_objects_is_bounded() {
         assert_eq!(read(pdf).is_some(), repeated == "%\n", "{repeated}");
     }
     assert!(start.elapsed().as_secs() < 20);
+}
+
+#[test]
+fn a_document_with_one_wrong_offset_is_rebuilt() {
+    let mut pdf = page();
+    pdf.entries.insert(4, (1, 11, 0));
+    let pdf = pdf.finish();
+    // The page is there without its content.
+    assert!(!load_with(&pdf, false).unwrap().rebuilt);
+    assert_eq!(content(&rebuilt(&pdf)).trim_ascii(), b"old");
+    // Where that may bring back what was replaced, it is refused.
+    let mut pdf = page();
+    pdf.object(4, NEW.1.as_bytes());
+    pdf.entries.insert(4, (1, 11, 0));
+    let pdf = pdf.finish();
+    assert_eq!(load(&pdf).unwrap().missing, Some((4, 0)));
+    assert!(compress_bytes(&pdf, &Default::default()).is_err());
 }

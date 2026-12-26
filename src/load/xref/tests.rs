@@ -1,6 +1,7 @@
 use super::*;
 use crate::limits::MAX_INFLATE;
 use crate::load::parse::Budget;
+use crate::model::{Document, Stream};
 
 const PLENTY: Budget = Budget {
     values: u64::MAX,
@@ -16,29 +17,26 @@ fn ours(pdf: &[u8]) -> Result<Sections, String> {
 
 fn theirs(pdf: &[u8]) -> Result<lopdf::Document, String> {
     let options = lopdf::LoadOptions::with_max_decompressed_size(MAX_INFLATE);
-    lopdf::Document::load_mem_with_options(pdf, options).map_err(|e| e.to_string())
+    lopdf::Document::load_mem_with_options(pdf, options).map_err(crate::model::tests::reworded)
 }
 
 /// Where the two readings differ, if they do.
 fn difference(pdf: &[u8]) -> Option<String> {
     match (ours(pdf), theirs(pdf)) {
         (Ok(ours), Ok(doc)) => {
-            let default_mark = lopdf::Document::new().binary_mark;
+            let (xref_start, max_id) = (doc.xref_start, doc.max_id);
+            let doc = Document::from(doc);
+            let default_mark = Document::new().binary_mark;
             let checks = [
                 ("version", ours.version == doc.version),
                 (
                     "binary mark",
                     ours.binary_mark.unwrap_or(default_mark) == doc.binary_mark,
                 ),
-                ("xref start", ours.xref_start == doc.xref_start),
+                ("xref start", ours.xref_start == xref_start),
                 ("trailer", ours.trailer == doc.trailer),
-                (
-                    "entries",
-                    format!("{:?}", ours.xref.entries)
-                        == format!("{:?}", doc.reference_table.entries),
-                ),
-                ("size", ours.xref.size == doc.reference_table.size),
-                ("max id", ours.xref.size.wrapping_sub(1) == doc.max_id),
+                ("entries", ours.xref.entries == doc.reference_table.entries),
+                ("max id", ours.xref.max_id() == max_id),
             ];
             let wrong: Vec<_> = checks
                 .iter()
@@ -99,8 +97,8 @@ fn xref_stream_object(
     }
     let mut filter = "";
     if deflate {
-        let mut stream = lopdf::Stream::new(Dictionary::new(), data.clone());
-        stream.compress().unwrap();
+        let mut stream = Stream::new(Dictionary::new(), data.clone());
+        crate::filters::compress(&mut stream);
         if stream.dict.has(b"Filter") {
             data = stream.content;
             filter = " /Filter /FlateDecode";
@@ -658,8 +656,8 @@ fn rows_are_bounded() {
 #[test]
 fn inflated_bytes_are_bounded_per_document() {
     // A chain of streams that each inflate to 40 MB of free rows.
-    let mut stream = lopdf::Stream::new(Dictionary::new(), vec![0; 40 << 20]);
-    stream.compress().unwrap();
+    let mut stream = Stream::new(Dictionary::new(), vec![0; 40 << 20]);
+    crate::filters::compress(&mut stream);
     let mut pdf = b"%PDF-1.7\n".to_vec();
     let mut prev = None;
     for id in 1..=8 {
@@ -736,8 +734,8 @@ fn empty_stream(dict: &str, data: &[u8]) -> Vec<u8> {
 }
 
 fn deflate(data: &[u8]) -> Vec<u8> {
-    let mut stream = lopdf::Stream::new(Dictionary::new(), data.to_vec());
-    stream.compress().unwrap();
+    let mut stream = Stream::new(Dictionary::new(), data.to_vec());
+    crate::filters::compress(&mut stream);
     assert!(stream.dict.has(b"Filter"));
     stream.content
 }
@@ -845,4 +843,91 @@ fn every_layer_of_a_filter_chain_is_charged() {
         ours(&pdf).unwrap_err(),
         "too much work reading cross-reference stream bytes"
     );
+}
+
+/// Whether object 3 is listed by `pdf`, read with or without repairs.
+fn lists_three(pdf: &[u8], lenient: bool) -> bool {
+    let mut parser = Parser::new(pdf, PLENTY);
+    parser.lenient = lenient;
+    read(pdf, &mut parser).unwrap().xref.get(3).is_some()
+}
+
+/// A document of one table for each of `revisions`, with these rows.
+fn tables(revisions: &[&str]) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut prev = String::new();
+    let mut xref = 0;
+    for rows in revisions {
+        xref = pdf.len();
+        pdf.extend(format!("xref\n{rows}trailer\n<< /Size 9{prev} >>\n").bytes());
+        prev = format!(" /Prev {xref}");
+    }
+    tail(&mut pdf, xref);
+    pdf
+}
+
+#[test]
+fn deleted_objects_stay_deleted() {
+    let used = "3 1\n0000000009 00000 n \n";
+    let freed = "3 1\n0000000000 00001 f \n";
+    let other = "4 1\n0000000009 00000 n \n";
+    let zero = "0 1\n0000000000 65535 f \n";
+    let both = &[zero, freed].concat();
+    for (revisions, listed) in [
+        (&[used][..], true),
+        (&[used, freed], false),
+        (&[used, both], false),
+        (&[used, freed, other], false),
+        (&[used, other, freed], false),
+        // In use again.
+        (&[used, freed, used], true),
+        (&[freed, used], true),
+    ] {
+        assert_eq!(
+            lists_three(&tables(revisions), true),
+            listed,
+            "{revisions:?}"
+        );
+        assert!(lists_three(&tables(revisions), false));
+    }
+    // A table that counts from the wrong number has object 0 first.
+    let shifted = "3 1\n0000000000 65535 f \n";
+    assert!(lists_three(&tables(&[used, shifted]), true));
+    let later = &[zero, shifted].concat();
+    assert!(!lists_three(&tables(&[used, later]), true));
+}
+
+#[test]
+fn deleted_objects_in_streams_stay_deleted() {
+    for (kind, listed) in [(0, false), (1, true)] {
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let first = pdf.len();
+        let row = |kind| [(kind, 9, 0)];
+        let dict = " /Size 9 /Index [3 1]";
+        pdf.extend(xref_stream_object(7, dict, [1, 4, 2], &row(1), false));
+        let xref = pdf.len();
+        let dict = format!("{dict} /Prev {first}");
+        pdf.extend(xref_stream_object(8, &dict, [1, 4, 2], &row(kind), false));
+        tail(&mut pdf, xref);
+        assert_eq!(lists_three(&pdf, true), listed);
+        assert!(lists_three(&pdf, false));
+    }
+}
+
+#[test]
+fn hidden_objects_are_listed_as_deleted_but_are_not() {
+    let used: (&[(u32, u32)], &[(u32, u32)]) = (&[(3, 9)], &[]);
+    let hidden: (&[(u32, u32)], &[(u32, u32)]) = (&[], &[(3, 20)]);
+    for revisions in [&[hidden][..], &[used, hidden], &[hidden, hidden]] {
+        let pdf = hybrid_of(revisions, None);
+        let mut parser = Parser::new(&pdf, PLENTY);
+        parser.lenient = true;
+        let xref = read(&pdf, &mut parser).unwrap().xref;
+        let is_hidden = matches!(
+            xref.get(3),
+            Some(XrefEntry::Compressed { container: 20, .. })
+        );
+        assert!(is_hidden, "{revisions:?}");
+        assert!(!xref.freed.contains(&3));
+    }
 }

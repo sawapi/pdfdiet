@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
-use lopdf::{Document, Object, ObjectId};
+use crate::model::{Document, Object, ObjectId, Stream};
 
 use crate::decode::MAX_PIXELS;
 
@@ -111,14 +111,14 @@ pub(crate) fn batch_bytes() -> usize {
     if workers() <= 1 { 0 } else { MAX_BATCH_BYTES }
 }
 
-/// `Stream::compress` on every stream, several at once, results in order
-/// with whether it succeeded. Each stream is compressed exactly as it
+/// `filters::compress` on every stream, several at once, results in order.
+/// Each stream is compressed exactly as it
 /// would be alone, so the bytes do not depend on how many run together.
 /// The bytes being compressed at once are bounded like pixels are in
 /// `map_bounded` (a stream larger than that runs alone).
-pub(crate) fn compress_streams(streams: Vec<lopdf::Stream>) -> Vec<(lopdf::Stream, bool)> {
+pub(crate) fn compress_streams(streams: Vec<Stream>) -> Vec<Stream> {
     let weights: Vec<u64> = streams.iter().map(|s| s.content.len() as u64).collect();
-    let slots: Vec<Mutex<Option<lopdf::Stream>>> =
+    let slots: Vec<Mutex<Option<Stream>>> =
         streams.into_iter().map(|s| Mutex::new(Some(s))).collect();
     let items: Vec<usize> = (0..slots.len()).collect();
     map_bounded(
@@ -130,8 +130,8 @@ pub(crate) fn compress_streams(streams: Vec<lopdf::Stream>) -> Vec<(lopdf::Strea
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take()
                 .expect("each stream is taken once");
-            let ok = s.compress().is_ok();
-            (s, ok)
+            crate::filters::compress(&mut s);
+            s
         },
     )
 }
@@ -300,18 +300,18 @@ mod tests {
         let mut doc = Document::with_version("1.7");
         let target = doc.add_object(Object::Integer(0));
         let wide = doc.add_object(Object::Array(vec![Object::Reference(target); 100_000]));
-        let image = doc.add_object(lopdf::dictionary! { "Foo" => wide });
+        let image = doc.add_object(crate::model::dictionary! { "Foo" => wide });
         assert!(matches!(
             reachable(&doc, image, REACH_LIMIT),
             Reads::Everything
         ));
         let plain = doc.add_object(Object::Array(vec![Object::Integer(1); 1_000_000]));
-        let image = doc.add_object(lopdf::dictionary! { "Foo" => plain });
+        let image = doc.add_object(crate::model::dictionary! { "Foo" => plain });
         assert!(matches!(
             reachable(&doc, image, REACH_LIMIT),
             Reads::Everything
         ));
-        let small = doc.add_object(lopdf::dictionary! { "Foo" => target });
+        let small = doc.add_object(crate::model::dictionary! { "Foo" => target });
         match reachable(&doc, small, REACH_LIMIT) {
             Reads::Objects(ids) => assert_eq!(ids, HashSet::from([small, target])),
             Reads::Everything => panic!(),

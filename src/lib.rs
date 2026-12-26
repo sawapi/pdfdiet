@@ -37,23 +37,28 @@
 )]
 
 use image::DynamicImage;
-use lopdf::{Dictionary, Document, Object, ObjectId};
+use model::{Dictionary, Document, Object, ObjectId, Stream, XrefEntry};
 
 mod ccitt;
 mod cffsubrs;
 mod cffsubset;
+mod content;
 mod decode;
 mod dedup;
+mod drawn;
+mod filters;
 #[cfg(test)]
 mod fontfuzz;
 mod fontmerge;
 mod fontunion;
+mod glyphnames;
 mod images;
 mod jpeg;
 mod limits;
 mod load;
+mod model;
 mod parallel;
-mod predict;
+mod profile;
 mod recompress;
 mod subset;
 mod type1;
@@ -77,8 +82,7 @@ use recompress::{
 };
 
 // Shared with the font modules, which reach them through the crate root.
-pub(crate) use images::page_resource_dicts;
-pub(crate) use limits::{MAX_INFLATE, MAX_PASS_BYTES, Walk, inflate, page_content_bounded};
+pub(crate) use limits::{MAX_INFLATE, MAX_PASS_BYTES, Walk, inflate};
 
 /// Settings for [`compress_bytes`]. Start from [`Default`] and change what
 /// you need with the setters:
@@ -260,11 +264,6 @@ impl std::fmt::Display for PdfError {
 
 impl std::error::Error for PdfError {}
 
-// Not a From impl: that would put lopdf's error type in the public API.
-fn pdf_error(e: lopdf::Error) -> Error {
-    load_error(load::LoadError::Lopdf(e))
-}
-
 fn load_error(e: load::LoadError) -> Error {
     Error::Pdf(PdfError(e))
 }
@@ -305,6 +304,7 @@ pub fn compress_bytes(
     let load::Loaded {
         mut doc,
         lost,
+        missing,
         repaired,
         rebuilt,
         ..
@@ -313,7 +313,10 @@ pub fn compress_bytes(
     if load::is_closed(&doc) {
         return Err(Refusal::Encrypted.into());
     }
-    check_object_streams(&doc, lost).map_err(pdf_error)?;
+    check_object_streams(&doc, lost).map_err(load_error)?;
+    if let Some(id) = missing {
+        return Err(load_error(load::LoadError::Object(id)));
+    }
     let mut repaired = repairs_to_log(&doc, &repaired);
     if rebuilt {
         let line = "rebuilt the cross-reference table: the one in the file is broken";
@@ -338,7 +341,7 @@ fn repairs_to_log(doc: &Document, repaired: &[ObjectId]) -> Vec<String> {
             .entries
             .values()
             .filter_map(|entry| match entry {
-                lopdf::xref::XrefEntry::Compressed { container, .. } => Some((*container, 0)),
+                XrefEntry::Compressed { container, .. } => Some((*container, 0)),
                 _ => None,
             }),
     );
@@ -355,10 +358,12 @@ fn repairs_to_log(doc: &Document, repaired: &[ObjectId]) -> Vec<String> {
 
 /// List the images embedded in a PDF byte buffer.
 pub fn inspect_bytes(input: &[u8]) -> Result<Vec<ImageInfo>, Error> {
-    let doc = load::load(input).map_err(load_error)?.doc;
+    let mut doc = load::load(input).map_err(load_error)?.doc;
     if load::is_closed(&doc) {
         return Err(Refusal::Encrypted.into());
     }
+    doc.inline_names();
+    filters::normalize(&mut doc);
     Ok(collect_images(&doc))
 }
 
@@ -396,6 +401,8 @@ pub(crate) fn compress_document(
     opts: &CompressOptions,
 ) -> Result<CompressStats, Refusal> {
     check_document(doc, opts)?;
+    doc.inline_names();
+    filters::normalize(doc);
     let images = collect_images(doc);
     let mut stats = CompressStats {
         images_total: images.len(),
@@ -407,7 +414,7 @@ pub(crate) fn compress_document(
         stream_bytes_saved: 0,
         log: Vec::new(),
     };
-    if doc.encryption_state.is_some() {
+    if doc.decrypted {
         stats
             .log
             .push("stripping owner-password protection (explicitly allowed)".into());
@@ -531,12 +538,23 @@ pub(crate) fn compress_document(
 
     // Drop objects orphaned by the merges above, then recompress streams.
     prune_unreachable(doc);
-    doc.compress();
+    compress_streams(doc);
     // Cross-reference streams require PDF 1.5.
     if doc.version.parse::<f32>().unwrap_or(1.5) < 1.5 {
         doc.version = "1.5".into();
     }
     Ok(stats)
+}
+
+/// Compress every stream that has no filter yet, if it may be.
+fn compress_streams(doc: &mut Document) {
+    for object in doc.objects.values_mut() {
+        if let Object::Stream(stream) = object
+            && stream.allows_compression
+        {
+            filters::compress(stream);
+        }
+    }
 }
 
 /// What processing one image produced: its log lines and savings, and the
@@ -557,6 +575,7 @@ fn process_image(
     opts: &CompressOptions,
     matte: Option<&MatteHalf>,
     is_soft_mask: bool,
+    defaults_are_plain: bool,
 ) -> ImageOutcome {
     let mut out = ImageOutcome::default();
     match matte {
@@ -705,6 +724,7 @@ fn process_image(
     let mut mode = "";
     if let DynamicImage::ImageRgb8(ref rgb) = img {
         match classify_chroma(rgb) {
+            ChromaClass::Gray if !grays_are_plain(doc, info.id, defaults_are_plain) => {}
             ChromaClass::Gray => {
                 img = DynamicImage::ImageLuma8(image::imageops::grayscale(&img));
                 mode = " [gray]";
@@ -829,6 +849,15 @@ fn process_image(
     out
 }
 
+/// Whether the gray colors of an RGB image look the same in DeviceGray.
+fn grays_are_plain(doc: &Document, id: ObjectId, defaults_are_plain: bool) -> bool {
+    let Ok(Object::Stream(image)) = doc.get_object(id) else {
+        return false;
+    };
+    let space = image.dict.get(b"ColorSpace");
+    space.is_ok_and(|space| profile::is_plain(doc, space, defaults_are_plain))
+}
+
 /// Run process_image over every image not already written by the /Matte
 /// pass, on several threads, with the same result as one image after
 /// another in `images` order. An image can read other images (its soft
@@ -851,6 +880,7 @@ fn process_images(
         |i| parallel::reachable(doc, images[i].id, parallel::REACH_LIMIT),
         |i| vec![images[i].id],
     );
+    let defaults_are_plain = profile::defaults_are_plain(doc);
     for batch in batches {
         let snapshot: &Document = doc;
         let results = parallel::map_bounded(
@@ -864,6 +894,7 @@ fn process_images(
                     opts,
                     matte_done.get(&info.id),
                     soft_masks.contains(&info.id),
+                    defaults_are_plain,
                 )
             },
         );
@@ -898,7 +929,7 @@ pub(crate) fn work_pixels(doc: &Document, info: &ImageInfo) -> u64 {
 /// (the lossless optimizer allocates from the frame header, which need not
 /// match the dictionary). A JPEG inside another filter is not inspected
 /// and counts as the most an image may have.
-fn stream_pixels(s: &lopdf::Stream) -> u64 {
+fn stream_pixels(s: &Stream) -> u64 {
     let side = |key: &[u8]| dict_int(&s.dict, key).unwrap_or(1).max(1) as u64;
     let declared = side(b"Width").saturating_mul(side(b"Height"));
     let filters = filter_names(&s.dict);
@@ -922,13 +953,13 @@ fn check_document(doc: &Document, opts: &CompressOptions) -> Result<(), Refusal>
     if load::is_closed(doc) {
         return Err(Refusal::Encrypted);
     }
-    if doc.get_pages().is_empty() {
+    if !doc.has_page() {
         return Err(Refusal::Empty);
     }
     // The loader decrypted transparently (empty user password): the only
     // barrier was the owner password, i.e. permission restrictions, and our
     // output would carry none of them.
-    if doc.encryption_state.is_some() && !opts.strip_protection {
+    if doc.decrypted && !opts.strip_protection {
         return Err(Refusal::Protected);
     }
     if !opts.break_signatures && document_is_signed(doc) {
@@ -941,10 +972,10 @@ fn check_document(doc: &Document, opts: &CompressOptions) -> Result<(), Refusal>
 /// error, but says in `lost` where that was. The output would then lose those
 /// objects, and a signature stored there would go unnoticed, so such a
 /// document is not processed.
-fn check_object_streams(doc: &Document, lost_in: Option<u32>) -> Result<(), lopdf::Error> {
+fn check_object_streams(doc: &Document, lost_in: Option<u32>) -> Result<(), load::LoadError> {
     let mut lost = std::collections::BTreeMap::<u32, usize>::new();
     for (&id, entry) in &doc.reference_table.entries {
-        if let lopdf::xref::XrefEntry::Compressed { container, .. } = *entry
+        if let XrefEntry::Compressed { container, .. } = *entry
             && !doc.objects.contains_key(&(id, 0))
         {
             *lost.entry(container).or_default() += 1;
@@ -953,20 +984,18 @@ fn check_object_streams(doc: &Document, lost_in: Option<u32>) -> Result<(), lopd
     match lost.iter().next() {
         None => match lost_in {
             None => Ok(()),
-            Some(container) => Err(lopdf::Error::InvalidObjectStream(format!(
+            Some(container) => Err(load::LoadError::ObjectStream(format!(
                 "object stream {container} could not be read in full"
             ))),
         },
-        Some((container, count)) => Err(lopdf::Error::InvalidObjectStream(format!(
+        Some((container, count)) => Err(load::LoadError::ObjectStream(format!(
             "object stream {container} could not be read ({count} objects in it, {} in all, would be lost)",
             lost.values().sum::<usize>(),
         ))),
     }
 }
 
-/// Remove every object the trailer does not reach, as lopdf's
-/// `prune_objects` does, with sets instead of its list searches, which took
-/// a minute on half a million objects.
+/// Remove every object the trailer does not reach.
 fn prune_unreachable(doc: &mut Document) {
     let reached = reachable(doc);
     doc.objects.retain(|id, _| reached.contains(id));
@@ -1038,41 +1067,69 @@ fn document_is_signed(doc: &Document) -> bool {
     })
 }
 
-/// Remove application-private and regenerable baggage that the spec allows
-/// readers to ignore: PieceInfo (see below), page thumbnails (/Thumb —
-/// viewers regenerate these), and alternate image versions (/Alternates).
+/// Remove what viewers make themselves or do not need: page thumbnails
+/// (/Thumb), and other versions of an image (/Alternates) unless one is for
+/// printing. Any other dictionary may use these keys for something else: they
+/// may be the names of resources.
 fn strip_regenerable(doc: &mut Document) -> usize {
     let mut stripped = 0;
-    for obj in doc.objects.values_mut() {
-        let dict = match obj {
-            Object::Dictionary(d) => d,
-            Object::Stream(s) => &mut s.dict,
-            _ => continue,
-        };
-        for key in [b"Thumb".as_slice(), b"Alternates".as_slice()] {
-            if dict.remove(key).is_some() {
-                stripped += 1;
+    for id in doc.pages().ids {
+        if let Some(Object::Dictionary(page)) = doc.objects.get_mut(&id) {
+            stripped += usize::from(page.remove(b"Thumb").is_some());
+        }
+    }
+    let is_for_printing = |version: &Object| match resolve_dict(doc, version) {
+        Ok(version) => {
+            let default = version.get(b"DefaultForPrinting");
+            let default = default.and_then(|default| resolve(doc, default));
+            matches!(default, Ok(Object::Boolean(true)))
+        }
+        Err(_) => false,
+    };
+    let has_spare = |object: &Object| match object {
+        Object::Stream(image) if image.dict.has_subtype(b"Image") => {
+            match image.dict.get(b"Alternates").and_then(|o| resolve(doc, o)) {
+                Ok(Object::Array(all)) => !all.iter().any(is_for_printing),
+                Ok(_) => true,
+                Err(_) => false,
             }
+        }
+        _ => false,
+    };
+    let images = doc.objects.iter().filter(|(_, object)| has_spare(object));
+    let images: Vec<ObjectId> = images.map(|(&id, _)| id).collect();
+    for id in images {
+        if let Some(Object::Stream(image)) = doc.objects.get_mut(&id) {
+            stripped += usize::from(image.dict.remove(b"Alternates").is_some());
         }
     }
     stripped
 }
 
-/// Remove PieceInfo entries: application-private editing data (a
-/// drawing application may embed the full editable source of a figure) that the spec
-/// says readers must ignore. The referenced payload streams become orphans
-/// and are collected by the prune pass.
+/// Remove PieceInfo entries: application-private editing data (a drawing
+/// application may embed the full editable source of a figure) that the spec
+/// says readers must ignore. They belong to pages, forms, images and the
+/// catalog; elsewhere it may be the name of a resource. The referenced payload
+/// streams become orphans and are collected by the prune pass.
 fn strip_piece_info(doc: &mut Document) -> usize {
+    let mut holders = doc.pages().ids;
+    if let Ok(Object::Reference(root)) = doc.trailer.get(b"Root") {
+        holders.push(*root);
+    }
+    let is_drawn = |object: &Object| {
+        matches!(object, Object::Stream(s)
+            if s.dict.has_subtype(b"Form") || s.dict.has_subtype(b"Image"))
+    };
+    let drawn = doc.objects.iter().filter(|(_, object)| is_drawn(object));
+    holders.extend(drawn.map(|(&id, _)| id));
     let mut stripped = 0;
-    for obj in doc.objects.values_mut() {
-        let dict = match obj {
-            Object::Dictionary(d) => d,
-            Object::Stream(s) => &mut s.dict,
+    for id in holders {
+        let dict = match doc.objects.get_mut(&id) {
+            Some(Object::Dictionary(dict)) => dict,
+            Some(Object::Stream(stream)) => &mut stream.dict,
             _ => continue,
         };
-        if dict.remove(b"PieceInfo").is_some() {
-            stripped += 1;
-        }
+        stripped += usize::from(dict.remove(b"PieceInfo").is_some());
     }
     stripped
 }
@@ -1082,12 +1139,14 @@ pub(crate) fn filter_names(dict: &Dictionary) -> Vec<String> {
         Ok(Object::Name(n)) => vec![String::from_utf8_lossy(n).into_owned()],
         Ok(Object::Array(a)) => a
             .iter()
-            .filter_map(|o| match o {
-                Object::Name(n) => Some(String::from_utf8_lossy(n).into_owned()),
-                _ => None,
+            .map(|o| match o {
+                Object::Name(n) => String::from_utf8_lossy(n).into_owned(),
+                _ => "?".into(),
             })
             .collect(),
-        _ => vec![],
+        Err(_) | Ok(Object::Null) => vec![],
+        // No name of a filter that anything is known about.
+        Ok(_) => vec!["?".into()],
     }
 }
 
@@ -1106,7 +1165,7 @@ fn as_f64(obj: &Object) -> Option<f64> {
     }
 }
 
-pub(crate) fn resolve<'a>(doc: &'a Document, obj: &'a Object) -> lopdf::Result<&'a Object> {
+pub(crate) fn resolve<'a>(doc: &'a Document, obj: &'a Object) -> crate::model::Result<&'a Object> {
     match obj {
         Object::Reference(id) => doc.get_object(*id),
         other => Ok(other),
@@ -1116,21 +1175,18 @@ pub(crate) fn resolve<'a>(doc: &'a Document, obj: &'a Object) -> lopdf::Result<&
 pub(crate) fn resolve_dict<'a>(
     doc: &'a Document,
     obj: &'a Object,
-) -> lopdf::Result<&'a Dictionary> {
+) -> crate::model::Result<&'a Dictionary> {
     match resolve(doc, obj)? {
         Object::Dictionary(d) => Ok(d),
         Object::Stream(s) => Ok(&s.dict),
-        _ => Err(lopdf::Error::ObjectType {
-            expected: "Dictionary",
-            found: "other",
-        }),
+        _ => Err(model::Absent),
     }
 }
 
 #[cfg(test)]
 mod signature_tests {
     use super::*;
-    use lopdf::dictionary;
+    use crate::model::dictionary;
 
     fn doc_with_catalog(build: impl FnOnce(&mut Document, &mut Dictionary)) -> Document {
         let mut doc = Document::with_version("1.7");
@@ -1181,7 +1237,7 @@ mod signature_tests {
         // could not produce it.
         doc.reference_table.entries.insert(
             50,
-            lopdf::xref::XrefEntry::Compressed {
+            XrefEntry::Compressed {
                 container: 40,
                 index: 0,
             },
@@ -1232,7 +1288,7 @@ mod signature_tests {
         let mut doc = Document::with_version("1.7");
         let rgb: Vec<u8> = (0..n * n * 3).map(|i| (i % 251) as u8).collect();
         let rgb_copy = rgb.clone();
-        let a = doc.add_object(lopdf::Stream::new(
+        let a = doc.add_object(Stream::new(
             dictionary! {
                 "Type" => "XObject", "Subtype" => "Image", "Width" => n as i64,
                 "Height" => n as i64, "BitsPerComponent" => 8, "ColorSpace" => "DeviceRGB",
@@ -1240,7 +1296,7 @@ mod signature_tests {
             rgb,
         ));
         let indices: Vec<u8> = (0..n * n).map(|i| (i % 2) as u8).collect();
-        let b = doc.add_object(lopdf::Stream::new(
+        let b = doc.add_object(Stream::new(
             dictionary! {
                 "Type" => "XObject", "Subtype" => "Image", "Width" => n as i64,
                 "Height" => n as i64, "BitsPerComponent" => 8,
@@ -1248,7 +1304,7 @@ mod signature_tests {
             },
             indices,
         ));
-        let content = doc.add_object(lopdf::Stream::new(
+        let content = doc.add_object(Stream::new(
             dictionary! {},
             b"q 64 0 0 64 0 0 cm /A Do Q q 64 0 0 64 0 0 cm /B Do Q".to_vec(),
         ));
@@ -1266,8 +1322,7 @@ mod signature_tests {
         );
         let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
         doc.trailer.set("Root", catalog);
-        let mut bytes = Vec::new();
-        doc.save_to(&mut bytes).unwrap();
+        let bytes = write::write(&doc).unwrap();
         let (out, stats) = compress_bytes(&bytes, &CompressOptions::default()).unwrap();
         assert_eq!(
             stats.log[0], "skip obj 1 0: also an Indexed lookup table",
@@ -1279,14 +1334,9 @@ mod signature_tests {
             "{:?}",
             stats.log
         );
-        let out = Document::load_mem(&out).unwrap();
-        let table = out
-            .get_object(a)
-            .unwrap()
-            .as_stream()
-            .unwrap()
-            .get_plain_content()
-            .unwrap();
+        let out = load::load(&out).unwrap().doc;
+        let table = out.get_object(a).unwrap().as_stream().unwrap();
+        let table = filters::decode(table, usize::MAX).unwrap();
         assert_eq!(table, rgb_copy);
     }
 
@@ -1295,7 +1345,7 @@ mod signature_tests {
         // A color space array kept as its own object, in a resource
         // dictionary, whose lookup is reached through a chain of references.
         let mut doc = Document::with_version("1.7");
-        let table = doc.add_object(lopdf::Stream::new(dictionary! {}, vec![0; 6]));
+        let table = doc.add_object(Stream::new(dictionary! {}, vec![0; 6]));
         let hop = doc.add_object(Object::Reference(table));
         let cs = doc.add_object(Object::Array(vec![
             "I".into(),
@@ -1311,15 +1361,131 @@ mod signature_tests {
     }
 
     #[test]
+    fn gray_images_lose_their_colors_only_if_grays_look_the_same() {
+        let samples: Vec<u8> = (0..64 * 64)
+            .flat_map(|i| [(i % 64 * 3 + i / 64) as u8; 3])
+            .collect();
+        let after = |space: Object, defaults: &str| {
+            let image = dictionary! {
+                "Subtype" => "Image", "Width" => 64, "Height" => 64,
+                "BitsPerComponent" => 8, "ColorSpace" => space,
+            };
+            let mut doc = Document::with_version("1.7");
+            let id = doc.add_object(Stream::new(image, samples.clone()));
+            doc.add_object(dictionary! { defaults => "DeviceGray" });
+            let images = collect_images(&doc);
+            let options = CompressOptions::default();
+            process_images(
+                &mut doc,
+                &images,
+                &options,
+                &Default::default(),
+                &Default::default(),
+            );
+            let Ok(Object::Stream(image)) = doc.get_object(id) else {
+                unreachable!();
+            };
+            assert!(image.dict.has(b"Filter"));
+            image.dict.get(b"ColorSpace").unwrap().clone()
+        };
+        let device = || Object::from("DeviceRGB");
+        assert_eq!(after(device(), "Default"), "DeviceGray".into());
+        assert_eq!(after(device(), "DefaultGray"), device());
+        // A profile that is none.
+        assert_eq!(after("CalRGB".into(), "Default"), "CalRGB".into());
+    }
+
+    #[test]
+    fn parameters_of_no_filter_do_not_count_for_a_new_one() {
+        let mut doc = Document::with_version("1.7");
+        let content = b"0 0 m 9 9 l S\n".repeat(50);
+        let params = dictionary! { "Predictor" => 12, "Columns" => 5 };
+        let dict = dictionary! { "DecodeParms" => Object::from(params) };
+        let contents = doc.add_object(Object::Stream(Stream::new(dict, content.clone())));
+        let pages = doc.new_object_id();
+        let page = dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages),
+            "Contents" => Object::Reference(contents),
+        };
+        let kids = vec![Object::Reference(doc.add_object(Object::from(page)))];
+        let tree = dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 1 };
+        doc.objects.insert(pages, tree.into());
+        let catalog = dictionary! { "Type" => "Catalog", "Pages" => Object::Reference(pages) };
+        let catalog = doc.add_object(Object::from(catalog));
+        doc.trailer.set("Root", Object::Reference(catalog));
+        compress_document(&mut doc, &CompressOptions::default()).unwrap();
+        let stream = doc.objects[&contents].as_stream().unwrap();
+        assert!(stream.dict.has(b"Filter") && !stream.dict.has(b"DecodeParms"));
+        assert_eq!(filters::decode(stream, usize::MAX).unwrap(), content);
+    }
+
+    #[test]
+    fn only_what_viewers_do_not_need_is_stripped() {
+        let mut doc = Document::with_version("1.7");
+        let stream = |subtype: &str, key: &str, value: Object| {
+            let mut dict = dictionary! { "Subtype" => subtype };
+            dict.set(key, value);
+            Object::Stream(Stream::new(dict, Vec::new()))
+        };
+        let spare = doc.add_object(stream("Image", "Width", 1.into()));
+        let version = |for_printing: bool| {
+            let version = dictionary! {
+                "Image" => Object::Reference(spare),
+                "DefaultForPrinting" => Object::Boolean(for_printing),
+            };
+            Object::Array(vec![version.into()])
+        };
+        let image = doc.add_object(stream("Image", "Alternates", version(false)));
+        let printed = doc.add_object(stream("Image", "Alternates", version(true)));
+        let form = doc.add_object(stream("Form", "PieceInfo", 1.into()));
+        // Resources with these names.
+        let named = || {
+            dictionary! {
+                "Thumb" => Object::Reference(spare),
+                "Alternates" => Object::Reference(spare),
+                "PieceInfo" => Object::Reference(spare),
+            }
+        };
+        let resources = doc.add_object(Object::from(named()));
+        let pages = doc.new_object_id();
+        let mut page = named();
+        page.set("Type", "Page");
+        page.set("Parent", Object::Reference(pages));
+        let page = doc.add_object(Object::from(page));
+        let kids = vec![Object::Reference(page)];
+        let tree = dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 1 };
+        doc.objects.insert(pages, tree.into());
+        let mut catalog = named();
+        catalog.set("Type", "Catalog");
+        catalog.set("Pages", Object::Reference(pages));
+        let catalog = doc.add_object(Object::from(catalog));
+        doc.trailer.set("Root", Object::Reference(catalog));
+
+        assert_eq!(strip_regenerable(&mut doc), 2);
+        assert_eq!(strip_piece_info(&mut doc), 3);
+        let has = |id: ObjectId, key: &[u8]| match &doc.objects[&id] {
+            Object::Stream(stream) => stream.dict.has(key),
+            other => other.as_dict().unwrap().has(key),
+        };
+        for key in [&b"Thumb"[..], b"Alternates", b"PieceInfo"] {
+            assert!(has(resources, key));
+        }
+        assert!(!has(page, b"Thumb") && !has(page, b"PieceInfo") && !has(catalog, b"PieceInfo"));
+        assert!(!has(image, b"Alternates") && has(printed, b"Alternates"));
+        assert!(!has(form, b"PieceInfo"));
+    }
+
+    #[test]
     fn work_pixels_counts_the_soft_mask() {
         // A 1x1 image with a 10000x10000 soft mask weighs as much as the
         // mask, which bleeding or the /Matte pass decodes.
         let mut doc = Document::with_version("1.7");
-        let mask = doc.add_object(lopdf::Stream::new(
+        let mask = doc.add_object(Stream::new(
             dictionary! { "Subtype" => "Image", "Width" => 10_000, "Height" => 10_000 },
             vec![],
         ));
-        let image = doc.add_object(lopdf::Stream::new(
+        let image = doc.add_object(Stream::new(
             dictionary! { "Subtype" => "Image", "Width" => 1, "Height" => 1, "SMask" => mask },
             vec![],
         ));
@@ -1330,12 +1496,10 @@ mod signature_tests {
         assert_eq!(work_pixels(&doc, &info), 100_000_001);
         // Also when the mask is reached through another reference.
         let hop = doc.add_object(Object::Reference(mask));
-        doc.get_object_mut(image)
-            .unwrap()
-            .as_stream_mut()
-            .unwrap()
-            .dict
-            .set("SMask", hop);
+        let Ok(Object::Stream(image)) = doc.get_object_mut(image) else {
+            unreachable!();
+        };
+        image.dict.set("SMask", hop);
         assert_eq!(work_pixels(&doc, &info), 100_000_001);
     }
 }

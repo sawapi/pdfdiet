@@ -31,8 +31,11 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 # smallpeg. To try unreleased smallpeg work, add a [patch.crates-io] entry
 # locally and do not commit it.
 smallpeg = "0.17"
-# Deflate, as lopdf has it too (through flate2).
 miniz_oxide = "0.8.9"
+
+[dev-dependencies]
+# What pdfdiet used before it had its own loader, writer and object model:
+# the tests compare with it.
 lopdf = { version = "0.44.0", default-features = false, features = ["jiff"] }
 
 [features]

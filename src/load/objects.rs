@@ -27,8 +27,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use lopdf::xref::{Xref, XrefEntry};
-use lopdf::{Dictionary, Object, ObjectId, Stream};
+use crate::model::{Dictionary, Object, ObjectId, Stream, Xref, XrefEntry};
 
 use super::crypt::Decryptor;
 use super::parse::{Budget, ParseError, Parser};
@@ -92,6 +91,9 @@ pub(crate) fn read(
     // Copies that are not where the entry with their number leads wait for
     // the second round.
     let mut strays = Vec::new();
+    // Objects that are where their entries lead but cannot be read. Another
+    // copy would be out of date.
+    let mut unreadable = HashSet::new();
     for round in 0..2 {
         let mut members = Vec::new();
         for offset in std::mem::take(&mut offsets) {
@@ -100,7 +102,12 @@ pub(crate) fn read(
             let (id, mut object) = match found {
                 Ok(found) => found,
                 Err(ParseError::Budget) => return Err(LoadError::Budget("objects")),
-                Err(_) => continue,
+                Err(_) => {
+                    if repair && let Some(id) = reader.header(offset as usize, budget)? {
+                        unreadable.insert(id);
+                    }
+                    continue;
+                }
             };
             let repaired = reader.repaired;
             if read.objects.contains_key(&id) {
@@ -135,7 +142,8 @@ pub(crate) fn read(
                     members.extend(found.objects.into_iter().filter(|(number, _)| {
                         match xref.get(*number) {
                             Some(XrefEntry::Compressed { container, .. }) => *container == id.0,
-                            _ => true,
+                            Some(XrefEntry::Normal { .. }) => !repair,
+                            None => !xref.freed.contains(number),
                         }
                     }));
                 } else if stream.content.is_empty() {
@@ -150,7 +158,7 @@ pub(crate) fn read(
         for (number, object) in members {
             read.objects.entry((number, 0)).or_insert(object);
         }
-        strays.retain(|(id, _)| !read.objects.contains_key(id));
+        strays.retain(|(id, _)| !read.objects.contains_key(id) && !unreadable.contains(id));
         offsets = strays.iter().map(|&(_, offset)| offset).collect();
     }
     for id in unread {
@@ -166,12 +174,12 @@ pub(crate) fn read(
 ///
 /// Encrypted documents were read by other rules, kept here: of several
 /// copies of an object that entries with other numbers lead to the last one
-/// counts, going by the headers alone; an
-/// object with a comment in its header is not read; an object stream is
-/// read only for the numbers that entries place in it, and its members
-/// replace objects read at offsets; a `/Length` that does not resolve leaves
-/// the stream empty (without `repair`); and an encryption dictionary must be an object of its
-/// own at an offset.
+/// counts, going by the headers alone; an object with a comment in its header
+/// is not read (without `repair`); an object stream is read only for the
+/// numbers that entries place in it, and its members replace objects read at
+/// offsets; a `/Length` that does not resolve leaves the stream empty (without
+/// `repair`); and an encryption dictionary must be an object of its own at an
+/// offset.
 ///
 /// One rule is not kept: an object used to end at the first `endobj` after
 /// its header, which cut off a stream with those bytes in its data.
@@ -188,6 +196,7 @@ pub(crate) fn read_encrypted(
     // Numbers wanted from each object stream.
     let mut wanted: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut parser = Parser::new(buf, *budget);
+    parser.lenient = repair;
     for (&number, entry) in &xref.entries {
         match *entry {
             XrefEntry::Normal { offset, .. } if offset as usize <= buf.len() => {
@@ -217,12 +226,13 @@ pub(crate) fn read_encrypted(
         return Ok(read);
     };
     if offsets.is_empty() {
-        return Err(LoadError::Lopdf(lopdf::Error::MissingXrefEntry));
+        return Err(LoadError::NoEntry);
     }
     let Some(&offset) = offsets.get(&encrypt_id) else {
         return Ok(read);
     };
     let mut parser = Parser::new(buf, *budget);
+    parser.lenient = repair;
     let encrypt = parser.indirect_object(offset, Some(encrypt_id), &mut |_, _| None);
     *budget = parser.budget();
     let encrypt = match encrypt {
@@ -231,9 +241,7 @@ pub(crate) fn read_encrypted(
         Err(_) => return Ok(read),
     };
     let decryptor = match &encrypt {
-        Object::Dictionary(encrypt) => {
-            Decryptor::new(encrypt, trailer).map_err(LoadError::Lopdf)?
-        }
+        Object::Dictionary(encrypt) => Decryptor::new(encrypt, trailer)?,
         _ => None,
     };
     let Some(decryptor) = decryptor else {
@@ -504,6 +512,7 @@ impl<'a> Reader<'a> {
     ) -> Result<(ObjectId, Object), ParseError> {
         let mut parser = Parser::new(self.buf, *budget);
         parser.repair = self.repair;
+        parser.lenient = self.repair;
         parser.blocks = self.in_blocks();
         let mut found =
             parser.indirect_object(offset, expected, &mut |id, budget| self.length(id, budget));
@@ -521,6 +530,16 @@ impl<'a> Reader<'a> {
             }
         }
         found
+    }
+
+    /// The number and generation of the object at `offset`, if one starts
+    /// there.
+    fn header(&self, offset: usize, budget: &mut Budget) -> Result<Option<ObjectId>, LoadError> {
+        let mut parser = Parser::new(self.buf, *budget);
+        parser.lenient = true;
+        let header = parser.header(offset);
+        *budget = parser.budget();
+        header.map_err(|_| LoadError::Budget("objects"))
     }
 
     fn in_blocks(&self) -> bool {
@@ -545,6 +564,7 @@ impl<'a> Reader<'a> {
                 // An integer has no length of its own, so whatever lengths
                 // the object there names cannot make it one.
                 let mut parser = Parser::new(self.buf, *budget);
+                parser.lenient = self.repair;
                 let found = parser.indirect_object(offset, Some(id), &mut |_, _| None);
                 *budget = parser.budget();
                 match found {
@@ -647,10 +667,10 @@ impl<'a> Reader<'a> {
             .checked_sub(stored)
             .ok_or(LoadError::Budget(OBJECT_STREAMS.bytes))?;
         let inflated = if stream.dict.get(b"Filter").is_ok() {
-            inflate(stream, &mut self.objstm_room, OBJECT_STREAMS)
+            inflate(stream, self.repair, &mut self.objstm_room, OBJECT_STREAMS)
         } else {
             // Charged already: only drop its parameters and fix /Length.
-            inflate(stream, &mut stored.clone(), OBJECT_STREAMS)
+            inflate(stream, self.repair, &mut stored.clone(), OBJECT_STREAMS)
         };
         match inflated {
             Ok(()) => Ok(true),
@@ -674,6 +694,7 @@ impl<'a> Reader<'a> {
         };
         let last = content.trim_ascii_end().len();
         let mut parser = Parser::new(content, *budget);
+        parser.lenient = self.repair;
         let mut members = Vec::new();
         let mut failed = Vec::new();
         let mut numbers = index.split_whitespace().map(|n| n.parse::<u32>().ok());
