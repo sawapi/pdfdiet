@@ -40,6 +40,22 @@
   compressed, which made it unreadable.
 - Documents made to take very long, with contents behind several filters that
   many pages share, no longer do.
+- **Letters could be lost or swapped in Type 1 fonts.** Converting such a font
+  to CFF went wrong if it has a glyph for each of the 256 codes, more glyphs
+  than it says, a font matrix that is computed, or an encoding written in a
+  less common way (with comments, with line breaks in other places, as a
+  literal array). Encodings that are not understood, and glyphs whose path has
+  no starting point, now leave the font as it is.
+- Text no longer disappears if two fonts share a Type 1 program and one of them
+  describes it in an unusual way.
+- Fonts converted to CFF use its standard glyph names, as their encoding needs
+  them to. They are a little smaller, too.
+- **Glyphs could be lost or moved in TrueType fonts.** This was so for fonts
+  whose outlines are not in the order of the glyphs, for fonts whose glyphs are
+  found by name only (the names no longer matched the shortened font), and if
+  subsets of a font that were merged place the same glyph differently.
+- Documents with very long text in a font with a very long character map no
+  longer take long.
 - Gray images in an RGB color space whose tones differ from those of sRGB,
   such as that of old Macs, no longer become lighter or darker.
 - **Content streams are read more strictly.** An image drawn on a page after an
