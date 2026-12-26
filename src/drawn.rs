@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::content::Operation;
-use crate::limits::{Walk, page_content_bounded};
+use crate::limits::Walk;
 use crate::model::{Dictionary, Document, Object, ObjectId, Stream};
 use crate::{as_f64, reachable, resolve, resolve_dict};
 
@@ -174,7 +174,7 @@ impl<'a> Measure<'a> {
         page: &Dictionary,
         resources: &[&'a Dictionary],
     ) -> Option<()> {
-        let content = page_content_bounded(self.doc, id)?;
+        let content = self.walk.page_content(self.doc, id)?;
         let (operations, _) = self.walk.parse(&content)?;
         let unit = page.get(b"UserUnit").and_then(|o| resolve(self.doc, o));
         // Not all readers know it, so it does not make a page smaller.

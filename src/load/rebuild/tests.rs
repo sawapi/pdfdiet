@@ -84,7 +84,8 @@ fn root(doc: &Document) -> u32 {
 
 fn content(doc: &Document) -> Vec<u8> {
     let page = doc.pages().ids[0];
-    crate::limits::page_content_bounded(doc, page).unwrap()
+    let mut walk = crate::limits::Walk::new(0);
+    walk.page_content(doc, page).unwrap()
 }
 
 #[track_caller]

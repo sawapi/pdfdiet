@@ -27,6 +27,19 @@
 - An older copy no longer takes the place of an object that cannot be read.
 - Objects that an update deleted no longer come back, such as an annotation
   that was removed; nor do old objects whose number is in use again.
+- **Filters written in unusual ways are read right.** The parameters of a
+  filter in a list or behind a reference, the predictor of TIFF files and rows
+  of samples with less than 8 bits were ignored, so indexed images whose
+  palette uses these came out in wrong colors, and an image could shrink too
+  much. An empty list of filters no longer stands for no data. More images
+  with predicted rows are recompressed.
+- **Resources named `Thumb`, `Alternates` or `PieceInfo` are kept.** They were
+  taken for thumbnails and the like, which only pages and images have.
+  Versions of images for printing are kept too.
+- Parameters for a filter that is not there no longer count once a stream is
+  compressed, which made it unreadable.
+- Documents made to take very long, with contents behind several filters that
+  many pages share, no longer do.
 - Gray images in an RGB color space whose tones differ from those of sRGB,
   such as that of old Macs, no longer become lighter or darker.
 - **Content streams are read more strictly.** An image drawn on a page after an

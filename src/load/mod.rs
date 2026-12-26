@@ -17,7 +17,8 @@ use crate::model::{Document, Object, ObjectId, Stream, XrefEntry};
 use parse::{Budget, Parser};
 
 use crate::filters;
-use crate::limits::{MAX_INFLATE, predictor_row};
+use crate::filters::predictor_row;
+use crate::limits::MAX_INFLATE;
 
 /// Why a document cannot be read. Messages match those given before
 /// this loader existed.
@@ -339,7 +340,16 @@ pub(crate) struct Limits {
 /// predictor applies only after Flate or LZW, so only those layers have its
 /// rows checked; a row is charged too, since it is set aside however little
 /// data there is.
-fn inflate(stream: &mut Stream, room: &mut usize, limits: Limits) -> Result<(), LoadError> {
+///
+/// With `lenient`, an empty list of filters leaves the data as it is, where it
+/// gave nothing before, and every filter has its own parameters if there is a
+/// list of them. Else, and if there is only one set, it counts for all.
+fn inflate(
+    stream: &mut Stream,
+    lenient: bool,
+    room: &mut usize,
+    limits: Limits,
+) -> Result<(), LoadError> {
     let filters = filters::names(&stream.dict);
     let over = |limit: usize| {
         if limit < MAX_INFLATE {
@@ -349,22 +359,22 @@ fn inflate(stream: &mut Stream, room: &mut usize, limits: Limits) -> Result<(), 
         }
     };
     let mut data = std::mem::take(&mut stream.content);
+    let is_list = matches!(stream.dict.get(b"Filter"), Ok(Object::Array(_)));
     match filters {
-        // A /Filter that is not a name or an array leaves the data as it is.
-        None => {
-            let limit = MAX_INFLATE.min(*room);
-            if data.len() > limit {
-                return Err(over(limit));
-            }
-        }
         // No filter at all decodes to nothing.
-        Some(filters) if filters.is_empty() => data.clear(),
-        Some(filters) => {
-            let params = filters::params(&stream.dict);
-            let row = predictor_row(&stream.dict);
-            for filter in filters {
+        Ok(filters) if filters.is_empty() && is_list && !lenient => data.clear(),
+        Ok(filters) if !filters.is_empty() => {
+            let params = stream.dict.get(b"DecodeParms").ok();
+            for (i, filter) in filters.into_iter().enumerate() {
+                let params = match params {
+                    Some(Object::Dictionary(params)) => Some(params),
+                    Some(Object::Array(all)) if lenient => {
+                        all.get(i).and_then(|params| params.as_dict().ok())
+                    }
+                    _ => None,
+                };
                 if matches!(filter, b"FlateDecode" | b"LZWDecode") {
-                    *room = row
+                    *room = predictor_row(params)
                         .and_then(|row| room.checked_sub(row))
                         .ok_or(LoadError::Budget(limits.rows))?;
                 }
@@ -377,6 +387,13 @@ fn inflate(stream: &mut Stream, room: &mut usize, limits: Limits) -> Result<(), 
                     Err(e) => return Err(LoadError::Filter(e)),
                 };
                 *room -= data.len().min(*room);
+            }
+        }
+        // A /Filter that is not a name or an array leaves the data as it is.
+        _ => {
+            let limit = MAX_INFLATE.min(*room);
+            if data.len() > limit {
+                return Err(over(limit));
             }
         }
     }

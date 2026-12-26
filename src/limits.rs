@@ -2,7 +2,7 @@
 //! parsing and form recursion.
 
 use crate::filters;
-use crate::model::{Dictionary, Document, Object, ObjectId, Stream};
+use crate::model::{Document, Object, ObjectId, Stream};
 
 use crate::content::{self, Operation};
 use crate::resolve;
@@ -33,11 +33,14 @@ pub(crate) const MAX_LIVE_COST: usize = 800_000;
 /// memory as well as time. The costliest real document seen spends 1.5M;
 /// past this, pages take the walkers' conservative fallbacks.
 pub(crate) const MAX_WALK_COST: usize = 6_000_000;
-/// Bytes one walk may inflate from form and glyph-procedure streams in
-/// total, counting every invocation. Parse cost alone does not bound this:
+/// Bytes one walk may inflate from content, form and glyph-procedure streams
+/// in total, counting every use and what every filter gives. Parse cost alone does not bound this:
 /// whitespace costs nothing to parse but still has to be inflated and
 /// scanned, and a reused form is inflated again at every use.
 pub(crate) const MAX_WALK_BYTES: usize = 1 << 30;
+/// What inflating a stream counts for besides, in bytes: an empty one takes
+/// time too.
+const STREAM_COST: usize = 2 << 10;
 
 /// Upper estimate of what parsing content bytes costs, in operations: one
 /// per operator-like token (a run starting with a letter, ' or "), half one
@@ -139,12 +142,47 @@ impl Walk {
         Some((operations, Opened(cost)))
     }
 
+    /// The data of a stream, charged to the walk with all that its filters
+    /// give on the way and what it takes to look at any stream.
+    fn inflate(&mut self, stream: &Stream) -> Option<Vec<u8>> {
+        let room = MAX_WALK_BYTES - self.inflated;
+        let mut room = room.checked_sub(STREAM_COST.saturating_add(stream.content.len()))?;
+        let data = filters::decode_charged(stream, MAX_CONTENT, &mut room);
+        self.inflated = MAX_WALK_BYTES - room;
+        data.ok()
+    }
+
     /// Inflate and parse a form or glyph-procedure stream.
     pub(crate) fn parse_stream(&mut self, stream: &Stream) -> Option<(Vec<Operation>, Opened)> {
-        let room = MAX_WALK_BYTES - self.inflated;
-        let data = inflate(stream, MAX_CONTENT.min(room)).ok()?;
-        self.inflated += data.len();
+        let data = self.inflate(stream)?;
         self.parse(&data)
+    }
+
+    /// A page's content streams, concatenated, inflated with MAX_CONTENT
+    /// applied to each stream and to the total (a Contents array may name the
+    /// same stream any number of times, and so may other pages). None if
+    /// anything cannot be read.
+    pub(crate) fn page_content(&mut self, doc: &Document, page_id: ObjectId) -> Option<Vec<u8>> {
+        let page = doc.get_dictionary(page_id).ok()?;
+        let mut data = Vec::new();
+        let Ok(contents) = page.get(b"Contents") else {
+            return Some(data);
+        };
+        let streams = match resolve(doc, contents).ok()? {
+            Object::Array(streams) => streams.as_slice(),
+            one => std::slice::from_ref(one),
+        };
+        for stream in streams {
+            let Object::Stream(stream) = resolve(doc, stream).ok()? else {
+                return None;
+            };
+            data.extend(self.inflate(stream)?);
+            data.push(b'\n');
+            if data.len() > MAX_CONTENT {
+                return None;
+            }
+        }
+        Some(data)
     }
 
     pub(crate) fn close(&mut self, opened: Opened) {
@@ -152,77 +190,15 @@ impl Walk {
     }
 }
 
-/// Bytes one row of a PNG predictor may take. A row is set aside as
-/// /DecodeParms says before reading any data and outside the output bound, so a
-/// few bytes of parameters could ask for gigabytes. Real rows are a few
-/// pixels (cross-reference streams) up to a wide image's scanline.
-const MAX_PREDICTOR_ROW: u64 = 16 << 20;
-
-/// Whether the PNG predictor rows of this stream stay within
-/// MAX_PREDICTOR_ROW (only a direct /DecodeParms dictionary is read).
-pub(crate) fn predictor_rows_bounded(dict: &Dictionary) -> bool {
-    predictor_row(dict).is_some()
-}
-
-/// The bytes of such a row, 0 without a PNG predictor; None if they are more
-/// than MAX_PREDICTOR_ROW.
-pub(crate) fn predictor_row(dict: &Dictionary) -> Option<usize> {
-    let Ok(params) = dict.get(b"DecodeParms").and_then(Object::as_dict) else {
-        return Some(0);
-    };
-    let get =
-        |key: &[u8], default: i64| params.get(key).and_then(Object::as_i64).unwrap_or(default);
-    if !(10..=15).contains(&get(b"Predictor", 1)) {
-        return Some(0);
-    }
-    let columns = get(b"Columns", 1).max(1) as u64;
-    let colors = get(b"Colors", 1).max(1) as u64;
-    let bits = get(b"BitsPerComponent", 8).max(8) as u64;
-    columns
-        .checked_mul(colors)
-        .and_then(|n| n.checked_mul(bits))
-        .map(|n| n / 8)
-        .filter(|&row| row <= MAX_PREDICTOR_ROW)
-        .map(|row| row as usize)
-}
-
 /// Inflate a stream, refusing output beyond `limit` bytes.
 pub(crate) fn inflate(stream: &Stream, limit: usize) -> Result<Vec<u8>, filters::Error> {
-    if !predictor_rows_bounded(&stream.dict) {
-        return Err(filters::Error::LongRows);
-    }
     filters::decode(stream, limit)
-}
-
-/// A page's content streams, concatenated, inflated with MAX_CONTENT
-/// applied to each stream and to the total (a Contents array may name the
-/// same stream any number of times). None if anything cannot be read.
-pub(crate) fn page_content_bounded(doc: &Document, page_id: ObjectId) -> Option<Vec<u8>> {
-    let page = doc.get_dictionary(page_id).ok()?;
-    let mut data = Vec::new();
-    let Ok(contents) = page.get(b"Contents") else {
-        return Some(data);
-    };
-    let streams: Vec<&Object> = match resolve(doc, contents).ok()? {
-        Object::Array(a) => a.iter().collect(),
-        one => vec![one],
-    };
-    for s in streams {
-        let Object::Stream(s) = resolve(doc, s).ok()? else {
-            return None;
-        };
-        data.extend(inflate(s, MAX_CONTENT).ok()?);
-        data.push(b'\n');
-        if data.len() > MAX_CONTENT {
-            return None;
-        }
-    }
-    Some(data)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Dictionary;
 
     #[test]
     fn form_inflation_is_charged_to_the_walk() {
@@ -235,9 +211,40 @@ mod tests {
         while let Some((_c, opened)) = walk.parse_stream(&form) {
             walk.close(opened);
             n += 1;
-            assert!(n <= MAX_WALK_BYTES / MAX_CONTENT);
+            assert!(n < MAX_WALK_BYTES / MAX_CONTENT);
         }
-        assert_eq!(n, MAX_WALK_BYTES / MAX_CONTENT);
+        // Looking at a stream costs a little too.
+        assert_eq!(n, MAX_WALK_BYTES / MAX_CONTENT - 1);
+    }
+
+    #[test]
+    fn page_contents_and_what_filters_give_are_charged() {
+        // 32 MiB that come to nothing in the end, named over and over.
+        let mut bytes = miniz_oxide::deflate::compress_to_vec_zlib(b"", 6);
+        bytes.resize(MAX_CONTENT, 0);
+        let bytes = miniz_oxide::deflate::compress_to_vec_zlib(&bytes, 6);
+        let mut stream = Stream::new(Dictionary::new(), bytes);
+        let twice = vec!["FlateDecode".into(), "FlateDecode".into()];
+        stream.dict.set("Filter", Object::Array(twice));
+        let mut doc = Document::with_version("1.7");
+        let page = |doc: &mut Document, stream: Stream, times| {
+            let id = doc.add_object(Object::Stream(stream));
+            let mut page = Dictionary::new();
+            page.set("Contents", vec![Object::Reference(id); times]);
+            doc.add_object(Object::from(page))
+        };
+        let few = page(&mut doc, stream.clone(), 3);
+        let many = page(&mut doc, stream, 40);
+        assert_eq!(Walk::new(0).page_content(&doc, few).unwrap(), b"\n\n\n");
+        assert!(Walk::new(0).page_content(&doc, many).is_none());
+        // Pages that share it have one budget.
+        let mut walk = Walk::new(0);
+        let read = (0..40).take_while(|_| walk.page_content(&doc, few).is_some());
+        assert_eq!(read.count(), 10);
+        // Nor are streams of nothing free.
+        let nothing = Stream::new(Dictionary::new(), Vec::new());
+        let empty = page(&mut doc, nothing, MAX_WALK_BYTES / STREAM_COST + 1);
+        assert!(Walk::new(0).page_content(&doc, empty).is_none());
     }
 
     #[test]

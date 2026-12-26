@@ -223,6 +223,10 @@ impl Dictionary {
         self.get(b"Type").and_then(Object::as_name) == Ok(name)
     }
 
+    pub(crate) fn has_subtype(&self, name: &[u8]) -> bool {
+        self.get(b"Subtype").and_then(Object::as_name) == Ok(name)
+    }
+
     pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = (&Vec<u8>, &Object)> {
         self.entries.iter().map(|(key, value)| (key, value))
     }

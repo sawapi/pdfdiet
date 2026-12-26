@@ -81,7 +81,7 @@ use recompress::{
 };
 
 // Shared with the font modules, which reach them through the crate root.
-pub(crate) use limits::{MAX_INFLATE, MAX_PASS_BYTES, Walk, inflate, page_content_bounded};
+pub(crate) use limits::{MAX_INFLATE, MAX_PASS_BYTES, Walk, inflate};
 
 /// Settings for [`compress_bytes`]. Start from [`Default`] and change what
 /// you need with the setters:
@@ -357,10 +357,11 @@ fn repairs_to_log(doc: &Document, repaired: &[ObjectId]) -> Vec<String> {
 
 /// List the images embedded in a PDF byte buffer.
 pub fn inspect_bytes(input: &[u8]) -> Result<Vec<ImageInfo>, Error> {
-    let doc = load::load(input).map_err(load_error)?.doc;
+    let mut doc = load::load(input).map_err(load_error)?.doc;
     if load::is_closed(&doc) {
         return Err(Refusal::Encrypted.into());
     }
+    filters::normalize(&mut doc);
     Ok(collect_images(&doc))
 }
 
@@ -398,6 +399,7 @@ pub(crate) fn compress_document(
     opts: &CompressOptions,
 ) -> Result<CompressStats, Refusal> {
     check_document(doc, opts)?;
+    filters::normalize(doc);
     let images = collect_images(doc);
     let mut stats = CompressStats {
         images_total: images.len(),
@@ -1062,41 +1064,69 @@ fn document_is_signed(doc: &Document) -> bool {
     })
 }
 
-/// Remove application-private and regenerable baggage that the spec allows
-/// readers to ignore: PieceInfo (see below), page thumbnails (/Thumb —
-/// viewers regenerate these), and alternate image versions (/Alternates).
+/// Remove what viewers make themselves or do not need: page thumbnails
+/// (/Thumb), and other versions of an image (/Alternates) unless one is for
+/// printing. Any other dictionary may use these keys for something else: they
+/// may be the names of resources.
 fn strip_regenerable(doc: &mut Document) -> usize {
     let mut stripped = 0;
-    for obj in doc.objects.values_mut() {
-        let dict = match obj {
-            Object::Dictionary(d) => d,
-            Object::Stream(s) => &mut s.dict,
-            _ => continue,
-        };
-        for key in [b"Thumb".as_slice(), b"Alternates".as_slice()] {
-            if dict.remove(key).is_some() {
-                stripped += 1;
+    for id in doc.pages().ids {
+        if let Some(Object::Dictionary(page)) = doc.objects.get_mut(&id) {
+            stripped += usize::from(page.remove(b"Thumb").is_some());
+        }
+    }
+    let is_for_printing = |version: &Object| match resolve_dict(doc, version) {
+        Ok(version) => {
+            let default = version.get(b"DefaultForPrinting");
+            let default = default.and_then(|default| resolve(doc, default));
+            matches!(default, Ok(Object::Boolean(true)))
+        }
+        Err(_) => false,
+    };
+    let has_spare = |object: &Object| match object {
+        Object::Stream(image) if image.dict.has_subtype(b"Image") => {
+            match image.dict.get(b"Alternates").and_then(|o| resolve(doc, o)) {
+                Ok(Object::Array(all)) => !all.iter().any(is_for_printing),
+                Ok(_) => true,
+                Err(_) => false,
             }
+        }
+        _ => false,
+    };
+    let images = doc.objects.iter().filter(|(_, object)| has_spare(object));
+    let images: Vec<ObjectId> = images.map(|(&id, _)| id).collect();
+    for id in images {
+        if let Some(Object::Stream(image)) = doc.objects.get_mut(&id) {
+            stripped += usize::from(image.dict.remove(b"Alternates").is_some());
         }
     }
     stripped
 }
 
-/// Remove PieceInfo entries: application-private editing data (a
-/// drawing application may embed the full editable source of a figure) that the spec
-/// says readers must ignore. The referenced payload streams become orphans
-/// and are collected by the prune pass.
+/// Remove PieceInfo entries: application-private editing data (a drawing
+/// application may embed the full editable source of a figure) that the spec
+/// says readers must ignore. They belong to pages, forms, images and the
+/// catalog; elsewhere it may be the name of a resource. The referenced payload
+/// streams become orphans and are collected by the prune pass.
 fn strip_piece_info(doc: &mut Document) -> usize {
+    let mut holders = doc.pages().ids;
+    if let Ok(Object::Reference(root)) = doc.trailer.get(b"Root") {
+        holders.push(*root);
+    }
+    let is_drawn = |object: &Object| {
+        matches!(object, Object::Stream(s)
+            if s.dict.has_subtype(b"Form") || s.dict.has_subtype(b"Image"))
+    };
+    let drawn = doc.objects.iter().filter(|(_, object)| is_drawn(object));
+    holders.extend(drawn.map(|(&id, _)| id));
     let mut stripped = 0;
-    for obj in doc.objects.values_mut() {
-        let dict = match obj {
-            Object::Dictionary(d) => d,
-            Object::Stream(s) => &mut s.dict,
+    for id in holders {
+        let dict = match doc.objects.get_mut(&id) {
+            Some(Object::Dictionary(dict)) => dict,
+            Some(Object::Stream(stream)) => &mut stream.dict,
             _ => continue,
         };
-        if dict.remove(b"PieceInfo").is_some() {
-            stripped += 1;
-        }
+        stripped += usize::from(dict.remove(b"PieceInfo").is_some());
     }
     stripped
 }
@@ -1106,12 +1136,14 @@ pub(crate) fn filter_names(dict: &Dictionary) -> Vec<String> {
         Ok(Object::Name(n)) => vec![String::from_utf8_lossy(n).into_owned()],
         Ok(Object::Array(a)) => a
             .iter()
-            .filter_map(|o| match o {
-                Object::Name(n) => Some(String::from_utf8_lossy(n).into_owned()),
-                _ => None,
+            .map(|o| match o {
+                Object::Name(n) => String::from_utf8_lossy(n).into_owned(),
+                _ => "?".into(),
             })
             .collect(),
-        _ => vec![],
+        Err(_) | Ok(Object::Null) => vec![],
+        // No name of a filter that anything is known about.
+        Ok(_) => vec!["?".into()],
     }
 }
 
@@ -1358,6 +1390,87 @@ mod signature_tests {
         assert_eq!(after(device(), "DefaultGray"), device());
         // A profile that is none.
         assert_eq!(after("CalRGB".into(), "Default"), "CalRGB".into());
+    }
+
+    #[test]
+    fn parameters_of_no_filter_do_not_count_for_a_new_one() {
+        let mut doc = Document::with_version("1.7");
+        let content = b"0 0 m 9 9 l S\n".repeat(50);
+        let params = dictionary! { "Predictor" => 12, "Columns" => 5 };
+        let dict = dictionary! { "DecodeParms" => Object::from(params) };
+        let contents = doc.add_object(Object::Stream(Stream::new(dict, content.clone())));
+        let pages = doc.new_object_id();
+        let page = dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages),
+            "Contents" => Object::Reference(contents),
+        };
+        let kids = vec![Object::Reference(doc.add_object(Object::from(page)))];
+        let tree = dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 1 };
+        doc.objects.insert(pages, tree.into());
+        let catalog = dictionary! { "Type" => "Catalog", "Pages" => Object::Reference(pages) };
+        let catalog = doc.add_object(Object::from(catalog));
+        doc.trailer.set("Root", Object::Reference(catalog));
+        compress_document(&mut doc, &CompressOptions::default()).unwrap();
+        let stream = doc.objects[&contents].as_stream().unwrap();
+        assert!(stream.dict.has(b"Filter") && !stream.dict.has(b"DecodeParms"));
+        assert_eq!(filters::decode(stream, usize::MAX).unwrap(), content);
+    }
+
+    #[test]
+    fn only_what_viewers_do_not_need_is_stripped() {
+        let mut doc = Document::with_version("1.7");
+        let stream = |subtype: &str, key: &str, value: Object| {
+            let mut dict = dictionary! { "Subtype" => subtype };
+            dict.set(key, value);
+            Object::Stream(Stream::new(dict, Vec::new()))
+        };
+        let spare = doc.add_object(stream("Image", "Width", 1.into()));
+        let version = |for_printing: bool| {
+            let version = dictionary! {
+                "Image" => Object::Reference(spare),
+                "DefaultForPrinting" => Object::Boolean(for_printing),
+            };
+            Object::Array(vec![version.into()])
+        };
+        let image = doc.add_object(stream("Image", "Alternates", version(false)));
+        let printed = doc.add_object(stream("Image", "Alternates", version(true)));
+        let form = doc.add_object(stream("Form", "PieceInfo", 1.into()));
+        // Resources with these names.
+        let named = || {
+            dictionary! {
+                "Thumb" => Object::Reference(spare),
+                "Alternates" => Object::Reference(spare),
+                "PieceInfo" => Object::Reference(spare),
+            }
+        };
+        let resources = doc.add_object(Object::from(named()));
+        let pages = doc.new_object_id();
+        let mut page = named();
+        page.set("Type", "Page");
+        page.set("Parent", Object::Reference(pages));
+        let page = doc.add_object(Object::from(page));
+        let kids = vec![Object::Reference(page)];
+        let tree = dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 1 };
+        doc.objects.insert(pages, tree.into());
+        let mut catalog = named();
+        catalog.set("Type", "Catalog");
+        catalog.set("Pages", Object::Reference(pages));
+        let catalog = doc.add_object(Object::from(catalog));
+        doc.trailer.set("Root", Object::Reference(catalog));
+
+        assert_eq!(strip_regenerable(&mut doc), 2);
+        assert_eq!(strip_piece_info(&mut doc), 3);
+        let has = |id: ObjectId, key: &[u8]| match &doc.objects[&id] {
+            Object::Stream(stream) => stream.dict.has(key),
+            other => other.as_dict().unwrap().has(key),
+        };
+        for key in [&b"Thumb"[..], b"Alternates", b"PieceInfo"] {
+            assert!(has(resources, key));
+        }
+        assert!(!has(page, b"Thumb") && !has(page, b"PieceInfo") && !has(catalog, b"PieceInfo"));
+        assert!(!has(image, b"Alternates") && has(printed, b"Alternates"));
+        assert!(!has(form, b"PieceInfo"));
     }
 
     #[test]

@@ -422,6 +422,7 @@ pub(crate) fn xref_stream(
     if stream.dict.has(b"Filter") {
         inflate(
             &mut stream,
+            with_freed,
             &mut spend.inflated,
             Limits {
                 bytes: "cross-reference stream bytes",
