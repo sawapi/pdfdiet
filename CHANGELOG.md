@@ -85,6 +85,9 @@
 - A page under a very long chain of parents no longer ends in a stack
   overflow.
 - Reading documents takes less memory.
+- smallpeg 0.18: CMYK JPEGs with an Adobe segment that is cut off or in an
+  unusual place are decoded to the colors that other decoders show, and
+  thumbnails inside JPEG headers are removed.
 
 ### Rust crate
 
