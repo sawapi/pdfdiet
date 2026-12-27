@@ -48,7 +48,7 @@ compression succeeds, through a temporary file renamed into place, so
 | `--dpi <n>` | 150 | Target effective resolution. Images drawn above it are downsampled to it; others keep their size. Must be positive. |
 | `--quality <n>` | 80 | JPEG quality, 1 to 100, for images that are re-encoded |
 | `--subset-outlines` | off | Also drop the outlines of embedded glyphs that no text in the document shows. Smaller, but text added to the file later can no longer use them. |
-| `--strip-jpeg-metadata` | off | Remove EXIF (GPS position, camera, dates), XMP and other metadata from embedded JPEGs, losslessly |
+| `--strip-jpeg-metadata` | off | Remove EXIF (GPS position, camera, dates), XMP and other metadata from embedded JPEGs, losslessly; see [what is not looked at](what-it-does.md) |
 | `--strip-protection` | off | Process a document protected only by an owner password, removing its permission restrictions |
 | `--break-signatures` | off | Process a digitally signed document, invalidating its signatures |
 

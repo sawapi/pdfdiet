@@ -340,6 +340,10 @@ pub(crate) fn strip_jpeg_metadata(doc: &mut Document) -> Stripped {
         let Some(Object::Stream(stream)) = doc.objects.get(&id) else {
             continue;
         };
+        // An attached file is as it is.
+        if matches!(stream.dict.get(b"Type"), Ok(Object::Name(name)) if name == b"EmbeddedFile") {
+            continue;
+        }
         let Some(layers) = jpeg_layers(doc, &stream.dict) else {
             continue;
         };
@@ -378,23 +382,37 @@ enum Layers {
 
 /// How a JPEG is kept in the stream of `dict`, None if there is none.
 fn jpeg_layers(doc: &Document, dict: &Dictionary) -> Option<Layers> {
-    let name = |object: &Object| match resolve(doc, object) {
-        Ok(Object::Name(name)) => Some(crate::filters::full_name(name).to_vec()),
+    #[derive(PartialEq)]
+    enum Kind {
+        Dct,
+        Flate,
+        Other,
+    }
+    let kind = |object: &Object| match resolve(doc, object) {
+        Ok(Object::Name(name)) => Some(match crate::filters::full_name(name) {
+            b"DCTDecode" => Kind::Dct,
+            b"FlateDecode" => Kind::Flate,
+            _ => Kind::Other,
+        }),
         Ok(Object::Null) | Err(_) => None,
-        Ok(_) => Some(Vec::new()),
+        Ok(_) => Some(Kind::Other),
     };
-    let names: Vec<Vec<u8>> = match resolve(doc, dict.get(b"Filter").ok()?) {
-        Ok(Object::Array(names)) => names.iter().filter_map(name).collect(),
-        Ok(one) => name(one).into_iter().collect(),
+    let kinds: Vec<Kind> = match resolve(doc, dict.get(b"Filter").ok()?) {
+        // Many streams may refer to the same ones: not worth looking through.
+        Ok(Object::Array(names)) if names.len() > MAX_FILTERS => return Some(Layers::Other),
+        Ok(Object::Array(names)) => names.iter().filter_map(kind).collect(),
+        Ok(one) => kind(one).into_iter().collect(),
         Err(_) => return None,
     };
-    let names: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
-    match names.as_slice() {
-        [b"DCTDecode"] => Some(Layers::Bare),
-        [b"FlateDecode", b"DCTDecode"] => Some(Layers::Flate),
-        names => names.contains(&&b"DCTDecode"[..]).then_some(Layers::Other),
+    match kinds.as_slice() {
+        [Kind::Dct] => Some(Layers::Bare),
+        [Kind::Flate, Kind::Dct] => Some(Layers::Flate),
+        kinds => kinds.contains(&Kind::Dct).then_some(Layers::Other),
     }
 }
+
+/// Most filters of a stream that are looked through for a JPEG.
+const MAX_FILTERS: usize = 64;
 
 /// A JPEG looked through for metadata.
 struct CleanJpeg {
@@ -425,38 +443,58 @@ fn clean_jpeg(stream: &Stream, layers: Layers, room: &mut usize) -> Option<Clean
             (clean, false)
         }
     };
-    // In a damaged one, something else may look like the marker at the end.
-    if !clean.windows(2).any(|marker| marker == [0xFF, 0xDA]) {
-        return None;
-    }
     if clean == *jpeg {
         return Some(CleanJpeg {
             changed: None,
             is_whole,
         });
     }
-    let changed = if layers == Layers::Bare {
-        (clean, None)
-    } else if has_params {
-        if layers != Layers::Flate || !is_plain_flate(&stream.dict) {
-            return None;
-        }
-        (crate::write::deflate(&clean), None)
-    } else {
-        // A Flate wrapper stays if it still pays (small JPEGs' tables
-        // deflate well); otherwise the bare JPEG is stored.
-        let flate = crate::write::deflate(&clean);
-        if flate.len() < clean.len() {
+    // Some viewers go by whether there is such a segment at all, whatever is
+    // in it, if there are parameters.
+    let loses_app14 = has_params && has_app14(jpeg) && !has_app14(&clean);
+    if loses_app14 || !is_same_picture(jpeg, &clean) {
+        return None;
+    }
+    let changed = match layers {
+        Layers::Bare => (clean, None),
+        Layers::Flate if is_plain_flate(&stream.dict) => (flate(&clean), None),
+        Layers::Other if !has_params => {
             let filter = Object::Array(vec!["FlateDecode".into(), "DCTDecode".into()]);
-            (flate, Some(filter))
-        } else {
-            (clean, Some(Object::Name(b"DCTDecode".to_vec())))
+            (flate(&clean), Some(filter))
         }
+        _ => return None,
     };
     Some(CleanJpeg {
         changed: Some(changed),
         is_whole,
     })
+}
+
+/// Compressed at a level that is not slow for any data. JPEGs hardly get
+/// smaller at a better one.
+fn flate(data: &[u8]) -> Vec<u8> {
+    miniz_oxide::deflate::compress_to_vec_zlib(data, 6)
+}
+
+/// Whether both JPEGs can be read in full and have the same samples. What
+/// looks like metadata in a damaged one may be a part of the image.
+fn is_same_picture(before: &[u8], after: &[u8]) -> bool {
+    if !jpeg_plausible(after, None) {
+        return false;
+    }
+    let picture = |jpeg: &[u8]| {
+        let jpeg = [jpeg, &[0xFF, 0xD9][..]].concat();
+        if let Some(image) = smallpeg::decode_jpeg_with(&jpeg, &jpeg_limits()) {
+            return Some((image.width, image.height, image.pixels));
+        }
+        let image = smallpeg::decode_cmyk_with(&jpeg, &jpeg_limits())?;
+        Some((image.width, image.height, image.pixels))
+    };
+    picture(before).is_some_and(|before| picture(after) == Some(before))
+}
+
+fn has_app14(jpeg: &[u8]) -> bool {
+    header_segments(jpeg).is_none_or(|segments| segments.iter().any(|&(marker, _)| marker == 0xEE))
 }
 
 /// The JPEG in a stream whose last filter is DCTDecode, with the filters
@@ -479,7 +517,9 @@ fn unwrap_jpeg(stream: &Stream, room: &mut usize) -> Option<Vec<u8>> {
     dict.set("Filter", Object::Array(around.collect()));
     dict.set("DecodeParms", Object::Array(params.collect()));
     let stream = Stream::new(dict, stream.content.clone());
-    crate::filters::decode_charged(&stream, MAX_INFLATE, room).ok()
+    // A JPEG hardly gets smaller, unless it is blank.
+    let limit = (stream.content.len().saturating_mul(64) + (1 << 20)).min(MAX_INFLATE);
+    crate::filters::decode_charged(&stream, limit, room).ok()
 }
 
 /// Whether the first of the filters has no predictor.
@@ -629,6 +669,31 @@ pub(crate) fn encode_jpeg(img: &Pixels, quality: u8, sharp_chroma: bool) -> Opti
 /// the names say RGB, some go by one and some by another.
 pub(crate) fn colors_are_sure(jpeg: &[u8]) -> bool {
     let (mut has_jfif, mut adobe, mut is_named_rgb) = (false, None, false);
+    let Some(segments) = header_segments(jpeg) else {
+        return false;
+    };
+    for (marker, segment) in segments {
+        match marker {
+            0xE0 => has_jfif |= segment.starts_with(b"JFIF\0"),
+            0xEE if segment.starts_with(b"Adobe") => adobe = segment.get(11).copied(),
+            0xC0..=0xC2 => {
+                let names = segment.get(6..).unwrap_or_default().chunks(3);
+                is_named_rgb = names.map(|component| component[0]).eq(*b"RGB");
+            }
+            _ => {}
+        }
+    }
+    match adobe {
+        None => !is_named_rgb,
+        Some(0) => is_named_rgb && !has_jfif,
+        Some(_) => true,
+    }
+}
+
+/// The markers before the image data with what is in their segments. None if
+/// one is cut off or shorter than its length.
+fn header_segments(jpeg: &[u8]) -> Option<Vec<(u8, &[u8])>> {
+    let mut segments = Vec::new();
     let mut rest = jpeg.get(2..).unwrap_or_default();
     while let [0xFF, marker, after @ ..] = rest {
         match marker {
@@ -648,25 +713,10 @@ pub(crate) fn colors_are_sure(jpeg: &[u8]) -> bool {
         let len = after
             .first_chunk()
             .map_or(0, |&len| u16::from_be_bytes(len));
-        let Some(segment) = after.get(2..len.into()) else {
-            return false;
-        };
-        match marker {
-            0xE0 => has_jfif |= segment.starts_with(b"JFIF\0"),
-            0xEE if segment.starts_with(b"Adobe") => adobe = segment.get(11).copied(),
-            0xC0..=0xC2 => {
-                let names = segment.get(6..).unwrap_or_default().chunks(3);
-                is_named_rgb = names.map(|component| component[0]).eq(*b"RGB");
-            }
-            _ => {}
-        }
+        segments.push((*marker, after.get(2..len.into())?));
         rest = &after[len.into()..];
     }
-    match adobe {
-        None => !is_named_rgb,
-        Some(0) => is_named_rgb && !has_jfif,
-        Some(_) => true,
-    }
+    Some(segments)
 }
 
 /// Do the JPEG's Huffman tables stay within what baseline decoders accept?
@@ -931,10 +981,6 @@ mod tests {
         Object::Dictionary(dict)
     }
 
-    fn flate(data: &[u8]) -> Vec<u8> {
-        miniz_oxide::deflate::compress_to_vec_zlib(data, 6)
-    }
-
     /// (images, unsure) and the stream after stripping.
     fn strip(entries: &[(&str, Object)], content: &[u8]) -> ([usize; 2], Stream) {
         let set = |dict: &mut Dictionary| {
@@ -998,33 +1044,56 @@ mod tests {
         let dct = || name("DCTDecode");
         let flate_dct = || list(&[name("FlateDecode"), dct()]);
         let twice = || list(&[name("FlateDecode"), name("FlateDecode"), dct()]);
-        // Markers around data that cannot be compressed.
-        let clean_noisy: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xDA, 0, 2]
-            .into_iter()
-            .chain((0..250).map(|i| (i * 7 % 251) as u8))
-            .chain([0xFF, 0xD9])
-            .collect();
-        let noisy = [&clean_noisy[..2], b"\xFF\xFE\0\x06note", &clean_noisy[2..]].concat();
+        let (noisy, clean_noisy) = with_and_without_metadata(32, true);
         let (flat, clean_flat) = with_and_without_metadata(512, false);
-        for (filter, content, clean, stays) in [
-            (flate_dct(), flate(&flat), &clean_flat, true),
-            (twice(), flate(&flate(&flat)), &clean_flat, true),
-            // Compressing it does not pay, also if the stream gets longer.
-            (flate_dct(), flate(&noisy), &clean_noisy, false),
+        for (filter, content, clean) in [
+            (flate_dct(), flate(&flat), &clean_flat),
+            (twice(), flate(&flate(&flat)), &clean_flat),
+            (flate_dct(), flate(&noisy), &clean_noisy),
+            (twice(), flate(&flate(&noisy)), &clean_noisy),
         ] {
             let (done, stream) = strip(&[("Filter", filter)], &content);
             assert_eq!(done, [1, 0]);
             assert!(!stream.dict.has(b"DecodeParms"));
-            let filter = stream.dict.get(b"Filter").unwrap();
-            if stays {
-                assert_eq!(filter, &flate_dct());
-                let jpeg = miniz_oxide::inflate::decompress_to_vec_zlib(&stream.content);
-                assert_eq!(&jpeg.unwrap(), clean);
-            } else {
-                assert_eq!(filter, &dct());
-                assert_eq!(&stream.content, clean);
-            }
+            assert_eq!(stream.dict.get(b"Filter").unwrap(), &flate_dct());
+            let jpeg = miniz_oxide::inflate::decompress_to_vec_zlib(&stream.content);
+            assert_eq!(&jpeg.unwrap(), clean);
         }
+    }
+
+    #[test]
+    fn the_picture_stays_when_metadata_goes() {
+        let dct = || name("DCTDecode");
+        let (tagged, clean) = with_and_without_metadata(64, true);
+        let scan = clean.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap() + 14;
+        let put = |at: usize, what: &[u8]| [&clean[..at], what, &clean[at..]].concat();
+        // Damage that looks like an end, or like a segment, in the image data.
+        for damaged in [
+            put(scan + 200, &[0xFF, 0xD9]),
+            put(scan + 200, &[0xFF, 0xE1, 0, 40]),
+            put(2, &[0xFF, 0xD9]),
+        ] {
+            let (done, stream) = strip(&[("Filter", dct())], &damaged);
+            assert_eq!((done, stream.content), ([0, 1], damaged));
+        }
+        // Four components.
+        let cmyk: Vec<u8> = (0..32 * 32 * 4).map(|i| (i * 7 % 251) as u8).collect();
+        let cmyk = smallpeg::Encoder::new(80).encode_cmyk(&cmyk, 32, 32, None);
+        let with_note = [&cmyk[..2], b"\xFF\xFE\0\x06note", &cmyk[2..]].concat();
+        let (done, stream) = strip(&[("Filter", dct())], &with_note);
+        assert_eq!((done, stream.content), ([1, 0], cmyk));
+        // Any APP14 segment counts for some viewers if there are parameters.
+        let app14 = put(2, b"\xFF\xEE\0\x06note");
+        let params = ("DecodeParms", one("ColorTransform", 0i64.into()));
+        let with_params = [("Filter", dct()), params];
+        assert_eq!(strip(&with_params, &app14).0, [0, 1]);
+        assert_eq!(strip(&with_params, &tagged).0, [1, 0]);
+        assert_eq!(strip(&[("Filter", dct())], &app14).0, [1, 0]);
+        // Attached files stay, and long lists of filters are not looked at.
+        let attached = [("Filter", dct()), ("Type", name("EmbeddedFile"))];
+        assert_eq!(strip(&attached, &tagged).0, [0, 0]);
+        let long = list(&vec![name("A"); MAX_FILTERS + 1]);
+        assert_eq!(strip(&[("Filter", long)], &tagged).0, [0, 1]);
     }
 
     #[test]
@@ -1078,20 +1147,30 @@ mod tests {
 
     #[test]
     fn little_data_does_not_take_long_to_look_through() {
-        // Each of these holds 200 MB, most of it after the image.
+        // One that holds much more than a JPEG could.
+        let twice = || list(&[name("FlateDecode"), name("FlateDecode"), name("DCTDecode")]);
         let (mut jpeg, _) = with_and_without_metadata(32, true);
-        jpeg.resize(200 << 20, 0);
+        jpeg.resize(20 << 20, 0);
         let bomb = flate(&flate(&jpeg));
-        assert!(bomb.len() < 10_000);
-        let twice = [name("FlateDecode"), name("FlateDecode"), name("DCTDecode")];
+        assert_eq!(strip(&[("Filter", twice())], &bomb).0, [0, 1]);
+        // Each of these holds 60 MB, most of it after the image.
+        let mut state = 1u32;
+        let noise = std::iter::repeat_with(|| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) as u8
+        });
+        jpeg.extend(noise.take(1 << 20));
+        jpeg.resize(60 << 20, 0);
+        let bomb = flate(&jpeg);
+        let once = [name("FlateDecode"), name("DCTDecode")];
         let mut doc = Document::with_version("1.5");
         for _ in 0..30 {
             let mut dict = Dictionary::new();
-            dict.set("Filter", list(&twice));
+            dict.set("Filter", list(&once));
             doc.add_object(Stream::new(dict, bomb.clone()));
         }
         let stripped = strip_jpeg_metadata(&mut doc);
-        let read = MAX_PASS_BYTES / (200 << 20);
+        let read = MAX_PASS_BYTES / (60 << 20);
         assert!((1..=read).contains(&stripped.images));
         assert_eq!(stripped.images + stripped.unsure, 30);
     }

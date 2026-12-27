@@ -99,6 +99,7 @@ pub(crate) fn prune_cff_subrs(doc: &mut Document, log: &mut Vec<String>) -> (usi
         };
         target.dict.remove(b"Filter");
         target.dict.remove(b"DecodeParms");
+        target.dict.remove(b"DP");
         target.dict.set("Length", out.len() as i64);
         log.push(format!(
             "font program {} {}: CFF {} uncalled subroutines emptied ({} -> {} bytes uncompressed)",

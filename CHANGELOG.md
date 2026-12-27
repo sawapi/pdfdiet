@@ -23,10 +23,14 @@
   still have some, because they are damaged or stored in an unusual way. As
   before, images written into the content of a page are not looked at; the help
   says so now.
-- `--strip-jpeg-metadata` no longer removes the image itself from a damaged
-  JPEG that seems to end before it.
+- `--strip-jpeg-metadata` no longer removes parts of the image, or all of it,
+  from a damaged JPEG in which something looks like its end or like metadata.
+  It only changes JPEGs that it can read in full and whose picture stays the
+  same.
 - Images with filter parameters that cannot be made sense of, in the short form
   `/DP`, are no longer recompressed, which could change their colors.
+- Subsetting a TrueType font whose data has a predictor, which is rare, no
+  longer makes the font unreadable.
 - Content that is not compressed but has parameters for a filter no longer
   becomes unreadable if these are unusual.
 - The WebAssembly module is 15% smaller. Very large JPEGs take

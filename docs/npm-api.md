@@ -58,7 +58,7 @@ console.log(`${res.imagesRecompressed} of ${res.imagesTotal} images recompressed
 | `dpi` | 150 | Target effective resolution; images drawn above it are downsampled |
 | `quality` | 80 | JPEG quality for re-encoded images, an integer from 1 to 100 |
 | `subsetOutlines` | `false` | Also drop the outlines of embedded glyphs (TrueType, and CID-keyed CFF) that no text uses: smaller, but the fonts can no longer show text added later |
-| `stripJpegMetadata` | `false` | Remove EXIF (GPS, camera, dates), XMP and other metadata from embedded JPEGs, losslessly |
+| `stripJpegMetadata` | `false` | Remove EXIF (GPS, camera, dates), XMP and other metadata from embedded JPEGs, losslessly; see [what is not looked at](what-it-does.md) |
 | `stripProtection` | `false` | Process a document protected only by an owner password, removing its permission restrictions |
 | `breakSignatures` | `false` | Process a digitally signed document, invalidating its signatures |
 

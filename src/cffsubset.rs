@@ -91,6 +91,7 @@ pub(crate) fn subset_cff_cid_fonts(doc: &mut Document, log: &mut Vec<String>) ->
         };
         target.dict.remove(b"Filter");
         target.dict.remove(b"DecodeParms");
+        target.dict.remove(b"DP");
         target.dict.set("Length", out.len() as i64);
         log.push(format!(
             "font program {} {}: CFF {} glyphs, {} unused outlines emptied ({} -> {} bytes uncompressed)",

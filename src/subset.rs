@@ -1590,7 +1590,9 @@ fn subset_truetype_fonts_in(
         // after compression.
         let mut new_stream = stream.clone();
         new_stream.dict.set("Length1", new_font.len() as i64);
-        new_stream.dict.remove(b"Filter");
+        for key in ["Filter", "DecodeParms", "DP"] {
+            new_stream.dict.remove(key.as_bytes());
+        }
         new_stream.dict.set("Length", new_font.len() as i64);
         new_stream.set_content(new_font);
         new_stream.allows_compression = true;
@@ -2335,6 +2337,28 @@ mod tests {
         assert_eq!(shortened("WinAnsiEncoding", false), 1);
         assert_eq!(shortened("MacExpertEncoding", false), 0);
         assert_eq!(shortened("WinAnsiEncoding", true), 0);
+    }
+
+    #[test]
+    fn parameters_of_the_old_data_do_not_stay() {
+        let (mut doc, _, _, f1, f2) = doc_with_text_page();
+        // As they would be for predicted rows, and one that is not read.
+        let old = dictionary! {
+            "DecodeParms" => dictionary! { "Predictor" => 1 }, "DP" => 1,
+        };
+        let program = doc.add_object(Stream::new(old, mini_font()));
+        for font in [f1, f2] {
+            let descriptor = dictionary! {
+                "Flags" => 32, "FontFile2" => Object::Reference(program),
+            };
+            if let Ok(Object::Dictionary(f)) = doc.get_object_mut(font) {
+                f.set("FontDescriptor", Object::Dictionary(descriptor));
+                f.set("Encoding", name("WinAnsiEncoding"));
+            }
+        }
+        assert_eq!(subset_truetype_fonts(&mut doc, &mut Vec::new(), true).0, 1);
+        let stream = doc.get_object(program).unwrap().as_stream().unwrap();
+        assert!(!crate::filters::has_params(&stream.dict));
     }
 
     #[test]
