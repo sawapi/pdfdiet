@@ -320,9 +320,6 @@ pub(crate) struct Stripped {
     pub saved: i64,
     /// JPEGs that may still have some.
     pub unsure: usize,
-    /// Streams with JPEGs written into their content, which are not changed
-    /// and may have some.
-    pub inline: usize,
 }
 
 /// Remove metadata segments from every stream that is a JPEG (DCTDecode,
@@ -332,18 +329,18 @@ pub(crate) struct Stripped {
 /// a /ColorTransform from a dictionary but not from an array. So where there
 /// are any, the filters and parameters stay exactly as they are written, and
 /// JPEGs for which that cannot be are left alone.
+///
+/// Images written into the content of a page are not looked at.
 pub(crate) fn strip_jpeg_metadata(doc: &mut Document) -> Stripped {
     let mut stripped = Stripped::default();
     // Streams of a few bytes may each hold many megabytes.
     let mut room = MAX_PASS_BYTES;
-    let mut content_room = MAX_PASS_BYTES;
     let ids: Vec<ObjectId> = doc.objects.keys().copied().collect();
     for id in ids {
         let Some(Object::Stream(stream)) = doc.objects.get(&id) else {
             continue;
         };
         let Some(layers) = jpeg_layers(doc, &stream.dict) else {
-            stripped.inline += usize::from(has_inline_jpeg(stream, &mut content_room));
             continue;
         };
         let Some(clean) = clean_jpeg(stream, layers, &mut room) else {
@@ -494,41 +491,6 @@ fn is_plain_flate(dict: &Dictionary) -> bool {
             Some(Ok(predictor)) => matches!(predictor, Object::Integer(1)),
         },
     )
-}
-
-/// Whether the content of a page or form has a JPEG written into it that has
-/// metadata, or may have some.
-fn has_inline_jpeg(stream: &Stream, room: &mut usize) -> bool {
-    let may_be_content = match stream.dict.get(b"Subtype") {
-        Ok(subtype) => matches!(subtype, Object::Name(name) if name == b"Form"),
-        Err(_) => !matches!(stream.dict.get(b"Type"),
-            Ok(Object::Name(name)) if name != b"XObject" && name != b"Pattern"),
-    };
-    if !may_be_content {
-        return false;
-    }
-    let data = match crate::filters::decode_charged(stream, MAX_INFLATE, room) {
-        Ok(data) => data,
-        Err(error) => return matches!(error, crate::filters::Error::TooLarge { .. }),
-    };
-    let find = |data: &[u8], what: &[u8]| data.windows(what.len()).position(|w| w == what);
-    let mut from = 0;
-    while let Some(at) = find(&data[from..], b"/DCT") {
-        let at = from + at;
-        from = at + 4;
-        let before = &data[at.saturating_sub(1024)..at];
-        let after = &data[from..data.len().min(from + 1024)];
-        let (Some(_), Some(start)) = (find(before, b"BI"), find(after, b"ID")) else {
-            continue;
-        };
-        let image = data.get(from + start + 3..).unwrap_or_default();
-        // One that is clean already is the start of what follows.
-        match smallpeg::strip_metadata(image) {
-            Some(clean) if image.starts_with(&clean) => from += start + 3 + clean.len(),
-            _ => return true,
-        }
-    }
-    false
 }
 
 /// How much chroma information an RGB image really carries.
@@ -973,8 +935,8 @@ mod tests {
         miniz_oxide::deflate::compress_to_vec_zlib(data, 6)
     }
 
-    /// (images, unsure, inline) and the stream after stripping.
-    fn strip(entries: &[(&str, Object)], content: &[u8]) -> ([usize; 3], Stream) {
+    /// (images, unsure) and the stream after stripping.
+    fn strip(entries: &[(&str, Object)], content: &[u8]) -> ([usize; 2], Stream) {
         let set = |dict: &mut Dictionary| {
             for (key, value) in entries {
                 dict.set(*key, value.clone());
@@ -989,7 +951,7 @@ mod tests {
             stream.dict.get(b"Length").and_then(Object::as_i64).ok(),
             Some(stream.content.len() as i64)
         );
-        ([done.images, done.unsure, done.inline], stream)
+        ([done.images, done.unsure], stream)
     }
 
     #[test]
@@ -1018,7 +980,7 @@ mod tests {
             };
             let entries = [("Filter", filter), ("DecodeParms", params)];
             let (done, stream) = strip(&entries, &content);
-            assert_eq!(done, [1, 0, 0], "{entries:?}");
+            assert_eq!(done, [1, 0], "{entries:?}");
             for (key, value) in &entries {
                 assert_eq!(stream.dict.get(key.as_bytes()).ok(), Some(value));
             }
@@ -1051,7 +1013,7 @@ mod tests {
             (flate_dct(), flate(&noisy), &clean_noisy, false),
         ] {
             let (done, stream) = strip(&[("Filter", filter)], &content);
-            assert_eq!(done, [1, 0, 0]);
+            assert_eq!(done, [1, 0]);
             assert!(!stream.dict.has(b"DecodeParms"));
             let filter = stream.dict.get(b"Filter").unwrap();
             if stays {
@@ -1089,19 +1051,19 @@ mod tests {
             ),
         ] {
             let (done, stream) = strip(&entries, content);
-            assert_eq!(done, [0, 1, 0], "{entries:?}");
+            assert_eq!(done, [0, 1], "{entries:?}");
             assert_eq!(stream.content, content);
         }
         // Damaged so that it seems to end before the image.
         let ends = [&clean[..2], &[0xFF, 0xD9], &clean[2..]].concat();
         let (done, stream) = strip(&[("Filter", dct())], &ends);
-        assert_eq!((done, stream.content), ([0, 1, 0], ends));
+        assert_eq!((done, stream.content), ([0, 1], ends));
         // Without the marker at the end, there may be more after the image.
         let cut = |jpeg: &[u8]| jpeg[..jpeg.len() - 2].to_vec();
         let (done, stream) = strip(&[("Filter", dct())], &cut(&tagged));
-        assert_eq!((done, stream.content), ([1, 1, 0], cut(&clean)));
+        assert_eq!((done, stream.content), ([1, 1], cut(&clean)));
         let (done, _) = strip(&[("Filter", dct())], &cut(&clean));
-        assert_eq!(done, [0, 1, 0]);
+        assert_eq!(done, [0, 1]);
         // A predictor that would not fit new content.
         let predicted: Vec<u8> = [&[0], &tagged[..]].concat();
         let params = one("Predictor", 12i64.into());
@@ -1111,19 +1073,7 @@ mod tests {
         params.set("Columns", tagged.len() as i64);
         let params = list(&[Object::Dictionary(params), Object::Null]);
         let entries = [("Filter", both()), ("DecodeParms", params)];
-        assert_eq!(strip(&entries, &flate(&predicted)).0, [0, 1, 0]);
-        // Written into the content of a page.
-        let inline = |jpeg: &[u8]| {
-            let before = b"q BI /W 32 /H 32 /CS /RGB /BPC 8 /F /DCT ID ";
-            [&before[..], jpeg, b"\nEI Q\n"].concat()
-        };
-        let (mut doc, _) = doc_with_image(|_| {}, &[]);
-        let twice = [inline(&clean), inline(&clean)].concat();
-        doc.add_object(Stream::new(Dictionary::new(), twice));
-        assert_eq!(strip_jpeg_metadata(&mut doc).inline, 0);
-        let both = [inline(&clean), inline(&tagged)].concat();
-        doc.add_object(Stream::new(Dictionary::new(), both));
-        assert_eq!(strip_jpeg_metadata(&mut doc).inline, 1);
+        assert_eq!(strip(&entries, &flate(&predicted)).0, [0, 1]);
     }
 
     #[test]

@@ -20,12 +20,15 @@
   are compressed more than once, or that take less room compressed together
   with their metadata, and soft masks that do not say that they are images. It
   removes it from these too now. The log says so if there are JPEGs that may
-  still have some: damaged ones, those stored in an unusual way, and those
-  written into the content of a page.
+  still have some, because they are damaged or stored in an unusual way. As
+  before, images written into the content of a page are not looked at; the help
+  says so now.
 - `--strip-jpeg-metadata` no longer removes the image itself from a damaged
   JPEG that seems to end before it.
 - Images with filter parameters that cannot be made sense of, in the short form
   `/DP`, are no longer recompressed, which could change their colors.
+- Content that is not compressed but has parameters for a filter no longer
+  becomes unreadable if these are unusual.
 - The WebAssembly module is 15% smaller. Very large JPEGs take
   more memory: about 1.2 GB for 98 megapixels, up from 0.5 GB.
 

@@ -106,6 +106,15 @@ fn normalized(
         let object = resolve(doc, object?).ok()?;
         (!matches!(object, Object::Null)).then(|| object.clone())
     };
+    // However many parameters there are, and whatever is in them.
+    let has_none = match filter.map(|filter| resolve(doc, filter)) {
+        None | Some(Err(_) | Ok(Object::Null)) => true,
+        Some(Ok(Object::Array(names))) => names.is_empty(),
+        Some(Ok(_)) => false,
+    };
+    if has_none {
+        return Some((None, None));
+    }
     let entries = [filter, params, short].map(|object| object.map_or(Some(0), |o| entries(doc, o)));
     let entries = entries.into_iter().sum::<Option<usize>>()?;
     *room = room.checked_sub(entries)?;
@@ -332,7 +341,8 @@ fn within(len: usize, limit: usize) -> Result<(), Error> {
 /// even with the filter's name.
 pub(crate) fn compress(stream: &mut Stream) {
     const NAME: usize = "/Filter/FlateDecode".len();
-    if stream.dict.has(b"Filter") {
+    // Parameters that are there already would count for the new filter.
+    if stream.dict.has(b"Filter") || has_params(&stream.dict) {
         return;
     }
     let compressed = compress_to_vec_zlib(&stream.content, 9);

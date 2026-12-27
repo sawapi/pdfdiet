@@ -125,10 +125,10 @@ pub struct CompressOptions {
     /// for byte. Off by default, as it discards information the author
     /// embedded; PDF viewers never show it.
     ///
-    /// The log says so if there are JPEGs that may still have some: those
-    /// that cannot be read, and those written into the content of a page
-    /// (inline images). Attached files, and metadata that the document
-    /// itself has about an image or as a whole, are not changed.
+    /// The log says so if there are JPEGs that may still have some because
+    /// they are damaged or stored in an unusual way. Not looked at are images
+    /// written into the content of a page (inline images), attached files, and
+    /// metadata that the document itself has about an image or as a whole.
     pub strip_jpeg_metadata: bool,
 }
 
@@ -509,14 +509,7 @@ pub(crate) fn compress_document(
     // size: the programs are compressed by the document-wide pass.)
     cffsubrs::prune_cff_subrs(doc, &mut stats.log);
 
-    let (deduped, dedup_saved) = dedup_streams(doc);
-    if deduped > 0 {
-        stats.log.push(format!(
-            "merged {deduped} duplicate streams ({dedup_saved} bytes)"
-        ));
-        stats.streams_deduped = deduped;
-        stats.stream_bytes_saved += dedup_saved;
-    }
+    merge_duplicates(doc, &mut stats);
 
     let stripped = strip_piece_info(doc);
     if stripped > 0 {
@@ -547,13 +540,12 @@ pub(crate) fn compress_document(
                 stripped.unsure
             ));
         }
-        if stripped.inline > 0 {
-            stats.log.push(format!(
-                "the content of {} pages or forms has or may have JPEG images in it, which keep their metadata",
-                stripped.inline
-            ));
-        }
         stats.stream_bytes_saved += stripped.saved;
+        // Images may have differed in their metadata only.
+        if stripped.images > 0 {
+            merge_duplicates(doc, &mut stats);
+            prune_unreachable(doc);
+        }
     }
     compress_streams(doc);
     // Cross-reference streams require PDF 1.5.
@@ -561,6 +553,18 @@ pub(crate) fn compress_document(
         doc.version = "1.5".into();
     }
     Ok(stats)
+}
+
+/// Merge streams that are the same.
+fn merge_duplicates(doc: &mut Document, stats: &mut CompressStats) {
+    let (deduped, dedup_saved) = dedup_streams(doc);
+    if deduped > 0 {
+        stats.log.push(format!(
+            "merged {deduped} duplicate streams ({dedup_saved} bytes)"
+        ));
+        stats.streams_deduped += deduped;
+        stats.stream_bytes_saved += dedup_saved;
+    }
 }
 
 /// Compress every stream that has no filter yet, if it may be.
@@ -1375,6 +1379,36 @@ mod signature_tests {
             indexed_lookups(&doc),
             std::collections::HashSet::from([table])
         );
+    }
+
+    #[test]
+    fn images_that_differ_in_metadata_only_are_merged() {
+        // Too small and too good to be recompressed.
+        let samples: Vec<u8> = (0..16 * 16 * 3).map(|i| (i * 7 % 251) as u8).collect();
+        let jpeg = smallpeg::Encoder::new(30).encode_rgb(&samples, 16, 16);
+        let mut doc = Document::with_version("1.7");
+        let mut images = Vec::new();
+        for note in [b"a", b"b"] {
+            let segment = [&[0xFF, 0xFE, 0, 3], &note[..]].concat();
+            let tagged = [&jpeg[..2], &segment, &jpeg[2..]].concat();
+            let image = dictionary! {
+                "Subtype" => "Image", "Width" => 16, "Height" => 16,
+                "BitsPerComponent" => 8, "ColorSpace" => "DeviceRGB",
+                "Filter" => "DCTDecode",
+                "DecodeParms" => dictionary! { "ColorTransform" => 1 },
+            };
+            images.push(Object::from(doc.add_object(Stream::new(image, tagged))));
+        }
+        let page = doc.add_object(dictionary! { "Type" => "Page", "X" => images });
+        let pages = dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 };
+        let pages = doc.add_object(pages);
+        let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", root);
+        let options = CompressOptions::default().strip_jpeg_metadata(true);
+        let stats = compress_document(&mut doc, &options).unwrap();
+        assert_eq!(stats.streams_deduped, 1, "{:?}", stats.log);
+        let streams = doc.objects.values().filter(|o| o.as_stream().is_ok());
+        assert_eq!(streams.count(), 1);
     }
 
     #[test]

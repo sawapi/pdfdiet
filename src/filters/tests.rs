@@ -683,3 +683,31 @@ fn every_filter_is_charged_for_what_it_gives() {
     let plain = Stream::new(Dictionary::new(), vec![0; 300]);
     assert_eq!(used(&plain, 1 << 20), 300);
 }
+
+#[test]
+fn parameters_do_not_count_for_a_filter_that_is_added() {
+    let mut params = Dictionary::new();
+    params.set("Predictor", 15i64);
+    params.set("X", Object::Array(vec![1i64.into()]));
+    for key in ["DecodeParms", "DP"] {
+        for filter in [None, Some(Object::Null), Some(Object::Array(Vec::new()))] {
+            let mut dict = Dictionary::new();
+            dict.set(key, Object::Dictionary(params.clone()));
+            if let Some(filter) = filter {
+                dict.set("Filter", filter);
+            }
+            let mut doc = Document::with_version("1.5");
+            let id = doc.add_object(Stream::new(dict, vec![b' '; 1000]));
+            normalize(&mut doc);
+            let stream = doc.get_object(id).unwrap().as_stream().unwrap();
+            assert!(!stream.dict.has(b"Filter") && !has_params(&stream.dict));
+        }
+        // Not normalized.
+        let mut dict = Dictionary::new();
+        dict.set(key, Object::Dictionary(params.clone()));
+        let mut stream = Stream::new(dict, vec![b' '; 1000]);
+        compress(&mut stream);
+        assert!(!stream.dict.has(b"Filter"));
+        assert_eq!(stream.content.len(), 1000);
+    }
+}
