@@ -184,7 +184,7 @@ fn entries(doc: &Document, object: &Object) -> Option<usize> {
 }
 
 /// The name of a filter that may be written short, as in inline images.
-fn full_name(name: &[u8]) -> &[u8] {
+pub(crate) fn full_name(name: &[u8]) -> &[u8] {
     match name {
         b"AHx" => b"ASCIIHexDecode",
         b"A85" => b"ASCII85Decode",
@@ -195,6 +195,12 @@ fn full_name(name: &[u8]) -> &[u8] {
         b"DCT" => b"DCTDecode",
         _ => name,
     }
+}
+
+/// Whether there are parameters, also if only [`normalize`] knows them and
+/// has left them.
+pub(crate) fn has_params(dict: &Dictionary) -> bool {
+    dict.has(b"DecodeParms") || dict.has(b"DP")
 }
 
 /// The names in /Filter, none if it is missing.

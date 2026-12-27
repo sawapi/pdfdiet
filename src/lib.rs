@@ -124,6 +124,11 @@ pub struct CompressOptions {
     /// pixels and the color information (JFIF, ICC, Adobe) are kept byte
     /// for byte. Off by default, as it discards information the author
     /// embedded; PDF viewers never show it.
+    ///
+    /// The log says so if there are JPEGs that may still have some: those
+    /// that cannot be read, and those written into the content of a page
+    /// (inline images). Attached files, and metadata that the document
+    /// itself has about an image or as a whole, are not changed.
     pub strip_jpeg_metadata: bool,
 }
 
@@ -465,23 +470,6 @@ pub(crate) fn compress_document(
         stats.images_recompressed += outcome.recompressed;
     }
 
-    if opts.strip_jpeg_metadata {
-        let stripped = strip_jpeg_metadata(doc);
-        if stripped.images > 0 {
-            stats.log.push(format!(
-                "stripped metadata from {} JPEG images ({} bytes)",
-                stripped.images, stripped.saved
-            ));
-        }
-        if stripped.failed > 0 {
-            stats.log.push(format!(
-                "could not look for metadata in {} JPEG images, which may still have some",
-                stripped.failed
-            ));
-        }
-        stats.stream_bytes_saved += stripped.saved;
-    }
-
     let (fonts_merged, font_saved) = merge_font_subsets(doc, &mut stats.log);
     stats.fonts_merged = fonts_merged;
     stats.stream_bytes_saved += font_saved;
@@ -545,6 +533,28 @@ pub(crate) fn compress_document(
 
     // Drop objects orphaned by the merges above, then recompress streams.
     prune_unreachable(doc);
+    if opts.strip_jpeg_metadata {
+        let stripped = strip_jpeg_metadata(doc);
+        if stripped.images > 0 {
+            stats.log.push(format!(
+                "stripped metadata from {} JPEG images ({} bytes)",
+                stripped.images, stripped.saved
+            ));
+        }
+        if stripped.unsure > 0 {
+            stats.log.push(format!(
+                "{} JPEG images may still have metadata: they are damaged, not finished or stored in an unusual way",
+                stripped.unsure
+            ));
+        }
+        if stripped.inline > 0 {
+            stats.log.push(format!(
+                "the content of {} pages or forms has or may have JPEG images in it, which keep their metadata",
+                stripped.inline
+            ));
+        }
+        stats.stream_bytes_saved += stripped.saved;
+    }
     compress_streams(doc);
     // Cross-reference streams require PDF 1.5.
     if doc.version.parse::<f32>().unwrap_or(1.5) < 1.5 {
