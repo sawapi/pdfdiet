@@ -14,8 +14,8 @@ impl Pixels {
     /// `None` if there are not exactly as many samples as needed, or if the
     /// image is neither gray nor RGB.
     pub(crate) fn new(width: u32, height: u32, channels: u8, samples: Vec<u8>) -> Option<Pixels> {
-        let need = u64::from(width) * u64::from(height) * u64::from(channels);
-        (matches!(channels, 1 | 3) && samples.len() as u64 == need).then_some(Pixels {
+        let need = (u64::from(width) * u64::from(height)).checked_mul(channels.into());
+        (matches!(channels, 1 | 3) && Some(samples.len() as u64) == need).then_some(Pixels {
             width,
             height,
             channels,

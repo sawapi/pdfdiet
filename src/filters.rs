@@ -249,7 +249,7 @@ pub(crate) fn decode_charged(
 /// of filters has an array of parameters, and a single name has none. Others
 /// do not count for them, but may be meant to: that is an error if they would
 /// change anything.
-fn params(dict: &Dictionary, count: usize) -> Result<Vec<Option<&Dictionary>>, Error> {
+pub(crate) fn params(dict: &Dictionary, count: usize) -> Result<Vec<Option<&Dictionary>>, Error> {
     fn one(params: &Object) -> Result<Option<&Dictionary>, Error> {
         match params {
             Object::Null => Ok(None),

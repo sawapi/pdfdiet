@@ -466,13 +466,20 @@ pub(crate) fn compress_document(
     }
 
     if opts.strip_jpeg_metadata {
-        let (stripped, saved) = strip_jpeg_metadata(doc);
-        if stripped > 0 {
+        let stripped = strip_jpeg_metadata(doc);
+        if stripped.images > 0 {
             stats.log.push(format!(
-                "stripped metadata from {stripped} JPEG images ({saved} bytes)"
+                "stripped metadata from {} JPEG images ({} bytes)",
+                stripped.images, stripped.saved
             ));
         }
-        stats.stream_bytes_saved += saved;
+        if stripped.failed > 0 {
+            stats.log.push(format!(
+                "could not look for metadata in {} JPEG images, which may still have some",
+                stripped.failed
+            ));
+        }
+        stats.stream_bytes_saved += stripped.saved;
     }
 
     let (fonts_merged, font_saved) = merge_font_subsets(doc, &mut stats.log);

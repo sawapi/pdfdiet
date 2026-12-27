@@ -15,6 +15,12 @@
 - JPEGs that are damaged or cut off are left as they are. Before, the damage
   could look different afterwards. Those that lack only the marker at their
   end are still recompressed.
+- **`--strip-jpeg-metadata` could leave metadata in place without a word.** It
+  passed over JPEGs that come with parameters such as `/ColorTransform`, that
+  are inside filters other than a single Flate, that lack the marker at their
+  end, or that take less room compressed together with their metadata. It
+  removes it from these too now, and says so if there are JPEGs that it cannot
+  read.
 - The WebAssembly module is 15% smaller. Very large JPEGs take
   more memory: about 1.2 GB for 98 megapixels, up from 0.5 GB.
 
