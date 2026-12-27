@@ -50,7 +50,8 @@ phone often carry their GPS position this way.
 
 A JPEG is only changed if it can be read in full and the picture is the same
 without the metadata. The log says how many JPEGs may still have some because
-they are damaged or stored in an unusual way. Not looked at are images written
+they are damaged, not finished, very large (over 100 megapixels) or stored in
+an unusual way. Not looked at are images written
 into the content of a page (inline images), attached files, and metadata that
 the document itself has about an image or as a whole.
 

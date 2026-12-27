@@ -20,9 +20,9 @@
   are compressed more than once, or that take less room compressed together
   with their metadata, and soft masks that do not say that they are images. It
   removes it from these too now. The log says so if there are JPEGs that may
-  still have some, because they are damaged or stored in an unusual way. As
-  before, images written into the content of a page are not looked at; the help
-  says so now.
+  still have some, because they are damaged, very large or stored in an
+  unusual way. As before, images written into the content of a page are not
+  looked at; the help says so now.
 - `--strip-jpeg-metadata` no longer removes parts of the image, or all of it,
   from a damaged JPEG in which something looks like its end or like metadata.
   It only changes JPEGs that it can read in full and whose picture stays the

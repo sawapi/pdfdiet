@@ -351,8 +351,7 @@ pub(crate) fn strip_jpeg_metadata(doc: &mut Document) -> Stripped {
             stripped.unsure += 1;
             continue;
         };
-        stripped.unsure += usize::from(!clean.is_whole);
-        let Some((content, filter)) = clean.changed else {
+        let Some((content, filter)) = clean else {
             continue;
         };
         if let Some(Object::Stream(stream)) = doc.objects.get_mut(&id) {
@@ -414,18 +413,15 @@ fn jpeg_layers(doc: &Document, dict: &Dictionary) -> Option<Layers> {
 /// Most filters of a stream that are looked through for a JPEG.
 const MAX_FILTERS: usize = 64;
 
-/// A JPEG looked through for metadata.
-struct CleanJpeg {
-    /// The new content of its stream, and its /Filter if that is another, if
-    /// there was metadata.
-    changed: Option<(Vec<u8>, Option<Object>)>,
-    /// Whether it has the marker at its end. If not, what comes after the
-    /// image cannot be told from it.
-    is_whole: bool,
-}
+/// The new content of a stream, and its /Filter if that is another.
+type Changed = (Vec<u8>, Option<Object>);
 
-/// None if the JPEG cannot be read or not be written back.
-fn clean_jpeg(stream: &Stream, layers: Layers, room: &mut usize) -> Option<CleanJpeg> {
+/// The stream without the metadata of the JPEG in it, `Some(None)` if that has
+/// none. None if the JPEG cannot be read or not be written back. That includes
+/// one without the marker at its end: what comes after the image cannot be
+/// told from it, and some viewers draw it only if there is such a marker
+/// somewhere, which may be in the metadata.
+fn clean_jpeg(stream: &Stream, layers: Layers, room: &mut usize) -> Option<Option<Changed>> {
     let has_params = crate::filters::has_params(&stream.dict);
     let unwrapped;
     let jpeg = if layers == Layers::Bare {
@@ -434,20 +430,9 @@ fn clean_jpeg(stream: &Stream, layers: Layers, room: &mut usize) -> Option<Clean
         unwrapped = unwrap_jpeg(stream, room)?;
         &unwrapped
     };
-    let (clean, is_whole) = match smallpeg::strip_metadata(jpeg) {
-        Some(clean) => (clean, true),
-        // Some lack only the marker at the end, or some of the image too.
-        None => {
-            let mut clean = smallpeg::strip_metadata(&[jpeg, &[0xFF, 0xD9][..]].concat())?;
-            clean.truncate(clean.len() - 2);
-            (clean, false)
-        }
-    };
+    let clean = smallpeg::strip_metadata(jpeg)?;
     if clean == *jpeg {
-        return Some(CleanJpeg {
-            changed: None,
-            is_whole,
-        });
+        return Some(None);
     }
     // Some viewers go by whether there is such a segment at all, whatever is
     // in it, if there are parameters.
@@ -455,7 +440,7 @@ fn clean_jpeg(stream: &Stream, layers: Layers, room: &mut usize) -> Option<Clean
     if loses_app14 || !is_same_picture(jpeg, &clean) {
         return None;
     }
-    let changed = match layers {
+    Some(Some(match layers {
         Layers::Bare => (clean, None),
         Layers::Flate if is_plain_flate(&stream.dict) => (flate(&clean), None),
         Layers::Other if !has_params => {
@@ -463,11 +448,7 @@ fn clean_jpeg(stream: &Stream, layers: Layers, room: &mut usize) -> Option<Clean
             (flate(&clean), Some(filter))
         }
         _ => return None,
-    };
-    Some(CleanJpeg {
-        changed: Some(changed),
-        is_whole,
-    })
+    }))
 }
 
 /// Compressed at a level that is not slow for any data. JPEGs hardly get
@@ -483,11 +464,10 @@ fn is_same_picture(before: &[u8], after: &[u8]) -> bool {
         return false;
     }
     let picture = |jpeg: &[u8]| {
-        let jpeg = [jpeg, &[0xFF, 0xD9][..]].concat();
-        if let Some(image) = smallpeg::decode_jpeg_with(&jpeg, &jpeg_limits()) {
+        if let Some(image) = smallpeg::decode_jpeg_with(jpeg, &jpeg_limits()) {
             return Some((image.width, image.height, image.pixels));
         }
-        let image = smallpeg::decode_cmyk_with(&jpeg, &jpeg_limits())?;
+        let image = smallpeg::decode_cmyk_with(jpeg, &jpeg_limits())?;
         Some((image.width, image.height, image.pixels))
     };
     picture(before).is_some_and(|before| picture(after) == Some(before))
@@ -1127,10 +1107,10 @@ mod tests {
         let ends = [&clean[..2], &[0xFF, 0xD9], &clean[2..]].concat();
         let (done, stream) = strip(&[("Filter", dct())], &ends);
         assert_eq!((done, stream.content), ([0, 1], ends));
-        // Without the marker at the end, there may be more after the image.
+        // Without the marker at the end.
         let cut = |jpeg: &[u8]| jpeg[..jpeg.len() - 2].to_vec();
         let (done, stream) = strip(&[("Filter", dct())], &cut(&tagged));
-        assert_eq!((done, stream.content), ([1, 1], cut(&clean)));
+        assert_eq!((done, stream.content), ([0, 1], cut(&tagged)));
         let (done, _) = strip(&[("Filter", dct())], &cut(&clean));
         assert_eq!(done, [0, 1]);
         // A predictor that would not fit new content.

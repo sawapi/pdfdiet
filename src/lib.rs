@@ -126,7 +126,7 @@ pub struct CompressOptions {
     /// embedded; PDF viewers never show it.
     ///
     /// The log says so if there are JPEGs that may still have some because
-    /// they are damaged or stored in an unusual way. Not looked at are images
+    /// they are damaged, very large or stored in an unusual way. Not looked at are images
     /// written into the content of a page (inline images), attached files, and
     /// metadata that the document itself has about an image or as a whole.
     pub strip_jpeg_metadata: bool,
@@ -536,7 +536,7 @@ pub(crate) fn compress_document(
         }
         if stripped.unsure > 0 {
             stats.log.push(format!(
-                "{} JPEG images may still have metadata: they are damaged, not finished or stored in an unusual way",
+                "{} JPEG images may still have metadata: they are damaged, not finished, very large or stored in an unusual way",
                 stripped.unsure
             ));
         }
