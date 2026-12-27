@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::model::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
-use image::DynamicImage;
+use crate::pixels::Pixels;
 
 use crate::ccitt;
 use crate::decode::{colorspace_components, decode_samples, indexed_palette};
@@ -131,28 +131,22 @@ fn matte_pair(
     else {
         return out;
     };
-    let parent_components = match parent {
-        DynamicImage::ImageRgb8(_) => 3,
-        DynamicImage::ImageLuma8(_) => 1,
-        _ => return out,
-    };
-    if !matches!(mask, DynamicImage::ImageLuma8(_))
-        || matte_len(doc, mask_id) != Some(parent_components)
-        || (parent.width(), parent.height()) != (mask.width(), mask.height())
-        || parent.width() as i64 != info.width
-        || parent.height() as i64 != info.height
+    if !mask.is_gray()
+        || matte_len(doc, mask_id) != Some(parent.channels)
+        || (parent.width, parent.height) != (mask.width, mask.height)
+        || parent.width as i64 != info.width
+        || parent.height as i64 != info.height
     {
         return out;
     }
     let (w, h) = target_size(info, opts);
-    let resized = (w, h) != (parent.width(), parent.height());
+    let resized = (w, h) != (parent.width, parent.height);
     let (parent, mask) = if resized {
         (resize_image(&parent, w, h), resize_image(&mask, w, h))
     } else {
         (parent, mask)
     };
-    let sharp = matches!(&parent, DynamicImage::ImageRgb8(rgb)
-        if matches!(classify_chroma(rgb), ChromaClass::SharpColor));
+    let sharp = !parent.is_gray() && matches!(classify_chroma(&parent), ChromaClass::SharpColor);
     let (Some(new_parent), Some(new_mask)) = (
         smallest_encoding(&parent, opts.jpeg_quality, sharp),
         smallest_encoding(&mask, opts.jpeg_quality, false),
@@ -311,58 +305,29 @@ fn matte_len(doc: &Document, mask: ObjectId) -> Option<u8> {
         .flatten()
 }
 
-/// The smaller of a JPEG and a lossless encoding (see lossless_encoding)
-/// of 8-bit samples, with the /Filter it needs.
+/// The smaller of a JPEG and a lossless encoding (Flate, or unfiltered if
+/// that does not help) of 8-bit samples, with the /Filter it needs.
 pub(crate) fn smallest_encoding(
-    img: &DynamicImage,
+    img: &Pixels,
     quality: u8,
     sharp_chroma: bool,
 ) -> Option<(Vec<u8>, Option<&'static [u8]>)> {
-    let lossless = lossless_encoding(img)?;
+    let lossless = flate_or_raw(img.samples.clone());
     match encode_jpeg(img, quality, sharp_chroma) {
         Some(jpeg) if jpeg.len() < lossless.0.len() => Some((jpeg, Some(b"DCTDecode"))),
         _ => Some(lossless),
     }
 }
 
-/// Flate-compressed 8-bit samples (or unfiltered, when Flate does not
-/// help), with the /Filter they need.
-fn lossless_encoding(img: &DynamicImage) -> Option<(Vec<u8>, Option<&'static [u8]>)> {
-    let raw = match img {
-        DynamicImage::ImageLuma8(g) => g.as_raw().clone(),
-        DynamicImage::ImageRgb8(rgb) => rgb.as_raw().clone(),
-        _ => return None,
-    };
-    Some(flate_or_raw(raw))
-}
-
 /// Lanczos3 downsampling via smallpeg's zero-dependency resampler (kept in
-/// the same crate family as the encoder; quality verified equivalent to the
-/// image crate's Lanczos3).
-pub(crate) fn resize_image(img: &DynamicImage, new_w: u32, new_h: u32) -> DynamicImage {
-    match img {
-        DynamicImage::ImageLuma8(g) => {
-            let out = smallpeg::resize_gray(g.as_raw(), g.width(), g.height(), new_w, new_h);
-            image::GrayImage::from_raw(new_w, new_h, out)
-                .map(DynamicImage::ImageLuma8)
-                .unwrap_or_else(|| img.clone())
-        }
-        DynamicImage::ImageRgb8(rgb) => {
-            // Straight from the decoded buffer: a large scan is ~80 MB, and
-            // a to_rgb8() copy here used to double it.
-            let out = smallpeg::resize_rgb(rgb.as_raw(), rgb.width(), rgb.height(), new_w, new_h);
-            image::RgbImage::from_raw(new_w, new_h, out)
-                .map(DynamicImage::ImageRgb8)
-                .unwrap_or_else(|| img.clone())
-        }
-        _ => {
-            let rgb = img.to_rgb8();
-            let out = smallpeg::resize_rgb(rgb.as_raw(), rgb.width(), rgb.height(), new_w, new_h);
-            image::RgbImage::from_raw(new_w, new_h, out)
-                .map(DynamicImage::ImageRgb8)
-                .unwrap_or_else(|| img.clone())
-        }
-    }
+/// the same crate family as the encoder).
+pub(crate) fn resize_image(img: &Pixels, new_w: u32, new_h: u32) -> Pixels {
+    let resize = match img.is_gray() {
+        true => smallpeg::resize_gray,
+        false => smallpeg::resize_rgb,
+    };
+    let samples = resize(&img.samples, img.width, img.height, new_w, new_h);
+    Pixels::new(new_w, new_h, img.channels, samples).unwrap_or_else(|| img.clone())
 }
 
 pub(crate) enum TwoColor {
@@ -397,14 +362,10 @@ pub(crate) fn recompress_two_color(
     doc: &Document,
     staged: &mut Staged,
     info: &ImageInfo,
-    img: &DynamicImage,
+    img: &Pixels,
     is_soft_mask: bool,
 ) -> TwoColor {
-    let (raw, c): (&[u8], usize) = match img {
-        DynamicImage::ImageRgb8(rgb) => (rgb.as_raw(), 3),
-        DynamicImage::ImageLuma8(g) => (g.as_raw(), 1),
-        _ => return TwoColor::MoreColors,
-    };
+    let (raw, c) = (&img.samples, usize::from(img.channels));
     let mut colors: Vec<&[u8]> = Vec::with_capacity(2);
     for px in raw.chunks_exact(c) {
         if !colors.contains(&px) {
@@ -500,33 +461,31 @@ fn flate_or_raw(samples: Vec<u8>) -> (Vec<u8>, Option<&'static [u8]>) {
 /// The mask is read as it is in the file (any size; sampled nearest), and
 /// only an 8-bit gray mask that decodes cleanly is used. /Matte masks never
 /// get here (the pair code keeps their samples consistent instead).
-pub(crate) fn bleed_under_soft_mask(doc: &Document, id: ObjectId, img: &mut DynamicImage) -> bool {
+pub(crate) fn bleed_under_soft_mask(doc: &Document, id: ObjectId, img: &mut Pixels) -> bool {
     let Ok(Object::Stream(s)) = doc.get_object(id) else {
         return false;
     };
     let Ok(Object::Reference(mask_id)) = s.dict.get(b"SMask") else {
         return false;
     };
-    let Ok(DynamicImage::ImageLuma8(mask)) = decode_samples(doc, *mask_id) else {
+    let Ok(mask) = decode_samples(doc, *mask_id) else {
         return false;
     };
-    let (w, h) = (img.width() as usize, img.height() as usize);
-    let (mw, mh) = (mask.width() as usize, mask.height() as usize);
+    if !mask.is_gray() {
+        return false;
+    }
+    let (w, h) = (img.width as usize, img.height as usize);
+    let (mw, mh) = (mask.width as usize, mask.height as usize);
     let hidden: Vec<bool> = (0..w * h)
         .map(|i| {
             let (x, y) = (i % w, i / w);
-            mask.as_raw()[(y * mh / h) * mw + x * mw / w] == 0
+            mask.samples[(y * mh / h) * mw + x * mw / w] == 0
         })
         .collect();
     if !hidden.contains(&true) || !hidden.contains(&false) {
         return false;
     }
-    let (pixels, c): (&mut [u8], usize) = match img {
-        DynamicImage::ImageRgb8(rgb) => (&mut **rgb, 3),
-        DynamicImage::ImageLuma8(g) => (&mut **g, 1),
-        _ => return false,
-    };
-    bleed(pixels, w, h, c, hidden);
+    bleed(&mut img.samples, w, h, img.channels.into(), hidden);
     true
 }
 
@@ -814,8 +773,8 @@ mod tests {
         assert!(m.get(b"Matte").is_ok());
         assert_eq!(p.get(b"SMask").unwrap(), &Object::Reference(mask_id));
         // The rewritten pair decodes at the new size.
-        assert_eq!(decode_samples(&doc, id).unwrap().width(), 15);
-        assert_eq!(decode_samples(&doc, mask_id).unwrap().width(), 15);
+        assert_eq!(decode_samples(&doc, id).unwrap().width, 15);
+        assert_eq!(decode_samples(&doc, mask_id).unwrap().width, 15);
     }
 
     #[test]

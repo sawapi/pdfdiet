@@ -2,7 +2,7 @@
 //! and the encoder settings for re-encoded images.
 
 use crate::model::{Dictionary, Document, Object, Stream};
-use image::DynamicImage;
+use crate::pixels::Pixels;
 
 use crate::decode::{
     MAX_PIXELS, decode_is_default, decode_parms_understood, expand_indices, indexed_palette,
@@ -396,8 +396,8 @@ pub(crate) enum ChromaClass {
     SharpColor,
 }
 
-pub(crate) fn classify_chroma(rgb: &image::RgbImage) -> ChromaClass {
-    let (w, h) = rgb.dimensions();
+pub(crate) fn classify_chroma(rgb: &Pixels) -> ChromaClass {
+    let (w, h) = (rgb.width, rgb.height);
     let total = (w as u64) * (h as u64);
     let mut colored = 0u64;
     let mut edge_acc = 0u64;
@@ -405,7 +405,7 @@ pub(crate) fn classify_chroma(rgb: &image::RgbImage) -> ChromaClass {
     for y in 0..h {
         let mut prev: Option<(i32, i32)> = None;
         for x in 0..w {
-            let p = rgb.get_pixel(x, y).0;
+            let p = rgb.rgb(x, y);
             let (r, g, b) = (p[0] as i32, p[1] as i32, p[2] as i32);
             let spread = r.max(g).max(b) - r.min(g).min(b);
             if spread > 12 {
@@ -446,7 +446,7 @@ enum Seen {
 /// directions and disappears in them, a mark or a tint does not. In gray
 /// images the average of a block is off by 6 at most, in one with a thin line
 /// of a pen or a seal by 60 and more.
-fn color_seen(rgb: &image::RgbImage) -> Seen {
+fn color_seen(rgb: &Pixels) -> Seen {
     const SIDE: u32 = 8;
     const MARK: f64 = 12.0;
     // The eye tells smaller differences apart on a large area.
@@ -455,7 +455,7 @@ fn color_seen(rgb: &image::RgbImage) -> Seen {
         // Against green.
         (red.max(blue).max(0) - red.min(blue).min(0)) as f64 / count as f64
     };
-    let (w, h) = rgb.dimensions();
+    let (w, h) = (rgb.width, rgb.height);
     let (mut red, mut blue) = (0i64, 0i64);
     for top in (0..h).step_by(SIDE as usize) {
         for left in (0..w).step_by(SIDE as usize) {
@@ -467,7 +467,7 @@ fn color_seen(rgb: &image::RgbImage) -> Seen {
             let (mut block_red, mut block_blue, mut count) = (0i64, 0i64, 0i64);
             for y in y..(y + SIDE).min(h) {
                 for x in x..(x + SIDE).min(w) {
-                    let [r, g, b] = rgb.get_pixel(x, y).0.map(i64::from);
+                    let [r, g, b] = rgb.rgb(x, y).map(i64::from);
                     block_red += r - g;
                     block_blue += b - g;
                     count += 1;
@@ -495,35 +495,71 @@ fn color_seen(rgb: &image::RgbImage) -> Seen {
 /// configuration the encoder-swap acceptance tests were run under).
 /// Smooth color images get 4:2:0 chroma subsampling (like every camera);
 /// images with sharp chroma edges keep full chroma resolution.
-pub(crate) fn encode_jpeg(img: &DynamicImage, quality: u8, sharp_chroma: bool) -> Option<Vec<u8>> {
-    if img.width() > u16::MAX as u32 || img.height() > u16::MAX as u32 {
+pub(crate) fn encode_jpeg(img: &Pixels, quality: u8, sharp_chroma: bool) -> Option<Vec<u8>> {
+    if img.width > u16::MAX as u32 || img.height > u16::MAX as u32 {
         return None;
     }
     let enc = smallpeg::Encoder::new(quality)
         .progressive(false)
         .quant_preset(smallpeg::QuantPreset::AnnexK);
-    let jpeg = match img {
-        DynamicImage::ImageLuma8(g) => enc.encode_gray(g.as_raw(), img.width(), img.height()),
-        _ => {
-            let sampling = if sharp_chroma {
-                smallpeg::Sampling::S444
-            } else {
-                smallpeg::Sampling::S420
-            };
-            // Borrow RGB samples directly; only other layouts are converted.
-            let converted;
-            let raw = match img {
-                DynamicImage::ImageRgb8(rgb) => rgb.as_raw(),
-                _ => {
-                    converted = img.to_rgb8();
-                    converted.as_raw()
-                }
-            };
-            enc.sampling(sampling)
-                .encode_rgb(raw, img.width(), img.height())
-        }
+    let jpeg = if img.is_gray() {
+        enc.encode_gray(&img.samples, img.width, img.height)
+    } else {
+        let sampling = if sharp_chroma {
+            smallpeg::Sampling::S444
+        } else {
+            smallpeg::Sampling::S420
+        };
+        enc.sampling(sampling)
+            .encode_rgb(&img.samples, img.width, img.height)
     };
     huffman_symbols_baseline(&jpeg).then_some(jpeg)
+}
+
+/// Whether viewers agree on what the three components of a JPEG are: YCbCr, or
+/// red, green and blue. The usual hints are an Adobe segment, a JFIF segment
+/// and components named R, G and B. Where these contradict each other, or only
+/// the names say RGB, some go by one and some by another.
+pub(crate) fn colors_are_sure(jpeg: &[u8]) -> bool {
+    let (mut has_jfif, mut adobe, mut is_named_rgb) = (false, None, false);
+    let mut rest = jpeg.get(2..).unwrap_or_default();
+    while let [0xFF, marker, after @ ..] = rest {
+        match marker {
+            // A byte to fill up.
+            0xFF => {
+                rest = &rest[1..];
+                continue;
+            }
+            // Without a length.
+            0x01 | 0xD0..=0xD7 => {
+                rest = after;
+                continue;
+            }
+            0xDA => break,
+            _ => {}
+        }
+        let len = after
+            .first_chunk()
+            .map_or(0, |&len| u16::from_be_bytes(len));
+        let Some(segment) = after.get(2..len.into()) else {
+            return false;
+        };
+        match marker {
+            0xE0 => has_jfif |= segment.starts_with(b"JFIF\0"),
+            0xEE if segment.starts_with(b"Adobe") => adobe = segment.get(11).copied(),
+            0xC0..=0xC2 => {
+                let names = segment.get(6..).unwrap_or_default().chunks(3);
+                is_named_rgb = names.map(|component| component[0]).eq(*b"RGB");
+            }
+            _ => {}
+        }
+        rest = &after[len.into()..];
+    }
+    match adobe {
+        None => !is_named_rgb,
+        Some(0) => is_named_rgb && !has_jfif,
+        Some(_) => true,
+    }
 }
 
 /// Do the JPEG's Huffman tables stay within what baseline decoders accept?
@@ -585,6 +621,55 @@ mod tests {
 
     use crate::decode::tests::doc_with_image;
 
+    fn from_fn(w: u32, h: u32, mut pixel: impl FnMut(u32, u32) -> [u8; 3]) -> Pixels {
+        let all = (0..h).flat_map(|y| (0..w).map(move |x| (x, y)));
+        let samples = all.flat_map(|(x, y)| pixel(x, y)).collect();
+        Pixels::new(w, h, 3, samples).unwrap()
+    }
+
+    /// A JPEG up to its first scan, with these segments and component names.
+    fn header(segments: &[(u8, &[u8])], names: &[u8]) -> Vec<u8> {
+        let mut frame = vec![8, 0, 8, 0, 8, names.len() as u8];
+        frame.extend(names.iter().flat_map(|&name| [name, 0x11, 0]));
+        let mut jpeg = vec![0xFF, 0xD8];
+        for (marker, data) in segments.iter().copied().chain([(0xC0, &frame[..])]) {
+            jpeg.extend([0xFF, marker]);
+            jpeg.extend((data.len() as u16 + 2).to_be_bytes());
+            jpeg.extend(data);
+        }
+        jpeg.extend([0xFF, 0xDA]);
+        jpeg
+    }
+
+    #[test]
+    fn colors_are_sure_where_all_hints_agree() {
+        let jfif = (0xE0, &b"JFIF\0\x01\x02\0\0\x01\0\x01\0\0"[..]);
+        let adobe = |transform: u8| [&b"Adobe\0\x64\0\0\0\0"[..], &[transform]].concat();
+        let (rgb, ycc) = (adobe(0), adobe(1));
+        let (rgb, ycc) = ((0xEE, &rgb[..]), (0xEE, &ycc[..]));
+        let sure = |segments: &[_], names| colors_are_sure(&header(segments, names));
+        for (segments, by_number, by_name) in [
+            (&[][..], true, false),
+            (&[jfif], true, false),
+            (&[ycc], true, true),
+            (&[jfif, ycc], true, true),
+            (&[rgb], false, true),
+            (&[jfif, rgb], false, false),
+            (&[rgb, jfif], false, false),
+        ] {
+            assert_eq!(sure(segments, b"\x01\x02\x03"), by_number, "{segments:?}");
+            assert_eq!(sure(segments, b"RGB"), by_name, "{segments:?}");
+        }
+        // Bytes to fill up, and a marker without a length, change nothing.
+        let mut filled = header(&[rgb], b"RGB");
+        filled.splice(2..2, [0xFF, 0x01, 0xFF, 0xFF]);
+        assert!(colors_are_sure(&filled));
+        // A segment that is longer than the file, or shorter than its length.
+        assert!(!colors_are_sure(&header(&[ycc], b"RGB")[..8]));
+        assert!(!colors_are_sure(&[0xFF, 0xD8, 0xFF, 0xEE, 0, 1, 0, 0]));
+        colors_are_sure(&[]);
+    }
+
     #[test]
     fn small_marks_and_tints_are_color() {
         // A scan: paper with noise of all colors, and lines of black text.
@@ -595,7 +680,7 @@ mod tests {
                     state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
                     (state >> 16) as i32 % (2 * grain + 1) - grain
                 };
-                let image = image::RgbImage::from_fn(w, h, |x, y| {
+                let image = from_fn(w, h, |x, y| {
                     let base = if mark(x, y) {
                         [200, 40, 40]
                     } else if y % 20 < 8 && x % 6 < 3 {
@@ -603,7 +688,7 @@ mod tests {
                     } else {
                         paper
                     };
-                    image::Rgb(base.map(|value| (value + noise()).clamp(0, 255) as u8))
+                    base.map(|value| (value + noise()).clamp(0, 255) as u8)
                 });
                 match classify_chroma(&image) {
                     ChromaClass::Gray => "gray",
@@ -625,8 +710,8 @@ mod tests {
         assert_eq!(page(1003, 805, paper, 4, &line), "sharp");
         // Next to nothing at the edges, where only one line is left for a block.
         for (w, h) in [(1001, 8), (8, 1001)] {
-            let image = image::RgbImage::from_fn(w, h, |x, y| {
-                image::Rgb([if x.max(y) == 1000 { 214 } else { 200 }, 200, 200])
+            let image = from_fn(w, h, |x, y| {
+                [if x.max(y) == 1000 { 214 } else { 200 }, 200, 200]
             });
             assert!(matches!(color_seen(&image), Seen::Nothing));
         }

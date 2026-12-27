@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+### All builds
+
+- **JPEG images are read by smallpeg now.** Images that are recompressed come
+  out very slightly different; on average they are as close to the original as
+  before.
+- JPEGs whose chroma has a higher resolution than their luma, which are rare,
+  no longer come out garbled.
+- JPEGs whose colors viewers do not agree on (a header that says RGB in one
+  place and YCbCr in another, for example) are no longer recompressed, which
+  changed their colors in some viewers.
+- JPEGs that are damaged or cut off are left as they are. Before, the damage
+  could look different afterwards. Those that lack only the marker at their
+  end are still recompressed.
+- The WebAssembly module is 15% smaller. Very large JPEGs take
+  more memory: about 1.2 GB for 98 megapixels, up from 0.5 GB.
+
+### Rust crate
+
+- The library needs 3 other crates, not 11: the image crate and what it
+  needed are gone.
+
 ## 0.8.0
 
 ### All builds
