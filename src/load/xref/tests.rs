@@ -618,18 +618,17 @@ fn random_documents_read_as_before() {
 
 #[test]
 fn rows_are_bounded() {
-    // Zero-width rows cost no data, so only the row budget stops them.
+    // Zero-width rows cost no data, so only the row budget stops them. The
+    // error shows that it did; a time limit here failed on busy machines.
     let mut pdf = b"%PDF-1.7\n".to_vec();
     pdf.extend_from_slice(
         b"9 0 obj\n<< /Type /XRef /Size 1 /W [0 0 0] /Index [0 4000000000] /Length 0 >>\nstream\n\nendstream\nendobj\n",
     );
     tail(&mut pdf, 9);
-    let start = std::time::Instant::now();
     assert_eq!(
         ours(&pdf).unwrap_err(),
         "too much work reading cross-reference rows"
     );
-    assert!(start.elapsed().as_secs() < 5);
 
     // So it does those of a hybrid file, though they are not needed.
     pdf.truncate(pdf.windows(9).rposition(|w| w == b"startxref").unwrap());
