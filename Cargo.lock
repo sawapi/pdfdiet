@@ -642,9 +642,9 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "smallpeg"
-version = "0.18.1"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9688479fd1c5842c43bc705fc2d4956d7ac5dbcad06e90586145866bcfa67c54"
+checksum = "b51dab67fb8bd1d74950c0916021095c91adfe984b38919bb23fdbdf790cb0b8"
 
 [[package]]
 name = "stringprep"

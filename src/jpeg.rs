@@ -878,6 +878,43 @@ mod tests {
         assert!(huffman_symbols_baseline(&bad));
     }
 
+    /// macOS shows some RGB files in other colors if the components are
+    /// numbered 1, 2, 3 instead of 0, 1, 2.
+    #[test]
+    fn optimizing_keeps_the_component_ids() {
+        let px: Vec<u8> = (0..32 * 32 * 3).map(|i| (i * 7 % 251) as u8).collect();
+        let mut jpeg = smallpeg::Encoder::new(80)
+            .progressive(false)
+            .encode_rgb(&px, 32, 32);
+        let find = |jpeg: &[u8], marker| jpeg.windows(2).position(|w| w == [0xFF, marker]);
+        let ids = |jpeg: &[u8]| {
+            let frame = find(jpeg, 0xC0).unwrap() + 10;
+            let scan = find(jpeg, 0xDA).unwrap() + 5;
+            [0, 1, 2].map(|i| (jpeg[frame + i * 3], jpeg[scan + i * 2]))
+        };
+        assert_eq!(ids(&jpeg), [(1, 1), (2, 2), (3, 3)]);
+        let (frame, scan) = (find(&jpeg, 0xC0).unwrap(), find(&jpeg, 0xDA).unwrap());
+        for i in 0..3 {
+            jpeg[frame + 10 + i * 3] = i as u8;
+            jpeg[scan + 5 + i * 2] = i as u8;
+        }
+        // The Huffman tables twice, so that there is something to save.
+        let tables = find(&jpeg, 0xC4).unwrap();
+        let len = usize::from(u16::from_be_bytes([jpeg[tables + 2], jpeg[tables + 3]]));
+        let again = jpeg[tables..tables + 2 + len].to_vec();
+        jpeg.splice(tables..tables, again);
+
+        let (mut doc, id) = doc_with_image(|d| d.set("Filter", "DCTDecode"), &jpeg);
+        let info = crate::collect_images(&doc).remove(0);
+        let mut staged = Staged::default();
+        assert!(try_lossless_jpeg_optimize(&doc, &mut staged, &info).is_some());
+        staged.apply(&mut doc);
+        let after = &doc.get_object(id).unwrap().as_stream().unwrap().content;
+        assert!(after.len() < jpeg.len());
+        assert_eq!(ids(after), [(0, 0), (1, 1), (2, 2)]);
+        assert!(is_same_picture(&jpeg, after));
+    }
+
     #[test]
     fn jpeg_metadata_is_stripped_losslessly_and_only_on_request() {
         let px: Vec<u8> = (0..32 * 32 * 3).map(|i| (i * 7 % 251) as u8).collect();
