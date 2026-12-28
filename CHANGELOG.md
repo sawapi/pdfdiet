@@ -13,8 +13,8 @@
 - JPEGs that are only packed better, without a loss, keep the numbers of their
   color components. Some RGB images were shown in other colors on macOS
   afterwards.
-- Very large JPEGs take up to 7% less time and about 100 MB less memory (at 98
-  megapixels), with the same output (smallpeg 0.19).
+- Very large JPEGs take up to 7% less time, with the same output. Reducing
+  their resolution also takes less memory (smallpeg 0.19).
 - An entry `/DP` or `/F` left over from the cross-reference stream or trailer
   of the file read no longer makes the document unreadable for viewers that go
   by it.
