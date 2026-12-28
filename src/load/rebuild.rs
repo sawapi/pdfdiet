@@ -325,7 +325,7 @@ fn has_gap(syntax: &[u8]) -> bool {
 }
 
 /// Where the whitespace at `p` ends.
-fn blanks(buf: &[u8], p: usize) -> usize {
+pub(super) fn blanks(buf: &[u8], p: usize) -> usize {
     p + buf[p..].iter().take_while(|&&c| is_whitespace(c)).count()
 }
 
@@ -342,7 +342,7 @@ fn number_at<T: std::str::FromStr>(buf: &[u8], p: usize) -> Option<(T, usize)> {
 }
 
 /// The number and generation in the `N G obj` at `p`, and where it ends.
-fn header_at(buf: &[u8], p: usize) -> Option<(ObjectId, usize)> {
+pub(super) fn header_at(buf: &[u8], p: usize) -> Option<(ObjectId, usize)> {
     let (number, end) = number_at(buf, p)?;
     let p = blanks(buf, end);
     let (generation, q) = number_at(buf, p)?;

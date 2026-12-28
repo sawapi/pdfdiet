@@ -233,6 +233,25 @@ fn an_update_that_is_cut_off_does_not_bring_the_old_revision_back() {
     assert_eq!(ends(b"\n%%EOF\n<html>"), Some(xref));
     assert_eq!(ends(b"\r\n  \n"), Some(xref));
     assert_eq!(ends(b"\n<html>"), None);
+    // Text is no update, whatever its words are, nor is another document.
+    for text in [
+        "Warning: readfile(/x): failed to open stream: No such file",
+        "Content-Type: application/octet-stream",
+        "Cannot use object of type stdClass, see xref and trailer",
+        "%PDF-1.5\n1 0 obj\n<< >>\nendobj\n",
+    ] {
+        let tail = format!("\n%%EOF\n{text}");
+        assert_eq!(ends(tail.as_bytes()), Some(xref), "{text}");
+    }
+    for update in [
+        "% by X\r\n9 0 obj\n<<",
+        "\0 9  0\nobj",
+        "xref\n0 1",
+        "\nendstream\n",
+    ] {
+        let tail = format!("\n%%EOF\n{update}");
+        assert_eq!(ends(tail.as_bytes()), None, "{update}");
+    }
 }
 
 #[test]

@@ -22,6 +22,7 @@ use std::collections::HashSet;
 use crate::model::{Dictionary, Object, Stream, Xref, XrefEntry};
 
 use super::parse::{ParseError, Parser};
+use super::rebuild::{blanks, header_at};
 use super::{Limits, LoadError, inflate};
 
 /// Rows of every cross-reference section of one document, read or skipped.
@@ -247,10 +248,7 @@ fn xref_start(buf: &[u8], lenient: bool) -> Result<usize, LoadError> {
                 false => Err(LoadError::Start),
             };
         }
-        if [&b" obj"[..], b"endobj", b"stream", b"xref", b"trailer"]
-            .iter()
-            .any(|word| last(buf, word, after).is_some())
-        {
+        if goes_on(buf, after) {
             return Err(LoadError::Start);
         }
     }
@@ -264,6 +262,24 @@ fn xref_start(buf: &[u8], lenient: bool) -> Result<usize, LoadError> {
         return Err(LoadError::Start);
     }
     Ok(value)
+}
+
+/// Whether a document goes on at `p`, after an `%%EOF`: with an update, or
+/// with the end of a stream that has a whole document in it. Other text may
+/// follow a document, even one that talks about objects and streams.
+fn goes_on(buf: &[u8], mut p: usize) -> bool {
+    loop {
+        p = blanks(buf, p);
+        let rest = &buf[p..];
+        // Another document is no update.
+        if !rest.starts_with(b"%") || rest.starts_with(b"%PDF-") {
+            return header_at(buf, p).is_some()
+                || rest.starts_with(b"xref")
+                || rest.starts_with(b"endstream");
+        }
+        let line = rest.iter().take_while(|c| !matches!(c, b'\r' | b'\n'));
+        p += line.count();
+    }
 }
 
 /// The number on the line after the one `p` is on, and where it ends.
