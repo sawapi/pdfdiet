@@ -321,6 +321,7 @@ fn store_program(target: &mut Stream, packed: Stream, raw_len: usize) {
         target.dict.remove(b"Filter");
     }
     target.dict.remove(b"DecodeParms");
+    target.dict.remove(b"DP");
     target.dict.set("Length", packed.content.len() as i64);
     target.set_content(packed.content);
     target.allows_compression = false;

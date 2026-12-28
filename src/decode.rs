@@ -58,7 +58,7 @@ fn is_cmyk_object(doc: &Document, cs: &Object) -> bool {
 /// DecodeParms are refused: their parameters' positions would have to be
 /// matched to the layers.
 pub(crate) fn inflate_dct_wrapper(stream: &Stream) -> Option<Vec<u8>> {
-    if stream.dict.get(b"DecodeParms").is_ok() {
+    if crate::filters::has_params(&stream.dict) {
         return None;
     }
     let mut dict = Dictionary::new();
@@ -370,6 +370,10 @@ pub(crate) fn decode_is_default(doc: &Document, dict: &Dictionary) -> bool {
 /// (/ColorTransform) always count as not understood. Writers that replace
 /// the samples must remove /DecodeParms.
 pub(crate) fn decode_parms_understood(doc: &Document, dict: &Dictionary) -> bool {
+    // Left there if it could not be made sense of.
+    if dict.has(b"DP") {
+        return false;
+    }
     let Ok(obj) = dict.get(b"DecodeParms") else {
         return true;
     };
@@ -583,6 +587,10 @@ pub(crate) mod tests {
             decode_image(&doc, id),
             Err("has DecodeParms (predictor / color transform)")
         );
+        // Those that were left in the short form.
+        let short = |d: &mut Dictionary| d.set("DP", Object::Dictionary(Dictionary::new()));
+        let (doc, id) = doc_with_image(short, &[0u8; 48]);
+        assert!(decode_image(&doc, id).is_err());
         // Empty parameters, or Predictor 1, change nothing.
         for predictor in [None, Some(1i64)] {
             let (doc, id) = doc_with_image(
