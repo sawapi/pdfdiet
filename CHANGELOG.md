@@ -33,8 +33,8 @@
   longer makes the font unreadable.
 - Content that is not compressed but has parameters for a filter no longer
   becomes unreadable if these are unusual.
-- The WebAssembly module is 15% smaller. Very large JPEGs take
-  more memory: about 1.2 GB for 98 megapixels, up from 0.5 GB.
+- The WebAssembly module is about 15% smaller. Very large JPEGs take up to
+  about a fifth more time; memory is about the same or less.
 
 ### Rust crate
 
