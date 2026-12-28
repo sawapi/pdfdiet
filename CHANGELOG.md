@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### All builds
+
+- Encrypted documents with a stream that has a filter of its own for this
+  (`/Crypt`) and its parameters in the short form `/DP` are decrypted right.
+  Before, the content of that stream, or the parameters of its other filters,
+  could come out wrong.
+- An entry `/DP` left over from the file read no longer makes the document
+  unreadable for viewers that go by it.
+
 ## 0.9.0
 
 ### All builds

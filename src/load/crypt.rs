@@ -448,7 +448,9 @@ impl Decryptor {
                 self.streams
             });
         };
-        let params = match entry(&stream.dict, b"DecodeParms") {
+        // Some viewers read the short key too, if there is no other.
+        let params = entry(&stream.dict, b"DecodeParms").filter(|o| !matches!(o, Object::Null));
+        let params = match params.or_else(|| entry(&stream.dict, b"DP")) {
             Some(Object::Array(params)) => params.get(place).and_then(follow),
             params => params,
         };
@@ -480,12 +482,21 @@ fn remove_crypt_filter(dict: &mut Dictionary) {
     let Some(place) = place else {
         return;
     };
+    // The short key counts only if there is no other.
+    let key = match dict.get(b"DecodeParms") {
+        Err(_) | Ok(Object::Null) => &b"DP"[..],
+        Ok(_) => {
+            dict.remove(b"DP");
+            b"DecodeParms"
+        }
+    };
     if others == 0 {
         dict.remove(b"Filter");
         dict.remove(b"DecodeParms");
+        dict.remove(b"DP");
         return;
     }
-    match dict.get_mut(b"DecodeParms") {
+    match dict.get_mut(key) {
         Ok(Object::Array(params)) if place < params.len() => {
             params.remove(place);
         }
@@ -493,7 +504,7 @@ fn remove_crypt_filter(dict: &mut Dictionary) {
         Ok(Object::Reference(_)) => return,
         // The one dictionary is what /Crypt read.
         Ok(Object::Dictionary(_)) => {
-            dict.remove(b"DecodeParms");
+            dict.remove(key);
         }
         _ => {}
     }

@@ -558,13 +558,26 @@ fn valid_documents_decrypt_whole() {
                 "/Filter [/ASCIIHexDecode /Crypt] /DecodeParms [null << /Name /Identity >>]",
             ),
             (6, "/Filter /Crypt /DecodeParms << /Name /Identity >>"),
+            (9, "/Filter /Crypt /DP << /Name /Identity >>"),
+            (
+                10,
+                "/Filter /Crypt /DecodeParms << /Name /Identity >> /DP << /Name /StdCF >>",
+            ),
         ] {
             w.plain_stream(n, dict, b"616263>", None);
         }
         // One that says it is, and one with `endobj` in what is stored.
         if scheme.is_none_or(|scheme| scheme.dictionary.get(b"CF").is_ok()) {
-            let dict = "/Filter [/Crypt] /DecodeParms [<< /Name /StdCF >>]";
-            w.stream(7, dict, b"data", None);
+            for (n, dict) in [
+                (7, "/Filter [/Crypt] /DecodeParms [<< /Name /StdCF >>]"),
+                (11, "/Filter [/Crypt] /DP [<< /Name /StdCF >>]"),
+                (
+                    12,
+                    "/Filter /Crypt /DecodeParms null /DP << /Name /StdCF >>",
+                ),
+            ] {
+                w.stream(n, dict, b"data", None);
+            }
         }
         w.plain_stream(8, "/Filter /Crypt", b"1 0 obj endobj endstream", None);
         w.pdf.finish()
@@ -921,13 +934,14 @@ fn crypt_filters_are_taken_out() {
         ),
         ("[]", "", "[]", ""),
     ];
-    let dictionary = |filter: &str, params: &str| {
+    let dictionary = |filter: &str, keys: &[&str], params: &str| {
         let mut pdf = Pdf::new();
         let entry = |key: &str, value: &str| match value {
             "" => String::new(),
             value => format!("/{key} {value} "),
         };
-        let (filter, params) = (entry("Filter", filter), entry("DecodeParms", params));
+        let filter = entry("Filter", filter);
+        let params: String = keys.iter().map(|key| entry(key, params)).collect();
         pdf.object(1, format!("<< {filter}{params}>>").as_bytes());
         load(&pdf.finish()).unwrap().objects[&(1, 0)]
             .as_dict()
@@ -935,9 +949,15 @@ fn crypt_filters_are_taken_out() {
             .clone()
     };
     for (filter, params, filter_after, params_after) in cases {
-        let mut dict = dictionary(filter, params);
-        super::remove_crypt_filter(&mut dict);
-        assert_eq!(dict, dictionary(filter_after, params_after), "{filter}");
+        for keys in [&["DecodeParms"][..], &["DP"], &["DecodeParms", "DP"]] {
+            let mut dict = dictionary(filter, keys, params);
+            super::remove_crypt_filter(&mut dict);
+            // The short key does not count if there is another.
+            let is_changed = filter != filter_after;
+            let keys = if is_changed { &keys[..1] } else { keys };
+            let after = dictionary(filter_after, keys, params_after);
+            assert_eq!(dict, after, "{filter} {keys:?}");
+        }
     }
 }
 

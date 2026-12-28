@@ -204,6 +204,7 @@ fn xref_stream(mut trailer: Dictionary, rows: &BTreeMap<u32, Row>) -> Stream {
     // Of the stream the trailer was read from.
     trailer.remove(b"Filter");
     trailer.remove(b"DecodeParms");
+    trailer.remove(b"DP");
 
     // Rows that differ little from the one before compress far better as
     // the differences.

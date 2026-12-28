@@ -44,6 +44,7 @@ fn same(doc: &Document) -> Vec<u8> {
                 "Length",
                 "Filter",
                 "DecodeParms",
+                "DP",
             ] {
                 read.trailer.remove(key.as_bytes());
             }
@@ -284,6 +285,7 @@ fn entries_of_the_stream_read_do_not_stay() {
         doc.trailer.set("Filter", "ASCIIHexDecode");
         let mut parms = Dictionary::new();
         parms.set("Predictor", 2);
+        doc.trailer.set("DP", parms.clone());
         doc.trailer.set("DecodeParms", parms);
         let out = same(&doc);
         assert_eq!(count(&out, b"ASCIIHex") + count(&out, b"/Predictor 2"), 0);
