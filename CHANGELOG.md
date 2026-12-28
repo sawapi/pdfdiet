@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.1
 
 ### All builds
 
@@ -17,11 +17,11 @@
   the first scan, or has a value that is not defined for CMYK are no longer
   recompressed, which changed their colors in some viewers. JPEGs with stray
   bytes in their header are left as they are.
-- Very large JPEGs take up to 7% less time, with the same output. Reducing
-  their resolution also takes less memory (smallpeg 0.19).
 - An entry `/DP` or `/F` left over from the cross-reference stream or trailer
   of the file read no longer makes the document unreadable for viewers that go
   by it.
+- Very large JPEGs take up to 7% less time, with the same output. Reducing
+  their resolution also takes less memory (smallpeg 0.19).
 
 ## 0.9.0
 
