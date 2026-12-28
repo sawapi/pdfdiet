@@ -75,7 +75,7 @@ pub(crate) fn read(input: &[u8], parser: &mut Parser) -> Result<Sections, LoadEr
     let start = document_start(input);
     let buf = &input[start..];
     let (version, binary_mark) = head(buf)?;
-    let xref_start = xref_start(buf)?;
+    let xref_start = xref_start(buf, parser.lenient)?;
     if xref_start > buf.len() {
         return Err(LoadError::Start);
     }
@@ -229,33 +229,33 @@ fn last(buf: &[u8], pattern: &[u8], from: usize) -> Option<usize> {
 
 /// The offset after `startxref`, which must sit within 25 bytes before the
 /// last `%%EOF` of the last 512 bytes.
-fn xref_start(buf: &[u8]) -> Result<usize, LoadError> {
+///
+/// When `lenient`, one that comes after that `%%EOF` counts instead: the end
+/// of the file is gone, and what ends in `%%EOF` is only an older revision. If
+/// there is just something else of an update there, no offset is right.
+fn xref_start(buf: &[u8], lenient: bool) -> Result<usize, LoadError> {
     let eof = last(buf, b"%%EOF", buf.len() - buf.len().min(512))
         .filter(|&eof| eof > 25)
         .ok_or(LoadError::Start)?;
-    let at = last(&buf[..eof], b"startxref", eof - 25).ok_or(LoadError::Start)?;
-    let mut p = at + 9;
-    if buf.get(p) == Some(&b' ') {
-        p += 1;
-    }
-    p = eol(buf, p).ok_or(LoadError::Start)?;
-    while buf.get(p) == Some(&b' ') {
-        p += 1;
-    }
-    let signed = p + usize::from(matches!(buf.get(p), Some(b'+' | b'-')));
-    let end = signed
-        + buf[signed..]
+    if lenient {
+        let after = eof + 5;
+        if let Some(at) = last(buf, b"startxref", after) {
+            let (value, p) = offset_at(buf, at + 9).ok_or(LoadError::Start)?;
+            let rest = buf[p..].trim_ascii();
+            return match b"%%EOF".starts_with(rest) {
+                true => Ok(value),
+                false => Err(LoadError::Start),
+            };
+        }
+        if [&b" obj"[..], b"endobj", b"stream", b"xref", b"trailer"]
             .iter()
-            .take_while(|c| c.is_ascii_digit())
-            .count();
-    if end == signed {
-        return Err(LoadError::Start);
+            .any(|word| last(buf, word, after).is_some())
+        {
+            return Err(LoadError::Start);
+        }
     }
-    let value: i64 = std::str::from_utf8(&buf[p..end])
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .ok_or(LoadError::Start)?;
-    p = end;
+    let at = last(&buf[..eof], b"startxref", eof - 25).ok_or(LoadError::Start)?;
+    let (value, mut p) = offset_at(buf, at + 9).ok_or(LoadError::Start)?;
     while buf.get(p) == Some(&b' ') {
         p += 1;
     }
@@ -263,8 +263,27 @@ fn xref_start(buf: &[u8]) -> Result<usize, LoadError> {
     if !buf[p..].starts_with(b"%%EOF") {
         return Err(LoadError::Start);
     }
+    Ok(value)
+}
+
+/// The number on the line after the one `p` is on, and where it ends.
+fn offset_at(buf: &[u8], mut p: usize) -> Option<(usize, usize)> {
+    if buf.get(p) == Some(&b' ') {
+        p += 1;
+    }
+    p = eol(buf, p)?;
+    while buf.get(p) == Some(&b' ') {
+        p += 1;
+    }
+    let signed = p + usize::from(matches!(buf.get(p), Some(b'+' | b'-')));
+    let digits = buf[signed..].iter().take_while(|c| c.is_ascii_digit());
+    let end = signed + digits.count();
+    if end == signed {
+        return None;
+    }
+    let value: i64 = std::str::from_utf8(&buf[p..end]).ok()?.parse().ok()?;
     // A negative value wraps past the end and is refused there.
-    Ok(value as usize)
+    Some((value as usize, end))
 }
 
 /// The section at `offset`: a table and its trailer, or else a

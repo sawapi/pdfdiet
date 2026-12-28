@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### All builds
+
+- An updated document whose last `%%EOF` is missing or cut off is read in its
+  newest revision. Before, a short update was lost without a word: the output
+  had the content of the revision before. If more of the update is gone, the
+  document is refused.
+
 ## 0.9.1
 
 ### All builds
