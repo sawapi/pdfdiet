@@ -13,6 +13,9 @@
 - JPEGs that are only packed better, without a loss, keep the numbers of their
   color components. Some RGB images were shown in other colors on macOS
   afterwards.
+- JPEGs whose Adobe segment is cut off, contradicts another one, or has a value
+  that is not defined for CMYK are no longer recompressed, which changed their
+  colors in some viewers.
 - Very large JPEGs take up to 7% less time, with the same output. Reducing
   their resolution also takes less memory (smallpeg 0.19).
 - An entry `/DP` or `/F` left over from the cross-reference stream or trailer
