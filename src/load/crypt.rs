@@ -33,6 +33,7 @@ use std::collections::BTreeMap;
 use crate::model::{Dictionary, Object, ObjectId, Stream};
 
 use super::LoadError;
+use crate::filters::{MAX_ALL_ENTRIES, simple_entries};
 use cipher::Rc4;
 use hash::{md5, sha256, sha384, sha512};
 
@@ -48,7 +49,8 @@ const PADDING: [u8; 32] = [
 const MAX_FILTERS: usize = 64;
 const MAX_REFERENCES: usize = 8;
 
-/// Finds an object that a stream's dictionary refers to.
+/// Finds an object that a stream's dictionary refers to, null if there is none;
+/// None if that is not known.
 pub(crate) type Lookup<'a> = &'a dyn Fn(ObjectId) -> Option<&'a Object>;
 
 /// How a crypt filter encrypts.
@@ -281,6 +283,9 @@ pub(crate) struct Decryptor {
     streams: Method,
     /// Streams that are embedded files.
     files: Method,
+    /// Entries of shared filters and parameters that may still be written
+    /// into the dictionaries of streams.
+    room: Cell<usize>,
 }
 
 impl Decryptor {
@@ -317,6 +322,7 @@ impl Decryptor {
             strings: Method::Rc4,
             streams: Method::Rc4,
             files: Method::Rc4,
+            room: Cell::new(MAX_ALL_ENTRIES),
         };
         if !matches!(encrypt.get(b"V"), Ok(Object::Integer(4 | 5))) {
             decryptor.encrypt_metadata = true;
@@ -375,7 +381,7 @@ impl Decryptor {
         }
         self.dictionary(&mut stream.dict, &mut ciphers);
         if stream.dict.has_type(b"Metadata") && !self.encrypt_metadata {
-            remove_crypt_filter(&mut stream.dict);
+            remove_crypt_filter(&mut stream.dict, lookup, &self.room);
             return true;
         }
         let Some(method) = self.stream_method(stream, &|id| lookup(id)) else {
@@ -385,7 +391,7 @@ impl Decryptor {
         let decrypted = ciphers.get(method).apply(&mut content);
         if decrypted {
             stream.set_content(content);
-            remove_crypt_filter(&mut stream.dict);
+            remove_crypt_filter(&mut stream.dict, lookup, &self.room);
         } else {
             stream.content = content;
         }
@@ -422,40 +428,28 @@ impl Decryptor {
     /// How the data of `stream` is encrypted, which its own `/Crypt` filter
     /// may say; None for a method not known.
     fn stream_method<'a>(&self, stream: &'a Stream, lookup: Lookup<'a>) -> Option<Method> {
-        let follow = |mut object: &'a Object| {
-            for _ in 0..MAX_REFERENCES {
-                let Object::Reference(id) = object else {
-                    return Some(object);
-                };
-                object = lookup(*id)?;
-            }
-            None
-        };
-        let entry = |dict: &'a Dictionary, key: &[u8]| dict.get(key).ok().and_then(follow);
-        let is_crypt = |object: &Object| matches!(object, Object::Name(name) if name == b"Crypt");
-        let place = match entry(&stream.dict, b"Filter") {
-            Some(Object::Array(filters)) => filters
-                .iter()
-                .take(MAX_FILTERS)
-                .position(|filter| follow(filter).is_some_and(is_crypt)),
-            Some(filter) => is_crypt(filter).then_some(0),
-            None => None,
-        };
-        let Some(place) = place else {
+        let Some((filter, place)) = crypt_filter(&stream.dict, lookup) else {
             return Some(if stream.dict.has_type(b"EmbeddedFile") {
                 self.files
             } else {
                 self.streams
             });
         };
-        let params = match entry(&stream.dict, b"DecodeParms") {
-            Some(Object::Array(params)) => params.get(place).and_then(follow),
-            params => params,
-        };
+        let is_list = |object: &Object| matches!(object, Object::Array(_));
+        let params = filter_params(&stream.dict, lookup).flatten();
+        // Viewers ignore parameters in a list for a filter that is not, and the
+        // other way round. Those under the usual key are read all the same.
+        let params = params
+            .filter(|(key, params)| *key == PARAMS || is_list(filter) == is_list(params))
+            .and_then(|(_, params)| match params {
+                Object::Array(params) => follow(params.get(place)?, lookup),
+                params => Some(params),
+            });
         let name = match params {
-            Some(Object::Dictionary(params)) => {
-                entry(params, b"Name").and_then(|name| name.as_name().ok())
-            }
+            Some(Object::Dictionary(params)) => params
+                .get(b"Name")
+                .ok()
+                .and_then(|name| follow(name, lookup)?.as_name().ok()),
             _ => None,
         };
         name.and_then(|name| self.filters.get(name).copied())
@@ -463,43 +457,111 @@ impl Decryptor {
     }
 }
 
-/// Take `/Crypt` out of a decrypted stream's filters, with its parameters:
-/// readers may not know what it means without `/Encrypt`, and then do not
-/// show the stream. One written through a reference stays, since others may
-/// share the object.
-fn remove_crypt_filter(dict: &mut Dictionary) {
-    let is_crypt = |object: &Object| matches!(object, Object::Name(name) if name == b"Crypt");
-    let (place, others) = match dict.get(b"Filter") {
-        Ok(Object::Array(filters)) => (
-            filters.iter().position(is_crypt),
-            filters.len().saturating_sub(1),
-        ),
-        Ok(filter) => (is_crypt(filter).then_some(0), 0),
-        Err(_) => return,
-    };
-    let Some(place) = place else {
+/// Take `/Crypt` out of a decrypted stream's filters, with its
+/// parameters: readers may not know what it means without `/Encrypt`, and
+/// then do not show the stream. A list that others may share is written
+/// into the dictionary without it. It stays if that cannot be done.
+fn remove_crypt_filter(dict: &mut Dictionary, lookup: Lookup, room: &Cell<usize>) {
+    let lookup: Lookup = &|id| lookup(id);
+    let Some((filter, place)) = crypt_filter(dict, lookup) else {
         return;
     };
-    if others == 0 {
-        dict.remove(b"Filter");
-        dict.remove(b"DecodeParms");
-        return;
-    }
-    match dict.get_mut(b"DecodeParms") {
-        Ok(Object::Array(params)) if place < params.len() => {
-            params.remove(place);
+    let params = filter_params(dict, lookup);
+    let filters = match filter {
+        Object::Array(filters) if filters.len() > 1 => filters,
+        _ => {
+            // A reference to what could not be read stays, to be noticed.
+            let is_known = params.is_some();
+            dict.remove(b"Filter");
+            if is_known {
+                dict.remove(PARAMS);
+                dict.remove(SHORT_PARAMS);
+            }
+            return;
         }
-        // A list for all filters that is not here to take one from.
-        Ok(Object::Reference(_)) => return,
+    };
+    let Some(params) = params else {
+        return;
+    };
+    let without = |key: &[u8], list: &[Object]| {
+        if let Ok(Object::Reference(_)) = dict.get(key) {
+            if list.len() > MAX_FILTERS {
+                return None;
+            }
+            let entries = list.iter().map(simple_entries).sum::<Option<usize>>()?;
+            room.set(room.get().checked_sub(entries)?);
+        }
+        let mut list = list.to_vec();
+        if place < list.len() {
+            list.remove(place);
+        }
+        Some(Object::Array(list))
+    };
+    let Some(filters) = without(b"Filter", filters) else {
+        return;
+    };
+    let params = match params {
+        Some((key, Object::Array(params))) => match without(key, params) {
+            Some(params) => Some((key, params)),
+            None => return,
+        },
         // The one dictionary is what /Crypt read.
-        Ok(Object::Dictionary(_)) => {
-            dict.remove(b"DecodeParms");
+        None | Some((_, Object::Dictionary(_))) => None,
+        Some((key, other)) => Some((key, other.clone())),
+    };
+    dict.remove(PARAMS);
+    dict.remove(SHORT_PARAMS);
+    dict.set("Filter", filters);
+    if let Some((_, params)) = params {
+        dict.set("DecodeParms", params);
+    }
+}
+
+/// What `object` refers to, None if that is not known.
+fn follow<'a>(mut object: &'a Object, lookup: Lookup<'a>) -> Option<&'a Object> {
+    for _ in 0..MAX_REFERENCES {
+        let Object::Reference(id) = object else {
+            return Some(object);
+        };
+        object = lookup(*id)?;
+    }
+    None
+}
+
+/// The /Filter of a stream with a `/Crypt` filter, and the place of that in it.
+fn crypt_filter<'a>(dict: &'a Dictionary, lookup: Lookup<'a>) -> Option<(&'a Object, usize)> {
+    let is_crypt = |object: &Object| matches!(object, Object::Name(name) if name == b"Crypt");
+    let filter = follow(dict.get(b"Filter").ok()?, lookup)?;
+    let place = match filter {
+        Object::Array(filters) => filters
+            .iter()
+            .take(MAX_FILTERS)
+            .position(|filter| follow(filter, lookup).is_some_and(is_crypt)),
+        filter => is_crypt(filter).then_some(0),
+    };
+    Some((filter, place?))
+}
+
+const PARAMS: &[u8] = b"DecodeParms";
+const SHORT_PARAMS: &[u8] = b"DP";
+
+/// The parameters of a stream's filters and their key: some viewers read the
+/// short one too, and it counts if there is no other. `Some(None)` if there
+/// are none, None if that is not known.
+#[allow(clippy::type_complexity)]
+fn filter_params<'a>(
+    dict: &'a Dictionary,
+    lookup: Lookup<'a>,
+) -> Option<Option<(&'static [u8], &'a Object)>> {
+    for key in [PARAMS, SHORT_PARAMS] {
+        if let Ok(params) = dict.get(key) {
+            match follow(params, lookup)? {
+                Object::Null => {}
+                params => return Some(Some((key, params))),
+            }
         }
-        _ => {}
     }
-    if let Ok(Object::Array(filters)) = dict.get_mut(b"Filter") {
-        filters.remove(place);
-    }
+    Some(None)
 }
 
 /// The crypt filters `/CF` defines.

@@ -319,7 +319,19 @@ pub(crate) fn read_encrypted(
         if let Some(Object::Stream(_)) = objects.get(&id)
             && let Some(mut object) = objects.remove(&id)
         {
-            decryptor.decrypt(id, &mut object, &|id| objects.get(&id));
+            // One that is listed but could not be read is not null.
+            decryptor.decrypt(id, &mut object, &|id| {
+                let is_listed = || match xref.get(id.0) {
+                    Some(XrefEntry::Normal { offset, generation }) => {
+                        *offset > 0 && *generation == id.1
+                    }
+                    Some(XrefEntry::Compressed { .. }) => id.1 == 0,
+                    _ => false,
+                };
+                objects
+                    .get(&id)
+                    .or_else(|| (!is_listed()).then_some(&Object::Null))
+            });
             objects.insert(id, object);
         }
     }
