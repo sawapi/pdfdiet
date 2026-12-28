@@ -568,7 +568,7 @@ pub(crate) fn recompress_bilevel(
     let dict = &stream.dict;
     if matches!(dict.get(b"ImageMask"), Ok(Object::Boolean(true)))
         || dict.get(b"Decode").is_ok()
-        || dict.get(b"DecodeParms").is_ok()
+        || crate::filters::has_params(dict)
         || info.components != Some(1)
     {
         return BilevelOutcome::Unsupported;

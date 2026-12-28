@@ -124,6 +124,11 @@ pub struct CompressOptions {
     /// pixels and the color information (JFIF, ICC, Adobe) are kept byte
     /// for byte. Off by default, as it discards information the author
     /// embedded; PDF viewers never show it.
+    ///
+    /// The log says so if there are JPEGs that may still have some because
+    /// they are damaged, very large or stored in an unusual way. Not looked at are images
+    /// written into the content of a page (inline images), attached files, and
+    /// metadata that the document itself has about an image or as a whole.
     pub strip_jpeg_metadata: bool,
 }
 
@@ -465,16 +470,6 @@ pub(crate) fn compress_document(
         stats.images_recompressed += outcome.recompressed;
     }
 
-    if opts.strip_jpeg_metadata {
-        let (stripped, saved) = strip_jpeg_metadata(doc);
-        if stripped > 0 {
-            stats.log.push(format!(
-                "stripped metadata from {stripped} JPEG images ({saved} bytes)"
-            ));
-        }
-        stats.stream_bytes_saved += saved;
-    }
-
     let (fonts_merged, font_saved) = merge_font_subsets(doc, &mut stats.log);
     stats.fonts_merged = fonts_merged;
     stats.stream_bytes_saved += font_saved;
@@ -514,14 +509,7 @@ pub(crate) fn compress_document(
     // size: the programs are compressed by the document-wide pass.)
     cffsubrs::prune_cff_subrs(doc, &mut stats.log);
 
-    let (deduped, dedup_saved) = dedup_streams(doc);
-    if deduped > 0 {
-        stats.log.push(format!(
-            "merged {deduped} duplicate streams ({dedup_saved} bytes)"
-        ));
-        stats.streams_deduped = deduped;
-        stats.stream_bytes_saved += dedup_saved;
-    }
+    merge_duplicates(doc, &mut stats);
 
     let stripped = strip_piece_info(doc);
     if stripped > 0 {
@@ -538,12 +526,45 @@ pub(crate) fn compress_document(
 
     // Drop objects orphaned by the merges above, then recompress streams.
     prune_unreachable(doc);
+    if opts.strip_jpeg_metadata {
+        let stripped = strip_jpeg_metadata(doc);
+        if stripped.images > 0 {
+            stats.log.push(format!(
+                "stripped metadata from {} JPEG images ({} bytes)",
+                stripped.images, stripped.saved
+            ));
+        }
+        if stripped.unsure > 0 {
+            stats.log.push(format!(
+                "{} JPEG images may still have metadata: they are damaged, not finished, very large or stored in an unusual way",
+                stripped.unsure
+            ));
+        }
+        stats.stream_bytes_saved += stripped.saved;
+        // Images may have differed in their metadata only.
+        if stripped.images > 0 {
+            merge_duplicates(doc, &mut stats);
+            prune_unreachable(doc);
+        }
+    }
     compress_streams(doc);
     // Cross-reference streams require PDF 1.5.
     if doc.version.parse::<f32>().unwrap_or(1.5) < 1.5 {
         doc.version = "1.5".into();
     }
     Ok(stats)
+}
+
+/// Merge streams that are the same.
+fn merge_duplicates(doc: &mut Document, stats: &mut CompressStats) {
+    let (deduped, dedup_saved) = dedup_streams(doc);
+    if deduped > 0 {
+        stats.log.push(format!(
+            "merged {deduped} duplicate streams ({dedup_saved} bytes)"
+        ));
+        stats.streams_deduped += deduped;
+        stats.stream_bytes_saved += dedup_saved;
+    }
 }
 
 /// Compress every stream that has no filter yet, if it may be.
@@ -1358,6 +1379,36 @@ mod signature_tests {
             indexed_lookups(&doc),
             std::collections::HashSet::from([table])
         );
+    }
+
+    #[test]
+    fn images_that_differ_in_metadata_only_are_merged() {
+        // Too small and too good to be recompressed.
+        let samples: Vec<u8> = (0..16 * 16 * 3).map(|i| (i * 7 % 251) as u8).collect();
+        let jpeg = smallpeg::Encoder::new(30).encode_rgb(&samples, 16, 16);
+        let mut doc = Document::with_version("1.7");
+        let mut images = Vec::new();
+        for note in [b"a", b"b"] {
+            let segment = [&[0xFF, 0xFE, 0, 3], &note[..]].concat();
+            let tagged = [&jpeg[..2], &segment, &jpeg[2..]].concat();
+            let image = dictionary! {
+                "Subtype" => "Image", "Width" => 16, "Height" => 16,
+                "BitsPerComponent" => 8, "ColorSpace" => "DeviceRGB",
+                "Filter" => "DCTDecode",
+                "DecodeParms" => dictionary! { "ColorTransform" => 1 },
+            };
+            images.push(Object::from(doc.add_object(Stream::new(image, tagged))));
+        }
+        let page = doc.add_object(dictionary! { "Type" => "Page", "X" => images });
+        let pages = dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 };
+        let pages = doc.add_object(pages);
+        let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", root);
+        let options = CompressOptions::default().strip_jpeg_metadata(true);
+        let stats = compress_document(&mut doc, &options).unwrap();
+        assert_eq!(stats.streams_deduped, 1, "{:?}", stats.log);
+        let streams = doc.objects.values().filter(|o| o.as_stream().is_ok());
+        assert_eq!(streams.count(), 1);
     }
 
     #[test]

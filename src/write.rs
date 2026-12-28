@@ -105,7 +105,7 @@ fn offset(at: usize) -> Result<u32, TooLarge> {
     u32::try_from(at).map_err(|_| TooLarge)
 }
 
-fn deflate(data: &[u8]) -> Vec<u8> {
+pub(crate) fn deflate(data: &[u8]) -> Vec<u8> {
     let level = if data.len() > LARGE {
         LEVEL_LARGE
     } else {

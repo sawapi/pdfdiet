@@ -25,7 +25,7 @@ export interface CompressOptions {
    * show text added later. Default false.
    */
   subsetOutlines?: boolean | undefined;
-  /** Remove EXIF (GPS, camera, dates), XMP and other metadata from embedded JPEGs, losslessly. Default false. */
+  /** Remove EXIF (GPS, camera, dates), XMP and other metadata from embedded JPEGs, losslessly. The log says so if some may be left. Not looked at are images written into the content of a page, and attached files. Default false. */
   stripJpegMetadata?: boolean | undefined;
 }
 

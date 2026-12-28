@@ -45,7 +45,8 @@ enum Cmd {
         #[arg(long)]
         subset_outlines: bool,
         /// Remove EXIF (GPS, camera, dates), XMP and other metadata from
-        /// embedded JPEG images, losslessly
+        /// embedded JPEG images, losslessly (but not from small images written
+        /// directly into the content of a page, or from attached files)
         #[arg(long)]
         strip_jpeg_metadata: bool,
     },

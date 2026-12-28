@@ -15,6 +15,24 @@
 - JPEGs that are damaged or cut off are left as they are. Before, the damage
   could look different afterwards. Those that lack only the marker at their
   end are still recompressed.
+- **`--strip-jpeg-metadata` could leave metadata in place without a word.** It
+  passed over JPEGs that come with parameters such as `/ColorTransform`, that
+  are compressed more than once, or that take less room compressed together
+  with their metadata, and soft masks that do not say that they are images. It
+  removes it from these too now. The log says so if there are JPEGs that may
+  still have some, because they are damaged, very large or stored in an
+  unusual way. As before, images written into the content of a page are not
+  looked at; the help says so now.
+- `--strip-jpeg-metadata` no longer removes parts of the image, or all of it,
+  from a damaged JPEG in which something looks like its end or like metadata.
+  It only changes JPEGs that it can read in full and whose picture stays the
+  same.
+- Images with filter parameters that cannot be made sense of, in the short form
+  `/DP`, are no longer recompressed, which could change their colors.
+- Subsetting a TrueType font whose data has a predictor, which is rare, no
+  longer makes the font unreadable.
+- Content that is not compressed but has parameters for a filter no longer
+  becomes unreadable if these are unusual.
 - The WebAssembly module is 15% smaller. Very large JPEGs take
   more memory: about 1.2 GB for 98 megapixels, up from 0.5 GB.
 
