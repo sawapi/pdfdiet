@@ -153,8 +153,9 @@ fn run_passes(doc: &mut Document) {
     let mut log = Vec::new();
     merge_font_subsets(doc, &mut log);
     fontunion::strip_unused_font_tables(doc, &mut log);
-    fontunion::union_cid_truetype_subsets(doc, &mut log);
-    subset::subset_truetype_fonts(doc, &mut log, true);
+    let usage = subset::collect_font_usage(doc);
+    fontunion::union_cid_truetype_subsets(doc, usage.as_ref(), &mut log);
+    subset::subset_truetype_fonts(doc, usage.as_ref(), &mut log, true);
     cffsubset::subset_cff_cid_fonts(doc, &mut log);
     type1::convert_type1_fonts(doc, &mut log);
     cffsubrs::prune_cff_subrs(doc, &mut log);
