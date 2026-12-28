@@ -175,6 +175,7 @@ impl Dictionary {
         Ok(&self.entries[place].1)
     }
 
+    #[cfg(test)]
     pub(crate) fn get_mut(&mut self, key: &[u8]) -> Result<&mut Object> {
         let place = self.place(key).ok_or(Absent)?;
         Ok(&mut self.entries[place].1)

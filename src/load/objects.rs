@@ -319,7 +319,9 @@ pub(crate) fn read_encrypted(
         if let Some(Object::Stream(_)) = objects.get(&id)
             && let Some(mut object) = objects.remove(&id)
         {
-            decryptor.decrypt(id, &mut object, &|id| objects.get(&id));
+            decryptor.decrypt(id, &mut object, &|id| {
+                Some(objects.get(&id).unwrap_or(&Object::Null))
+            });
             objects.insert(id, object);
         }
     }

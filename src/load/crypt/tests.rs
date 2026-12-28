@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -241,7 +242,8 @@ fn same_objects(encrypted: &[u8], plain: &[u8]) {
                     let content = std::mem::take(&mut stream.content);
                     stream.set_content(content);
                     // Taken out as it is decrypted.
-                    super::remove_crypt_filter(&mut stream.dict);
+                    let lookup = |id| Some(doc.objects.get(&id).unwrap_or(&Object::Null));
+                    super::remove_crypt_filter(&mut stream.dict, &lookup, &Cell::new(1000));
                 }
                 (id, object)
             })
@@ -559,6 +561,9 @@ fn valid_documents_decrypt_whole() {
             ),
             (6, "/Filter /Crypt /DecodeParms << /Name /Identity >>"),
             (9, "/Filter /Crypt /DP << /Name /Identity >>"),
+            // Not in the same form, so viewers ignore them.
+            (14, "/Filter [/Crypt] /DP << /Name /StdCF >>"),
+            (15, "/Filter /Crypt /DP [<< /Name /StdCF >>]"),
             (
                 10,
                 "/Filter /Crypt /DecodeParms << /Name /Identity >> /DP << /Name /StdCF >>",
@@ -571,6 +576,10 @@ fn valid_documents_decrypt_whole() {
             for (n, dict) in [
                 (7, "/Filter [/Crypt] /DecodeParms [<< /Name /StdCF >>]"),
                 (11, "/Filter [/Crypt] /DP [<< /Name /StdCF >>]"),
+                (
+                    13,
+                    "/Filter [/Crypt] /DecodeParms 99 0 R /DP [<< /Name /StdCF >>]",
+                ),
                 (
                     12,
                     "/Filter /Crypt /DecodeParms null /DP << /Name /StdCF >>",
@@ -909,56 +918,98 @@ fn an_old_copy_does_not_replace_an_encrypted_object() {
 
 #[test]
 fn crypt_filters_are_taken_out() {
-    // Before and after, as filters and their parameters.
+    let mut pdf = Pdf::new();
+    pdf.object(20, b"null");
+    pdf.object(21, b"/Crypt");
+    pdf.object(22, b"[/Crypt /FlateDecode]");
+    pdf.object(23, b"[<< /Name /Identity >> << /Predictor 12 >>]");
+    pdf.object(24, b"<< /Predictor 12 >>");
+    pdf.object(25, b"23 0 R");
+    pdf.object(26, b"[null << /Text (long) >>]");
+    let long = format!("[/Crypt{}]", " /FlateDecode".repeat(64));
+    pdf.object(27, long.as_bytes());
+    // The entries before and after, the same if there is nothing after.
     let cases = [
-        ("/Crypt", "", "", ""),
-        ("[/Crypt]", "<< /Name /StdCF >>", "", ""),
-        ("[/Crypt /FlateDecode]", "", "[/FlateDecode]", ""),
+        ("/Filter /Crypt", "/X 1"),
+        ("/Filter [/Crypt] /DecodeParms << /Name /StdCF >>", "/X 1"),
+        ("/Filter 21 0 R /DP 20 0 R", "/X 1"),
+        ("/Filter [21 0 R] /DP [23 0 R]", "/X 1"),
+        ("/Filter [/Crypt /FlateDecode]", "/Filter [/FlateDecode]"),
+        ("/Filter [/FlateDecode 21 0 R]", "/Filter [/FlateDecode]"),
+        ("/Filter 22 0 R", "/Filter [/FlateDecode]"),
+        ("/Filter [/FlateDecode] /DecodeParms << /A 1 >>", ""),
+        ("/Filter [] /DP 20 0 R", ""),
+        // The parameters of the others stay, whichever key they are under.
         (
-            "[/Crypt /FlateDecode]",
-            "[<< /Name /StdCF >> << /Predictor 1 >>]",
-            "[/FlateDecode]",
-            "[<< /Predictor 1 >>]",
+            "/Filter [/Crypt /FlateDecode] /DecodeParms [<< /Name /A >> 24 0 R]",
+            "/Filter [/FlateDecode] /DecodeParms [24 0 R]",
         ),
         (
-            "[/Crypt /FlateDecode]",
-            "<< /Name /StdCF >>",
-            "[/FlateDecode]",
-            "",
+            "/Filter [/Crypt /FlateDecode] /DP [<< /Name /A >> << /Predictor 1 >>]",
+            "/Filter [/FlateDecode] /DecodeParms [<< /Predictor 1 >>]",
         ),
         (
-            "[/FlateDecode]",
-            "<< /A 1 >>",
-            "[/FlateDecode]",
-            "<< /A 1 >>",
+            "/Filter [/Crypt /FlateDecode] /DecodeParms << /Name /StdCF >>",
+            "/Filter [/FlateDecode]",
         ),
-        ("[]", "", "[]", ""),
+        // Written elsewhere.
+        (
+            "/Filter [/Crypt /FlateDecode] /DecodeParms 23 0 R /DP [null 1]",
+            "/Filter [/FlateDecode] /DecodeParms [<< /Predictor 12 >>]",
+        ),
+        (
+            "/Filter 22 0 R /DP 25 0 R",
+            "/Filter [/FlateDecode] /DecodeParms [<< /Predictor 12 >>]",
+        ),
+        // The short key counts if the other is null or refers to nothing.
+        (
+            "/Filter [/Crypt /FlateDecode] /DecodeParms 20 0 R /DP 23 0 R",
+            "/Filter [/FlateDecode] /DecodeParms [<< /Predictor 12 >>]",
+        ),
+        (
+            "/Filter [/Crypt /FlateDecode] /DecodeParms 99 0 R /DP [null 24 0 R]",
+            "/Filter [/FlateDecode] /DecodeParms [24 0 R]",
+        ),
+        // Too much to write into each stream that refers to it.
+        ("/Filter [/Crypt /FlateDecode] /DecodeParms 26 0 R", ""),
+        ("/Filter 27 0 R", ""),
     ];
-    let dictionary = |filter: &str, keys: &[&str], params: &str| {
-        let mut pdf = Pdf::new();
-        let entry = |key: &str, value: &str| match value {
-            "" => String::new(),
-            value => format!("/{key} {value} "),
-        };
-        let filter = entry("Filter", filter);
-        let params: String = keys.iter().map(|key| entry(key, params)).collect();
-        pdf.object(1, format!("<< {filter}{params}>>").as_bytes());
-        load(&pdf.finish()).unwrap().objects[&(1, 0)]
-            .as_dict()
-            .unwrap()
-            .clone()
-    };
-    for (filter, params, filter_after, params_after) in cases {
-        for keys in [&["DecodeParms"][..], &["DP"], &["DecodeParms", "DP"]] {
-            let mut dict = dictionary(filter, keys, params);
-            super::remove_crypt_filter(&mut dict);
-            // The short key does not count if there is another.
-            let is_changed = filter != filter_after;
-            let keys = if is_changed { &keys[..1] } else { keys };
-            let after = dictionary(filter_after, keys, params_after);
-            assert_eq!(dict, after, "{filter} {keys:?}");
+    let mut number = 100;
+    for (before, after) in cases {
+        for entries in [before, if after.is_empty() { before } else { after }] {
+            pdf.object(number, format!("<< /X 1 {entries} >>").as_bytes());
+            number += 1;
         }
     }
+    let doc = load(&pdf.finish()).unwrap();
+    let dictionary = |number| doc.objects[&(number, 0)].as_dict().unwrap().clone();
+    let lookup = |id| Some(doc.objects.get(&id).unwrap_or(&Object::Null));
+    let entries = |dict: &Dictionary| -> BTreeMap<Vec<u8>, Object> {
+        dict.iter()
+            .map(|(key, value)| (key.to_vec(), value.clone()))
+            .collect()
+    };
+    for ((before, _), number) in cases.iter().zip((100..).step_by(2)) {
+        let mut dict = dictionary(number);
+        super::remove_crypt_filter(&mut dict, &lookup, &Cell::new(1000));
+        assert_eq!(entries(&dict), entries(&dictionary(number + 1)), "{before}");
+
+        // What cannot be looked up is not taken for null.
+        let mut dict = dictionary(number);
+        super::remove_crypt_filter(&mut dict, &|_| None, &Cell::new(1000));
+        if before.contains("/DecodeParms 20 0 R") {
+            assert_eq!(dict, dictionary(number));
+        }
+    }
+
+    // There is an end to writing shared lists into streams.
+    let room = Cell::new(12);
+    let taken = (0..5).map(|_| {
+        let mut dict = dictionary(100 + 2 * 13);
+        super::remove_crypt_filter(&mut dict, &lookup, &room);
+        dict.has(b"DP")
+    });
+    assert_eq!(taken.collect::<Vec<_>>(), [false, false, true, true, true]);
 }
 
 /// A document of one page showing a black and white image, its palette a

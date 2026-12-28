@@ -53,7 +53,7 @@ impl fmt::Display for Error {
 /// [`normalize`] writes out.
 const MAX_ENTRIES: usize = 64;
 /// Most of them in one document: many streams may refer to the same ones.
-const MAX_ALL_ENTRIES: usize = 1 << 18;
+pub(crate) const MAX_ALL_ENTRIES: usize = 1 << 18;
 /// Longest name that it writes out.
 const MAX_NAME: usize = 127;
 
@@ -172,23 +172,28 @@ fn normalized(
 /// How many entries there are to write out in the value of a /Filter or
 /// /DecodeParms, None if that is not worth it: such have few and simple ones.
 fn entries(doc: &Document, object: &Object) -> Option<usize> {
+    let count = |object: &Object| resolve(doc, object).map_or(Some(1), simple_entries);
+    match resolve(doc, object) {
+        Ok(Object::Array(items)) if items.len() > MAX_ENTRIES => None,
+        Ok(Object::Array(items)) => items.iter().map(count).sum(),
+        _ => count(object),
+    }
+}
+
+/// How many entries there are in a filter or the parameters of one, None if
+/// they are not few and simple.
+pub(crate) fn simple_entries(object: &Object) -> Option<usize> {
     let is_simple = |object: &Object| match object {
         Object::Name(name) => name.len() <= MAX_NAME,
         Object::String(..) | Object::Array(_) | Object::Dictionary(_) | Object::Stream(_) => false,
         _ => true,
     };
-    let count = |object: &Object| match resolve(doc, object) {
-        Ok(Object::Dictionary(dict)) => {
+    match object {
+        Object::Dictionary(dict) => {
             let is_plain = dict.len() <= MAX_ENTRIES && dict.iter().all(|(_, o)| is_simple(o));
             is_plain.then_some(1 + dict.len())
         }
-        Ok(other) => is_simple(other).then_some(1),
-        Err(_) => Some(1),
-    };
-    match resolve(doc, object) {
-        Ok(Object::Array(items)) if items.len() > MAX_ENTRIES => None,
-        Ok(Object::Array(items)) => items.iter().map(count).sum(),
-        _ => count(object),
+        other => is_simple(other).then_some(1),
     }
 }
 

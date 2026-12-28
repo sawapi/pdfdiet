@@ -7,9 +7,12 @@
 - Encrypted documents with a stream that has a filter of its own for this
   (`/Crypt`) and its parameters in the short form `/DP` are decrypted right.
   Before, the content of that stream, or the parameters of its other filters,
-  could come out wrong.
-- An entry `/DP` left over from the file read no longer makes the document
-  unreadable for viewers that go by it.
+  could come out wrong. Such a stream is also shown again by viewers that do
+  not know this filter if its filters or parameters are written elsewhere in
+  the document.
+- An entry `/DP` or `/F` left over from the cross-reference stream or trailer
+  of the file read no longer makes the document unreadable for viewers that go
+  by it.
 
 ## 0.9.0
 

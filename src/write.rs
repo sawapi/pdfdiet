@@ -201,10 +201,11 @@ fn xref_stream(mut trailer: Dictionary, rows: &BTreeMap<u32, Row>) -> Stream {
         .into_iter()
         .flat_map(|(first, count)| [i64::from(first).into(), count.into()]);
     trailer.set("Index", index.collect::<Vec<Object>>());
-    // Of the stream the trailer was read from.
-    trailer.remove(b"Filter");
-    trailer.remove(b"DecodeParms");
-    trailer.remove(b"DP");
+    // Of the stream the trailer was read from. Some viewers read the short
+    // keys too, and before the others.
+    for key in [&b"Filter"[..], b"F", b"DecodeParms", b"DP"] {
+        trailer.remove(key);
+    }
 
     // Rows that differ little from the one before compress far better as
     // the differences.
