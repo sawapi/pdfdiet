@@ -782,6 +782,14 @@ impl<'a> ProgramText<'a> {
         Some(glyphs)
     }
 
+    /// The `cmap` of `font`, the content of `program`. Empty if only CIDs are
+    /// shown with it, which do not go through it: names take long to read.
+    pub(crate) fn cmap(&self, program: ObjectId, font: &[u8]) -> CmapIndex {
+        let mut users = self.users.get(&program).into_iter().flatten();
+        let only_cids = users.all(|(_, class)| matches!(class, FontClass::CidIdentity { .. }));
+        CmapIndex::parse(if only_cids { &[] } else { font })
+    }
+
     /// Whether the text finds the same glyphs through `new` as through `old`,
     /// which has the same subtables with maybe fewer characters.
     pub(crate) fn finds_the_same(
@@ -796,8 +804,23 @@ impl<'a> ProgramText<'a> {
             // CIDs do not go through it.
             matches!(class, FontClass::CidIdentity { .. })
                 || codes(strings).all(|code| {
-                    let alike = !old.maps_itself(class, code);
-                    old.find(class, code, alike) == new.find(class, code, alike)
+                    let itself = old.maps_itself(class, code);
+                    let (old, new) = (
+                        old.find(class, code, !itself),
+                        new.find(class, code, !itself),
+                    );
+                    // A viewer may know only one of the ways, and find nothing
+                    // in `old`. (Every viewer finds a
+                    // character that maps itself.)
+                    match itself {
+                        true => {
+                            let gids = |ways: BTreeSet<(Way, u16)>| -> BTreeSet<u16> {
+                                ways.into_iter().map(|(_, gid)| gid).collect()
+                            };
+                            gids(old) == gids(new)
+                        }
+                        false => old == new,
+                    }
                 })
         })
     }
@@ -821,6 +844,10 @@ pub(crate) fn be16(d: &[u8], o: usize) -> Option<u16> {
 pub(crate) fn be32(d: &[u8], o: usize) -> Option<u32> {
     Some(u32::from_be_bytes(d.get(o..o + 4)?.try_into().ok()?))
 }
+
+/// The platform and encoding of a `cmap` subtable, if it is one, and a
+/// character: see [`CmapIndex::find`].
+type Way = (Option<(u16, u16)>, u16);
 
 /// The ways from a character to a glyph: a font's `cmap`, and the glyph names
 /// of its `post`.
@@ -942,7 +969,8 @@ impl CmapIndex {
     /// and on what the program has, and not all viewers follow it: so all
     /// characters the code may stand for are looked up in all subtables.
     fn simple(&self, class: &FontClass, code: u8) -> BTreeSet<u16> {
-        self.find(class, code, true)
+        let ways = self.find(class, code, true);
+        ways.into_iter().map(|(_, gid)| gid).collect()
     }
 
     /// Whether all Unicode subtables have the very character that `code`
@@ -953,6 +981,8 @@ impl CmapIndex {
         };
         let unicode = match differences.get(&code) {
             Some((_, unicode)) => Some(*unicode),
+            // Viewers take these for a space and a hyphen.
+            None if matches!(code, 0xA0 | 0xAD) => None,
             None => glyphnames::win_ansi(code),
         };
         let mut tables = self.subtables.iter().filter(|t| t.0 != 1).peekable();
@@ -960,15 +990,18 @@ impl CmapIndex {
             && unicode.is_some_and(|u| tables.all(|t| self.read(t.2, u as u32).is_some()))
     }
 
-    /// [`Self::simple`], with or without the characters that are `alike`.
-    fn find(&self, class: &FontClass, code: u8, alike: bool) -> BTreeSet<u16> {
+    /// [`Self::simple`], with or without the characters that are `alike`, and
+    /// with the way to each glyph: the subtable (None for the glyph names) and
+    /// the character looked up.
+    fn find(&self, class: &FontClass, code: u8, alike: bool) -> BTreeSet<(Way, u16)> {
         let mut unicodes: Vec<u16> = Vec::new();
-        let mut gids: Vec<u16> = Vec::new();
+        let mut found: Vec<(Way, u16)> = Vec::new();
         match class {
             FontClass::SimpleWinAnsi { differences } => match differences.get(&code) {
                 Some((name, unicode)) => {
                     unicodes.push(*unicode);
-                    gids.extend(self.by_name.get(name).into_iter().flatten());
+                    let named = self.by_name.get(name).into_iter().flatten();
+                    found.extend(named.map(|&gid| ((None, *unicode), gid)));
                 }
                 None => unicodes.extend(glyphnames::win_ansi(code)),
             },
@@ -984,11 +1017,15 @@ impl CmapIndex {
             false => unicodes.into_iter().collect(),
         };
         for &u in &unicodes {
-            gids.extend(self.by_unicode.get(&u).into_iter().flatten());
+            let named = self.by_unicode.get(&u).into_iter().flatten();
+            found.extend(named.map(|&gid| ((None, u), gid)));
         }
         let direct = [0, 0xF000, 0xF100, 0xF200].map(|high| high + code as u16);
-        for &(platform, _, off) in &self.subtables {
-            let mut look = |c: u16| gids.extend(self.read(off, c as u32));
+        for &(platform, encoding, off) in &self.subtables {
+            let mut look = |c: u16| {
+                let gid = self.read(off, c as u32);
+                found.extend(gid.map(|gid| ((Some((platform, encoding)), c), gid)));
+            };
             unicodes.iter().copied().chain(direct).for_each(&mut look);
             if platform == 1 {
                 let codes = unicodes.iter().filter_map(|&u| glyphnames::mac_code(u));
@@ -996,7 +1033,7 @@ impl CmapIndex {
             }
         }
         // Glyph 0 is as good as none (and is kept anyway).
-        gids.into_iter().filter(|&g| g != 0).collect()
+        found.into_iter().filter(|&(_, g)| g != 0).collect()
     }
 
     /// Look `code` up in the (platform, encoding) subtable.

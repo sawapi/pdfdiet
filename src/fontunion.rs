@@ -240,9 +240,11 @@ fn union_cid_truetype_subsets_in(
             let mut why = "";
             let union = build_union_why(&fonts, cmap_used, &mut why).filter(|union| {
                 why = "text would reach other glyphs";
-                let new = CmapIndex::parse(union);
                 let mut group = group.iter();
-                group.all(|(id, f, _)| text.finds_the_same(*id, &CmapIndex::parse(f), &new))
+                !cmap_used || {
+                    let new = CmapIndex::parse(union);
+                    group.all(|(id, f, _)| text.finds_the_same(*id, &text.cmap(*id, f), &new))
+                }
             });
             let Some(union) = union else {
                 steps.push(Step::Note(format!(
@@ -274,7 +276,7 @@ fn union_cid_truetype_subsets_in(
 /// The glyphs of `font` that the text shown with `program` draws, with the
 /// parts of composite ones, and glyph 0. None if that is not known.
 fn reached_glyphs(text: &ProgramText, program: ObjectId, font: &[u8]) -> Option<BTreeSet<u16>> {
-    let mut glyphs = text.glyphs(program, &CmapIndex::parse(font))?;
+    let mut glyphs = text.glyphs(program, &text.cmap(program, font))?;
     glyphs.insert(0);
     add_composite_closure(font, &mut glyphs)?;
     Some(glyphs)
@@ -1678,5 +1680,18 @@ mod tests {
         assert_eq!(merged_away(&[hyphen(0), other]), 1);
         // Here a viewer has to look for one like it, and would find two.
         assert_eq!(merged_away(&[hyphen(1), other]), 0);
+        // Viewers show these codes as a space and a hyphen, even if the font
+        // has the characters that they stand for.
+        for (code, own, shown) in [(0xA0, 0x00A0, 0x0020), (0xAD, 0x00AD, 0x002D)] {
+            let (map, text) = ([(own, 1)], [code]);
+            let map2 = [(shown, 2), (0x42, 2)];
+            let second = (other.0, &map2[..], &b"B"[..]);
+            assert_eq!(merged_away(&[(outlines, &map[..], &text[..]), second]), 0);
+            // Nor if it is the same glyph: it was not found before.
+            let same: &[&[u8]] = &[&[], a, b];
+            let map2 = [(shown, 1), (0x42, 2)];
+            let second = (same, &map2[..], &b"B"[..]);
+            assert_eq!(merged_away(&[(outlines, &map[..], &text[..]), second]), 0);
+        }
     }
 }
