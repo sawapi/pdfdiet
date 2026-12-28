@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.0
 
 ### All builds
 
@@ -33,8 +33,8 @@
   longer makes the font unreadable.
 - Content that is not compressed but has parameters for a filter no longer
   becomes unreadable if these are unusual.
-- The WebAssembly module is about 15% smaller. Very large JPEGs take up to
-  about a fifth more time; memory is about the same or less.
+- The WebAssembly module is about 15% smaller. Very large JPEGs take about 10
+  to 15% more time; memory is about the same or less.
 
 ### Rust crate
 
