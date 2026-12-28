@@ -142,7 +142,8 @@ pub(crate) fn recompress_cmyk_jpeg(
     let (data, indexed_base) = data;
     let src = match data {
         CmykSource::Jpeg(jpeg)
-            if !jpeg_plausible(&jpeg, Some((info.width as u32, info.height as u32))) =>
+            if !jpeg_plausible(&jpeg, Some((info.width as u32, info.height as u32)))
+                || !colors_are_sure(&jpeg) =>
         {
             return CmykOutcome::NotApplicable;
         }
@@ -286,6 +287,9 @@ pub(crate) fn try_lossless_jpeg_optimize(
     if !jpeg_plausible(&data, None) {
         return None;
     }
+    // The optimizer leaves out stray bytes, and viewers may then find segments
+    // that they did not before.
+    header_segments(&data)?;
     let was_progressive = jpeg_is_progressive(&data)?;
     let optimized = smallpeg::optimize_jpeg_baseline_with(&data, &jpeg_limits())?;
     if !huffman_symbols_baseline(&optimized) {
@@ -430,6 +434,7 @@ fn clean_jpeg(stream: &Stream, layers: Layers, room: &mut usize) -> Option<Optio
         unwrapped = unwrap_jpeg(stream, room)?;
         &unwrapped
     };
+    header_segments(jpeg)?;
     let clean = smallpeg::strip_metadata(jpeg)?;
     if clean == *jpeg {
         return Some(None);
@@ -643,35 +648,49 @@ pub(crate) fn encode_jpeg(img: &Pixels, quality: u8, sharp_chroma: bool) -> Opti
     huffman_symbols_baseline(&jpeg).then_some(jpeg)
 }
 
-/// Whether viewers agree on what the three components of a JPEG are: YCbCr, or
-/// red, green and blue. The usual hints are an Adobe segment, a JFIF segment
-/// and components named R, G and B. Where these contradict each other, or only
-/// the names say RGB, some go by one and some by another.
+/// Whether viewers agree on what the components of a JPEG with three or four
+/// are: YCbCr, or red, green and blue; YCCK, or CMYK. The usual hints are an
+/// Adobe segment, a JFIF segment and components named R, G and B. Where these
+/// contradict each other or are cut off, or only the names say RGB, some go by
+/// one and some by another. With four components, some take any transform but 0
+/// for YCCK and some only the one that is defined, 2. Some also go by an Adobe
+/// segment after the first scan.
 pub(crate) fn colors_are_sure(jpeg: &[u8]) -> bool {
-    let (mut has_jfif, mut adobe, mut is_named_rgb) = (false, None, false);
+    let (mut has_jfif, mut is_named_rgb, mut has_four) = (false, false, false);
+    let mut transforms = Vec::new();
     let Some(segments) = header_segments(jpeg) else {
         return false;
     };
     for (marker, segment) in segments {
         match marker {
             0xE0 => has_jfif |= segment.starts_with(b"JFIF\0"),
-            0xEE if segment.starts_with(b"Adobe") => adobe = segment.get(11).copied(),
+            0xEE if segment.starts_with(b"Adobe") => transforms.push(segment.get(11)),
             0xC0..=0xC2 => {
                 let names = segment.get(6..).unwrap_or_default().chunks(3);
+                has_four = names.len() == 4;
                 is_named_rgb = names.map(|component| component[0]).eq(*b"RGB");
             }
             _ => {}
         }
     }
-    match adobe {
-        None => !is_named_rgb,
-        Some(0) => is_named_rgb && !has_jfif,
-        Some(_) => true,
+    // In the image data itself, 0xFF is never followed by 0xEE.
+    let is_adobe = |w: &[u8]| w.starts_with(&[0xFF, 0xEE]) && w.ends_with(b"Adobe");
+    if jpeg.windows(9).filter(|w| is_adobe(w)).count() > transforms.len() {
+        return false;
+    }
+    transforms.dedup();
+    match transforms[..] {
+        [] => !is_named_rgb,
+        [Some(&transform)] if has_four => matches!(transform, 0 | 2),
+        [Some(0)] => is_named_rgb && !has_jfif,
+        [Some(_)] => true,
+        _ => false,
     }
 }
 
 /// The markers before the image data with what is in their segments. None if
-/// one is cut off or shorter than its length.
+/// one is cut off or shorter than its length, or if there is anything between
+/// them: some viewers look for the next marker then, and some do not.
 fn header_segments(jpeg: &[u8]) -> Option<Vec<(u8, &[u8])>> {
     let mut segments = Vec::new();
     let mut rest = jpeg.get(2..).unwrap_or_default();
@@ -687,7 +706,8 @@ fn header_segments(jpeg: &[u8]) -> Option<Vec<(u8, &[u8])>> {
                 rest = after;
                 continue;
             }
-            0xDA => break,
+            0xDA => return Some(segments),
+            0x00 => return None,
             _ => {}
         }
         let len = after
@@ -696,7 +716,7 @@ fn header_segments(jpeg: &[u8]) -> Option<Vec<(u8, &[u8])>> {
         segments.push((*marker, after.get(2..len.into())?));
         rest = &after[len.into()..];
     }
-    Some(segments)
+    None
 }
 
 /// Do the JPEG's Huffman tables stay within what baseline decoders accept?
@@ -797,14 +817,74 @@ mod tests {
             assert_eq!(sure(segments, b"\x01\x02\x03"), by_number, "{segments:?}");
             assert_eq!(sure(segments, b"RGB"), by_name, "{segments:?}");
         }
+        // Four components, where only 0 and 2 are defined.
+        let [k, x, ycck] = [0, 1, 2].map(adobe);
+        let [k, x, ycck] = [&k, &x, &ycck].map(|data| (0xEE, &data[..]));
+        let cut = (0xEE, &ycck.1[..11]);
+        for (segments, three, four) in [
+            (&[][..], true, true),
+            (&[jfif], true, true),
+            (&[k], false, true),
+            (&[jfif, k], false, true),
+            (&[ycck], true, true),
+            (&[ycck, ycck], true, true),
+            (&[x], true, false),
+            (&[cut], false, false),
+            (&[ycck, cut], false, false),
+            (&[k, cut], false, false),
+            (&[k, ycck], false, false),
+            (&[ycck, k], false, false),
+        ] {
+            assert_eq!(sure(segments, &[1, 2, 3]), three, "{segments:?}");
+            assert_eq!(sure(segments, &[1, 2, 3, 4]), four, "{segments:?}");
+        }
         // Bytes to fill up, and a marker without a length, change nothing.
         let mut filled = header(&[rgb], b"RGB");
         filled.splice(2..2, [0xFF, 0x01, 0xFF, 0xFF]);
         assert!(colors_are_sure(&filled));
+        // Bytes that do not belong there, which may hide a segment.
+        // The last one looks like a segment with the next one in it.
+        for stray in [&b"stray"[..], &[0xFF, 0x00], &[0xFF, 0x00, 0, 18]] {
+            let mut jpeg = header(&[ycc], &[1, 2, 3]);
+            assert!(colors_are_sure(&jpeg));
+            jpeg.splice(2..2, stray.iter().copied());
+            assert!(header_segments(&jpeg).is_none(), "{stray:?}");
+            assert!(!colors_are_sure(&jpeg), "{stray:?}");
+        }
+        // An Adobe segment after the first scan.
+        let mut late = header(&[], &[1, 2, 3]);
+        late.extend([0, 2, 0x12, 0x34]);
+        assert!(colors_are_sure(&late));
+        late.extend([&[0xFF, 0xEE, 0, 14], rgb.1].concat());
+        assert!(!colors_are_sure(&late));
         // A segment that is longer than the file, or shorter than its length.
         assert!(!colors_are_sure(&header(&[ycc], b"RGB")[..8]));
         assert!(!colors_are_sure(&[0xFF, 0xD8, 0xFF, 0xEE, 0, 1, 0, 0]));
         colors_are_sure(&[]);
+    }
+
+    #[test]
+    fn cmyk_that_viewers_read_differently_is_left_alone() {
+        let px: Vec<u8> = (0..64 * 64 * 4).map(|i| (i * 7 % 251) as u8).collect();
+        let ycck = Some(smallpeg::AdobeTransform::Ycck);
+        let mut jpeg = smallpeg::Encoder::new(100).encode_cmyk(&px, 64, 64, ycck);
+        let transform = jpeg.windows(5).position(|w| w == b"Adobe").unwrap() + 11;
+        assert_eq!(jpeg[transform], 2);
+        for (value, is_recompressed) in [(2, true), (1, false)] {
+            jpeg[transform] = value;
+            let set = |dict: &mut Dictionary| {
+                dict.set("Width", 64i64);
+                dict.set("Height", 64i64);
+                dict.set("ColorSpace", name("DeviceCMYK"));
+                dict.set("Filter", name("DCTDecode"));
+            };
+            let (doc, _) = doc_with_image(set, &jpeg);
+            let info = crate::collect_images(&doc).remove(0);
+            let (mut staged, options) = (Staged::default(), CompressOptions::default());
+            let outcome = recompress_cmyk_jpeg(&doc, &mut staged, &info, &options);
+            let recompressed = matches!(outcome, CmykOutcome::Recompressed { .. });
+            assert_eq!(recompressed, is_recompressed, "{value}");
+        }
     }
 
     #[test]
@@ -913,6 +993,11 @@ mod tests {
         assert!(after.len() < jpeg.len());
         assert_eq!(ids(after), [(0, 0), (1, 1), (2, 2)]);
         assert!(is_same_picture(&jpeg, after));
+
+        // Without the stray bytes, viewers might find other segments.
+        jpeg.splice(2..2, *b"\xFF\0\0\x04");
+        let (doc, _) = doc_with_image(|d| d.set("Filter", "DCTDecode"), &jpeg);
+        assert!(try_lossless_jpeg_optimize(&doc, &mut Staged::default(), &info).is_none());
     }
 
     #[test]
@@ -1099,6 +1184,9 @@ mod tests {
         let with_note = [&cmyk[..2], b"\xFF\xFE\0\x06note", &cmyk[2..]].concat();
         let (done, stream) = strip(&[("Filter", dct())], &with_note);
         assert_eq!((done, stream.content), ([1, 0], cmyk));
+        // Stray bytes, which may hide a segment from some viewers.
+        let stray = [&tagged[..2], b"\xFF\0\0\x04", &tagged[2..]].concat();
+        assert_eq!(strip(&[("Filter", dct())], &stray).0, [0, 1]);
         // Any APP14 segment counts for some viewers if there are parameters.
         let app14 = put(2, b"\xFF\xEE\0\x06note");
         let params = ("DecodeParms", one("ColorTransform", 0i64.into()));
