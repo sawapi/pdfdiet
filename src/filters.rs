@@ -190,7 +190,10 @@ pub(crate) fn simple_entries(object: &Object) -> Option<usize> {
     };
     match object {
         Object::Dictionary(dict) => {
-            let is_plain = dict.len() <= MAX_ENTRIES && dict.iter().all(|(_, o)| is_simple(o));
+            let is_plain = dict.len() <= MAX_ENTRIES
+                && dict
+                    .iter()
+                    .all(|(key, o)| key.len() <= MAX_NAME && is_simple(o));
             is_plain.then_some(1 + dict.len())
         }
         other => is_simple(other).then_some(1),

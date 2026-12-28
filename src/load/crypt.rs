@@ -466,16 +466,21 @@ fn remove_crypt_filter(dict: &mut Dictionary, lookup: Lookup, room: &Cell<usize>
     let Some((filter, place)) = crypt_filter(dict, lookup) else {
         return;
     };
+    let params = filter_params(dict, lookup);
     let filters = match filter {
         Object::Array(filters) if filters.len() > 1 => filters,
         _ => {
-            for key in [b"Filter", PARAMS, SHORT_PARAMS] {
-                dict.remove(key);
+            // A reference to what could not be read stays, to be noticed.
+            let is_known = params.is_some();
+            dict.remove(b"Filter");
+            if is_known {
+                dict.remove(PARAMS);
+                dict.remove(SHORT_PARAMS);
             }
             return;
         }
     };
-    let Some(params) = filter_params(dict, lookup) else {
+    let Some(params) = params else {
         return;
     };
     let without = |key: &[u8], list: &[Object]| {

@@ -1012,6 +1012,25 @@ fn crypt_filters_are_taken_out() {
     assert_eq!(taken.collect::<Vec<_>>(), [false, false, true, true, true]);
 }
 
+/// A reference to parameters that cannot be read does not go unnoticed.
+#[test]
+fn parameters_that_cannot_be_read_are_missed() {
+    let scheme = Scheme::filtered(4, Arc::new(Aes128CryptFilter), true, "owner", "");
+    for filter in ["/Crypt", "[/Crypt]", "[/Crypt /FlateDecode]"] {
+        for key in ["DecodeParms", "DP"] {
+            let mut w = Writer::new(Some(&scheme));
+            w.pdf.trailer += " /Root 1 0 R";
+            w.pdf.object(1, b"<< /Type /Catalog /S 2 0 R >>");
+            let dict = format!("/Filter {filter} /{key} 20 0 R");
+            w.plain_stream(2, &dict, b"data", None);
+            // Without the end of the list.
+            w.pdf.object(20, b"[<< /Name /StdCF >> << /Predictor 12 >>");
+            let doc = load(&w.pdf.finish()).unwrap();
+            assert_eq!(super::super::missing(&doc), Some((20, 0)), "{filter} {key}");
+        }
+    }
+}
+
 /// A document of one page showing a black and white image, its palette a
 /// string, with the page tree in an object stream.
 pub(in crate::load) fn page_with_a_palette(scheme: &Scheme) -> Vec<u8> {
