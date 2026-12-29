@@ -21,6 +21,9 @@
   as pdf.js, left out such a glyph.
 - Type 1 fonts as macOS writes them for fonts such as PingFang are converted to
   CFF. Documents with many of them get about 10% smaller.
+- Numbers keep up to eight decimals. Those with more than about seven digits
+  were rounded, which moved the coordinates of maps (GeoPDF) by up to half a
+  meter.
 - Recompressed images of documents and screenshots are a little smaller, and
   so are CMYK images (smallpeg 0.20). Photos stay about the same.
 

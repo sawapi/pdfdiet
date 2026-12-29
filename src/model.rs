@@ -17,7 +17,7 @@ pub(crate) enum Object {
     Null,
     Boolean(bool),
     Integer(i64),
-    Real(f32),
+    Real(f64),
     Name(Vec<u8>),
     String(Vec<u8>, StringFormat),
     Array(Vec<Object>),

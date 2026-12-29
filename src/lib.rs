@@ -1415,7 +1415,7 @@ pub(crate) fn dict_int(dict: &Dictionary, key: &[u8]) -> Option<i64> {
 fn as_f64(obj: &Object) -> Option<f64> {
     match obj {
         Object::Integer(i) => Some(*i as f64),
-        Object::Real(r) => Some(*r as f64),
+        Object::Real(r) => Some(*r),
         _ => None,
     }
 }

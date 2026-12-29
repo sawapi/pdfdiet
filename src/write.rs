@@ -281,13 +281,27 @@ fn needs_space_before(object: &Object) -> bool {
     )
 }
 
+/// Write a real with few digits if that is close enough: many programs write
+/// 0.10000000149011612 for 0.1. Coordinates of maps need the others.
+fn write_real(out: &mut Vec<u8>, value: f64) {
+    // One too large was read as infinite.
+    let value = value.clamp(f32::MIN.into(), f32::MAX.into());
+    let start = out.len();
+    put(out, format_args!("{}", value as f32));
+    let short = std::str::from_utf8(&out[start..]).ok();
+    let short = short.and_then(|text| text.parse::<f64>().ok());
+    if short.is_none_or(|short| (short - value).abs() > 1e-8) {
+        out.truncate(start);
+        put(out, format_args!("{value}"));
+    }
+}
+
 fn write_object(out: &mut Vec<u8>, object: &Object) {
     match object {
         Object::Null => out.extend_from_slice(b"null"),
         Object::Boolean(value) => put(out, format_args!("{value}")),
         Object::Integer(value) => put(out, format_args!("{value}")),
-        // One too large was read as infinite.
-        Object::Real(value) => put(out, format_args!("{}", value.clamp(f32::MIN, f32::MAX))),
+        Object::Real(value) => write_real(out, *value),
         Object::Name(name) => write_name(out, name),
         Object::String(text, StringFormat::Literal) => write_literal(out, text),
         Object::String(text, StringFormat::Hexadecimal) => {
