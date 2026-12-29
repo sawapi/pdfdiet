@@ -9,7 +9,7 @@ use crate::decode::{
     inflate_dct_wrapper, is_cmyk_colorspace, jpeg_limits, jpeg_plausible, matte_bound,
 };
 use crate::images::{ImageInfo, target_size};
-use crate::limits::{MAX_INFLATE, MAX_PASS_BYTES, inflate};
+use crate::limits::{MAX_INFLATE, MAX_PASS_BYTES};
 use crate::recompress::{Hidden, Staged, bleed, fill_hidden};
 use crate::{CompressOptions, dict_int, resolve};
 
@@ -109,7 +109,7 @@ pub(crate) fn recompress_cmyk_jpeg(
             let expected = (w * bpc.unwrap_or(8) as usize).div_ceil(8) * h + h;
             let samples = match filters.as_slice() {
                 [] => stream.content.clone(),
-                ["FlateDecode"] => match inflate(stream, expected) {
+                ["FlateDecode"] => match crate::filters::decode_samples(stream, expected) {
                     Ok(d) => d,
                     Err(_) => return CmykOutcome::NotApplicable,
                 },
@@ -129,10 +129,12 @@ pub(crate) fn recompress_cmyk_jpeg(
                         None => return CmykOutcome::NotApplicable,
                     },
                     [] => CmykSource::Raw(stream.content.clone()),
-                    ["FlateDecode"] => match inflate(stream, w * h * 4 + h) {
-                        Ok(d) => CmykSource::Raw(d),
-                        Err(_) => return CmykOutcome::NotApplicable,
-                    },
+                    ["FlateDecode"] => {
+                        match crate::filters::decode_samples(stream, w * h * 4 + h) {
+                            Ok(d) => CmykSource::Raw(d),
+                            Err(_) => return CmykOutcome::NotApplicable,
+                        }
+                    }
                     _ => return CmykOutcome::NotApplicable,
                 },
                 None,

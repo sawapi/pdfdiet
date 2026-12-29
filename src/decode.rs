@@ -191,7 +191,8 @@ pub(crate) fn decode_samples(doc: &Document, id: ObjectId) -> Result<Pixels, &'s
             let data = if filters.is_empty() {
                 stream.content.clone()
             } else {
-                inflate(stream, expected).map_err(|_| "undecodable or oversized Flate data")?
+                crate::filters::decode_samples(stream, expected)
+                    .map_err(|_| "undecodable or oversized Flate data")?
             };
             expand_indexed(&data, w as u32, h as u32, bpc, components, &palette)
         }
@@ -208,7 +209,8 @@ pub(crate) fn decode_samples(doc: &Document, id: ObjectId) -> Result<Pixels, &'s
             let data = if filters.is_empty() {
                 stream.content.clone()
             } else {
-                inflate(stream, expected).map_err(|_| "undecodable or oversized Flate data")?
+                crate::filters::decode_samples(stream, expected)
+                    .map_err(|_| "undecodable or oversized Flate data")?
             };
             // Exact length only: excess bytes mean we misunderstand the
             // sample layout, and truncated data would render garbage.

@@ -317,7 +317,7 @@ pub(crate) fn undo(
     limit: usize,
 ) -> Result<Vec<u8>, Error> {
     let out = match full_name(filter) {
-        b"FlateDecode" => inflate(data, limit),
+        b"FlateDecode" => inflate(data, limit, data.len().saturating_mul(2).max(512)),
         b"LZWDecode" => unlzw(data, !params.is_some_and(is_late), limit),
         b"ASCII85Decode" => {
             let out = ascii85(data, limit)?;
@@ -326,11 +326,32 @@ pub(crate) fn undo(
         }
         _ => return Err(Error::Unknown),
     };
-    within(out.len(), limit)?;
+    predicted(out, params, limit)
+}
+
+/// `data`, which should not be more than `limit` bytes, with the predictor
+/// that `params` name undone.
+fn predicted(data: Vec<u8>, params: Option<&Dictionary>, limit: usize) -> Result<Vec<u8>, Error> {
+    within(data.len(), limit)?;
     match params.map(Predictor::new).transpose()?.flatten() {
-        Some(predictor) => predictor.undo(out),
-        None => Ok(out),
+        Some(predictor) => predictor.undo(data),
+        None => Ok(data),
     }
+}
+
+/// [`decode`] for an image that is `len` bytes long. The space for them is
+/// taken at once: a buffer that grows leaves one of every size behind, and
+/// macOS keeps gigabytes of those.
+pub(crate) fn decode_samples(stream: &Stream, len: usize) -> Result<Vec<u8>, Error> {
+    let filters = names(&stream.dict)?;
+    let data = &stream.content;
+    // No data gets longer than this.
+    let is_possible = data.len().saturating_mul(1032) >= len;
+    if !is_possible || filters.len() != 1 || full_name(filters[0]) != b"FlateDecode" {
+        return decode(stream, len);
+    }
+    let params = params(&stream.dict, 1)?[0];
+    predicted(inflate(data, len, usize::MAX), params, len)
 }
 
 /// Whether the codes of LZW data get longer as late as they can.
@@ -360,26 +381,28 @@ pub(crate) fn compress(stream: &mut Stream) {
     }
 }
 
-/// Inflate zlib data, up to one byte more than `limit`. The checksum does not
+/// Inflate zlib data, up to one byte more than `limit`, into a buffer that has
+/// `first` bytes and grows as needed. The checksum does not
 /// count, and data without a proper header is taken for bare deflate data
 /// after two bytes: encrypted files have such.
-fn inflate(data: &[u8], limit: usize) -> Vec<u8> {
-    let (out, damaged) = inflate_as(data, inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER, limit);
+fn inflate(data: &[u8], limit: usize, first: usize) -> Vec<u8> {
+    let header = inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER;
+    let (out, damaged) = inflate_as(data, header, limit, first);
     if damaged && out.is_empty() && data.len() > 2 {
-        return inflate_as(&data[2..], 0, limit).0;
+        return inflate_as(&data[2..], 0, limit, first).0;
     }
     out
 }
 
 /// What `data` gives, and whether damage ended it. Data that is only cut off
 /// is not damaged.
-fn inflate_as(data: &[u8], format: u32, limit: usize) -> (Vec<u8>, bool) {
+fn inflate_as(data: &[u8], format: u32, limit: usize, first: usize) -> (Vec<u8>, bool) {
     let flags = format
         | inflate_flags::TINFL_FLAG_HAS_MORE_INPUT
         | inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF
         | inflate_flags::TINFL_FLAG_IGNORE_ADLER32;
     let most = limit.saturating_add(1);
-    let mut out = vec![0; data.len().saturating_mul(2).max(512).min(most)];
+    let mut out = vec![0; first.min(most)];
     let mut state = Box::new(DecompressorOxide::new());
     let (mut read, mut written) = (0, 0);
     loop {

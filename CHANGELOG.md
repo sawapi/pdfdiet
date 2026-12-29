@@ -21,6 +21,8 @@
   as pdf.js, left out such a glyph.
 - Type 1 fonts as macOS writes them for fonts such as PingFang are converted to
   CFF. Documents with many of them get about 10% smaller.
+- Large Flate images take less memory, above all on macOS: a file made to have
+  80 images with one large mask took 6.8 GB and takes 0.7 GB.
 - Recompressed images of documents and screenshots are a little smaller, and
   so are CMYK images (smallpeg 0.20). Photos stay about the same.
 

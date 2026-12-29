@@ -11,7 +11,7 @@ use crate::ccitt;
 use crate::decode::{colorspace_components, decode_samples, indexed_palette};
 use crate::images::{ImageInfo, target_size};
 use crate::jpeg::{ChromaClass, classify_chroma, encode_jpeg};
-use crate::limits::{MAX_INFLATE, inflate};
+use crate::limits::MAX_INFLATE;
 use crate::parallel::Reads;
 use crate::{CompressOptions, CompressStats, dict_int, filter_names, resolve};
 
@@ -603,7 +603,7 @@ fn read_mask(doc: &Document, mask: &Object, soft: bool) -> Option<(usize, usize,
     let filters = filter_names(dict);
     let data = match filters.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => s.content.clone(),
-        ["FlateDecode"] => inflate(s, len as usize + h as usize).ok()?,
+        ["FlateDecode"] => crate::filters::decode_samples(s, len as usize + h as usize).ok()?,
         _ => return None,
     };
     // A soft mask is transparent where it is 0, a stencil where it is 1.
@@ -723,7 +723,7 @@ pub(crate) fn recompress_bilevel(
         .as_slice()
     {
         [] => stream.content.clone(),
-        ["FlateDecode"] => match inflate(stream, expected) {
+        ["FlateDecode"] => match crate::filters::decode_samples(stream, expected) {
             Ok(d) => d,
             Err(_) => return BilevelOutcome::Unsupported,
         },
