@@ -19,6 +19,10 @@
 //!   glyphs through the program's cmap, so when they are present the cmap
 //!   becomes the union of the subsets' cmaps, which must agree on every code
 //!   they both map, and glyph names (post) must agree or be absent;
+//! - the text shown with each program is known, and reaches no glyph that is
+//!   empty in this program but has an outline in another. Subsetters that
+//!   number their glyphs anew give a space the number that another subset has
+//!   for a letter. (Glyph 0 counts as reached: it stands for missing ones.)
 //! - no descriptor carries a /CIDSet, which would have to describe the
 //!   program exactly;
 //! - outlines present in several subsets are byte-identical and have the
@@ -38,11 +42,9 @@ use crate::model::{Dictionary, Document, Object, ObjectId, Stream};
 
 use std::collections::BTreeMap;
 
-#[cfg(test)]
-use crate::subset::CmapIndex;
 use crate::subset::{
-    add_composite_closure, assemble_font, be16, be32, find_table, is_font, outlined_gids,
-    table_tags,
+    CmapIndex, FontUsage, ProgramText, add_composite_closure, assemble_font, be16, be32,
+    find_table, is_font, outlined_gids, table_tags,
 };
 use crate::{MAX_INFLATE, MAX_PASS_BYTES, inflate, resolve, resolve_dict};
 
@@ -66,24 +68,27 @@ const CARRIED: &[&[u8; 4]] = &[b"cmap", b"name", b"post", b"OS/2", b"PCLT"];
 const DROPPED: &[&[u8; 4]] = &[b"DSIG", b"hdmx", b"LTSH", b"VDMX"];
 
 /// Merge groups of compatible subsets. Returns (programs merged away,
-/// stored bytes saved).
+/// stored bytes saved). `usage` is what `subset::collect_font_usage` found.
 pub(crate) fn union_cid_truetype_subsets(
     doc: &mut Document,
+    usage: Option<&FontUsage>,
     log: &mut Vec<String>,
 ) -> (usize, i64) {
-    union_cid_truetype_subsets_in(doc, log, crate::parallel::batch_bytes())
+    union_cid_truetype_subsets_in(doc, usage, log, crate::parallel::batch_bytes())
 }
 
 /// `union_cid_truetype_subsets`, compressing `batch` bytes of union
 /// programs at a time (any batch gives the same result).
 fn union_cid_truetype_subsets_in(
     doc: &mut Document,
+    usage: Option<&FontUsage>,
     log: &mut Vec<String>,
     batch: usize,
 ) -> (usize, i64) {
-    let Some(users) = program_users(doc) else {
+    let (Some(users), Some(usage)) = (program_users(doc), usage) else {
         return (0, 0);
     };
+    let text = ProgramText::of(doc, usage);
 
     // Group candidate programs by base font name and glyph count. A name
     // with more subsets than any real document carries is skipped outright
@@ -96,12 +101,13 @@ fn union_cid_truetype_subsets_in(
         }
     }
     let mut groups: HashMap<(Vec<u8>, u16), Vec<(ObjectId, Vec<u8>, usize)>> = HashMap::new();
+    let mut reached: HashMap<ObjectId, BTreeSet<u16>> = HashMap::new();
     let mut ids: Vec<&ObjectId> = users.keys().collect();
     ids.sort();
     let mut held = 0usize;
     for &program in ids {
         let (eligible, name, _) = &users[&program];
-        if !eligible || per_name[name] > MAX_SUBSETS_PER_FONT {
+        if !eligible || !(2..=MAX_SUBSETS_PER_FONT).contains(&per_name[name]) {
             continue;
         }
         let Ok(Object::Stream(s)) = doc.get_object(program) else {
@@ -127,6 +133,10 @@ fn union_cid_truetype_subsets_in(
         let Some(count) = find_table(&font, b"maxp").and_then(|(o, _)| be16(&font, o + 4)) else {
             continue;
         };
+        let Some(glyphs) = reached_glyphs(&text, program, &font) else {
+            continue;
+        };
+        reached.insert(program, glyphs);
         groups
             .entry((name.clone(), count))
             .or_default()
@@ -216,10 +226,11 @@ fn union_cid_truetype_subsets_in(
     let mut keys: Vec<_> = groups.keys().cloned().collect();
     keys.sort();
     // Glyph-metric comparisons the whole pass may spend (real documents use
-    // a few million; see metric_compatible_subgroups).
+    // a few million; see compatible_subgroups).
     let mut comparisons: u64 = MAX_METRIC_COMPARISONS;
     for key in keys {
-        for group in metric_compatible_subgroups(&groups[&key], key.1 as usize, &mut comparisons) {
+        let count = key.1 as usize;
+        for group in compatible_subgroups(&groups[&key], count, &reached, &mut comparisons) {
             let group = &group;
             if group.len() < 2 {
                 continue;
@@ -227,7 +238,15 @@ fn union_cid_truetype_subsets_in(
             let fonts: Vec<&[u8]> = group.iter().map(|(_, f, _)| f.as_slice()).collect();
             let cmap_used = group.iter().any(|(id, _, _)| users[id].2);
             let mut why = "";
-            let Some(union) = build_union_why(&fonts, cmap_used, &mut why) else {
+            let union = build_union_why(&fonts, cmap_used, &mut why).filter(|union| {
+                why = "text would reach other glyphs";
+                let mut group = group.iter();
+                !cmap_used || {
+                    let new = CmapIndex::parse(union);
+                    group.all(|(id, f, _)| text.finds_the_same(*id, &text.cmap(*id, f), &new))
+                }
+            });
+            let Some(union) = union else {
                 steps.push(Step::Note(format!(
                     "font {}: {} subsets left as they are ({why})",
                     String::from_utf8_lossy(&key.0),
@@ -254,23 +273,39 @@ fn union_cid_truetype_subsets_in(
     (merged, saved)
 }
 
+/// The glyphs of `font` that the text shown with `program` draws, with the
+/// parts of composite ones, and glyph 0. None if that is not known.
+fn reached_glyphs(text: &ProgramText, program: ObjectId, font: &[u8]) -> Option<BTreeSet<u16>> {
+    let mut glyphs = text.glyphs(program, &text.cmap(program, font))?;
+    glyphs.insert(0);
+    add_composite_closure(font, &mut glyphs)?;
+    Some(glyphs)
+}
+
 /// Split a group into subgroups whose members agree on the metrics of
 /// every glyph that none of them draws an outline for (the space, say) or
 /// that several do. Text extraction reads word gaps off the former, and an
 /// outline is moved to its left side bearing. Subsetters zero the metrics of
 /// glyphs a subset does not use, so where only one has the outline they may
-/// differ; subsets that disagree elsewhere must keep their own programs. Greedy, in object order; members
+/// differ, but then the text of the other must not reach the glyph: it would
+/// show the outline. Subsets that disagree elsewhere must keep their own programs. Greedy, in object order; members
 /// that cannot be parsed stay alone.
-fn metric_compatible_subgroups(
+fn compatible_subgroups(
     group: &[(ObjectId, Vec<u8>, usize)],
     count: usize,
+    reached: &HashMap<ObjectId, BTreeSet<u16>>,
     budget: &mut u64,
 ) -> Vec<Vec<(ObjectId, Vec<u8>, usize)>> {
     let parsed: Vec<Option<Parsed>> = group.iter().map(|(_, f, _)| parse(f, count)).collect();
-    let compatible = |a: &Parsed, b: &Parsed| {
+    let compatible = |a: (&Parsed, ObjectId), b: (&Parsed, ObjectId)| {
         (0..count).all(|g| {
             let empty = |p: &Parsed| p.loca[g] == p.loca[g + 1];
-            empty(a) != empty(b) || a.metrics[g] == b.metrics[g]
+            let without = match (empty(a.0), empty(b.0)) {
+                (true, false) => a.1,
+                (false, true) => b.1,
+                _ => return a.0.metrics[g] == b.0.metrics[g],
+            };
+            !reached[&without].contains(&(g as u16))
         })
     };
     let mut subgroups: Vec<Vec<usize>> = Vec::new();
@@ -288,10 +323,10 @@ fn metric_compatible_subgroups(
                 break;
             }
             *budget -= cost;
-            if sg
-                .iter()
-                .all(|&j| parsed[j].as_ref().is_some_and(|q| compatible(p, q)))
-            {
+            if sg.iter().all(|&j| {
+                let other = parsed[j].as_ref();
+                other.is_some_and(|q| compatible((p, group[i].0), (q, group[j].0)))
+            }) {
                 home = Some(k);
                 break;
             }
@@ -830,7 +865,7 @@ fn build_union_why(fonts: &[&[u8]], cmap_used: bool, why: &mut &'static str) -> 
 
     // Glyphs without an outline anywhere (the space, say) still carry an
     // advance, which text extraction uses to tell words apart: every subset
-    // must agree on it (metric_compatible_subgroups groups them so).
+    // must agree on it (compatible_subgroups groups them so).
     *why = "metrics of an outline-less glyph differ";
     let mut empty_metric: Vec<(u16, u16)> = Vec::with_capacity(count);
     for gid in 0..count {
@@ -1288,7 +1323,9 @@ mod tests {
             doc.add_object(f);
         }
         let mut log = Vec::new();
-        assert_eq!(union_cid_truetype_subsets(&mut doc, &mut log).0, 0);
+        let usage = FontUsage::of(&[]);
+        let merged = union_cid_truetype_subsets(&mut doc, Some(&usage), &mut log).0;
+        assert_eq!(merged, 0);
     }
 
     #[test]
@@ -1456,8 +1493,9 @@ mod tests {
         // It does not keep the others from being merged.
         let id = |n| (n, 0);
         let group = [(id(1), a, 0), (id(2), moved, 0), (id(3), b, 0)];
+        let nothing = [1, 2, 3].map(|n| (id(n), BTreeSet::new())).into();
         let split: Vec<Vec<ObjectId>> =
-            metric_compatible_subgroups(&group, 3, &mut u64::MAX.clone())
+            compatible_subgroups(&group, 3, &nothing, &mut u64::MAX.clone())
                 .iter()
                 .map(|g| g.iter().map(|m| m.0).collect())
                 .collect();
@@ -1559,13 +1597,15 @@ mod tests {
             let mut f = Dictionary::new();
             f.set("Type", Object::Name(b"Font".to_vec()));
             f.set("Subtype", Object::Name(b"TrueType".to_vec()));
+            f.set("Encoding", "WinAnsiEncoding");
             f.set("FontDescriptor", Object::Reference(desc));
             doc.add_object(f);
         }
+        let usage = FontUsage::of(&[]);
         let run = |batch: usize| {
             let mut doc = doc.clone();
             let mut log = Vec::new();
-            let stats = union_cid_truetype_subsets_in(&mut doc, &mut log, batch);
+            let stats = union_cid_truetype_subsets_in(&mut doc, Some(&usage), &mut log, batch);
             (stats, log, format!("{:?}", doc.objects))
         };
         let one_by_one = run(0);
@@ -1573,5 +1613,85 @@ mod tests {
         assert_eq!(one_by_one.1.len(), 3, "{:?}", one_by_one.1);
         assert_eq!(run(1), one_by_one);
         assert_eq!(run(usize::MAX), one_by_one);
+    }
+
+    /// Programs with these outlines and characters, each under a simple font
+    /// that shows a text: how many are merged away.
+    fn merged_away(subsets: &[(&[&[u8]], &[(u16, u16)], &[u8])]) -> usize {
+        let mut doc = Document::with_version("1.5");
+        let mut texts = Vec::new();
+        for (i, &(outlines, characters, text)) in subsets.iter().enumerate() {
+            // Not worth merging otherwise.
+            let extra = [(*b"cmap", cmap4(characters)), (*b"cvt ", noise(400, 1))];
+            let program = doc.add_object(compressed(font(outlines, &extra)));
+            let mut f = Dictionary::new();
+            f.set("Type", "Font");
+            f.set("Subtype", "TrueType");
+            f.set("Encoding", "WinAnsiEncoding");
+            let desc = descriptor(&mut doc, &format!("A{i}+A"), program);
+            f.set("FontDescriptor", desc);
+            texts.push((doc.add_object(f), text));
+        }
+        let mut log = Vec::new();
+        let merged =
+            |doc: &mut Document, usage| union_cid_truetype_subsets(doc, usage, &mut Vec::new()).0;
+        // Not without knowing the text.
+        assert_eq!(merged(&mut doc.clone(), None), 0);
+        union_cid_truetype_subsets(&mut doc, Some(&FontUsage::of(&texts)), &mut log).0
+    }
+
+    #[test]
+    fn a_space_does_not_become_a_letter_of_another_subset() {
+        let (a, b) = (&glyph(1)[..], &glyph(2)[..]);
+        // Glyph 2 is the space in the first and B in the second.
+        let first: (&[&[u8]], &[(u16, u16)]) = (&[&[], a, &[]], &[(0x41, 1), (0x20, 2)]);
+        let second: (&[&[u8]], &[(u16, u16)]) = (&[&[], a, b], &[(0x41, 1), (0x42, 2)]);
+        let with = |text| merged_away(&[(first.0, first.1, text), (second.0, second.1, b"AB")]);
+        assert_eq!(with(b"A A"), 0);
+        // A space that no text shows does no harm.
+        assert_eq!(with(b"AA"), 1);
+        // The order does not matter, and others can still be merged.
+        let spaced = (first.0, first.1, &b"A A"[..]);
+        let solid = (second.0, second.1, &b"AB"[..]);
+        assert_eq!(merged_away(&[solid, spaced]), 0);
+        assert_eq!(merged_away(&[solid, spaced, solid, spaced]), 2);
+    }
+
+    #[test]
+    fn a_missing_glyph_does_not_become_visible() {
+        let (a, b) = (&glyph(1)[..], &glyph(2)[..]);
+        let with = |notdef| {
+            let second = (&[notdef, a, &[]][..], &[(0x41, 1)][..], &b"A"[..]);
+            merged_away(&[(&[&[], &[], b], &[(0x42, 2)], b"B"), second])
+        };
+        assert_eq!(with(&[]), 1);
+        assert_eq!(with(b), 0);
+    }
+
+    #[test]
+    fn codes_find_the_same_glyphs_after_a_merge() {
+        let (a, b) = (&glyph(1)[..], &glyph(2)[..]);
+        let soft = (0x00AD, 2);
+        // A hyphen that is there is found first, whatever else is like it.
+        let outlines: &[&[u8]] = &[&[], a, &[]];
+        let maps = [[(0x2D, 1)], [(0x2010, 1)]];
+        let hyphen = |i: usize| (outlines, &maps[i][..], &b"-"[..]);
+        let other = (&[&[], &[], b][..], &[soft, (0x42, 2)][..], &b"B"[..]);
+        assert_eq!(merged_away(&[hyphen(0), other]), 1);
+        // Here a viewer has to look for one like it, and would find two.
+        assert_eq!(merged_away(&[hyphen(1), other]), 0);
+        // Viewers show these codes as a space and a hyphen, even if the font
+        // has the characters that they stand for.
+        for (code, own, shown) in [(0xA0, 0x00A0, 0x0020), (0xAD, 0x00AD, 0x002D)] {
+            let (map, text) = ([(own, 1)], [code]);
+            let map2 = [(shown, 2), (0x42, 2)];
+            let second = (other.0, &map2[..], &b"B"[..]);
+            assert_eq!(merged_away(&[(outlines, &map[..], &text[..]), second]), 0);
+            // Nor if it is the same glyph: it was not found before.
+            let same: &[&[u8]] = &[&[], a, b];
+            let map2 = [(shown, 1), (0x42, 2)];
+            let second = (same, &map2[..], &b"B"[..]);
+            assert_eq!(merged_away(&[(outlines, &map[..], &text[..]), second]), 0);
+        }
     }
 }

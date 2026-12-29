@@ -37,6 +37,19 @@ pub(crate) struct FontUsage {
     walked: HashSet<*const Dictionary>,
 }
 
+#[cfg(test)]
+impl FontUsage {
+    /// These texts, each in a font of its own.
+    pub(crate) fn of(texts: &[(ObjectId, &[u8])]) -> Self {
+        let text = |&(font, text): &(ObjectId, &[u8])| (font, HashSet::from([text.to_vec()]));
+        FontUsage {
+            strings: texts.iter().map(text).collect(),
+            tainted: HashSet::new(),
+            walked: HashSet::new(),
+        }
+    }
+}
+
 /// Where a content stream finds its resources.
 struct Resources<'a> {
     own: Option<&'a Dictionary>,
@@ -696,12 +709,7 @@ fn used_gids(
         if !cmap.readable {
             return None;
         }
-        // Every code once, however long the text is.
-        let mut shown = [false; 256];
-        for &code in strings.iter().flatten() {
-            shown[code as usize] = true;
-        }
-        for code in (0..=255u8).filter(|&c| shown[c as usize]) {
+        for code in codes(strings.iter()) {
             let found = cmap.simple(class, code);
             if found.is_empty() {
                 return None;
@@ -734,6 +742,99 @@ fn used_gids(
     Some(gids)
 }
 
+/// The text shown with each TrueType program all users of which are fully
+/// understood.
+pub(crate) struct ProgramText<'a> {
+    usage: &'a FontUsage,
+    users: HashMap<ObjectId, Vec<(ObjectId, FontClass)>>,
+}
+
+impl<'a> ProgramText<'a> {
+    pub(crate) fn of(doc: &Document, usage: &'a FontUsage) -> Self {
+        let mut users: HashMap<ObjectId, Vec<(ObjectId, FontClass)>> = HashMap::new();
+        let (fonts, mut blocked) = known_fonts(doc, usage);
+        for (id, font) in fonts {
+            match classify(doc, font) {
+                Some((program, class)) => users.entry(program).or_default().push((id, class)),
+                // What is known of a program it shares is not all.
+                None => blocked.extend(font_programs(doc, font)),
+            }
+        }
+        users.retain(|program, _| !blocked.contains(program));
+        ProgramText { usage, users }
+    }
+
+    fn ids(&self) -> Vec<ObjectId> {
+        let mut ids: Vec<ObjectId> = self.users.keys().copied().collect();
+        ids.sort();
+        ids
+    }
+
+    /// The glyphs the text reaches through `cmap`, without the parts of
+    /// composite ones. None if that is not known.
+    pub(crate) fn glyphs(&self, program: ObjectId, cmap: &CmapIndex) -> Option<BTreeSet<u16>> {
+        let mut glyphs = BTreeSet::new();
+        for (font, class) in self.users.get(&program)? {
+            if let Some(strings) = self.usage.strings.get(font) {
+                glyphs.extend(used_gids(class, strings, cmap)?);
+            }
+        }
+        Some(glyphs)
+    }
+
+    /// The `cmap` of `font`, the content of `program`. Empty if only CIDs are
+    /// shown with it, which do not go through it: names take long to read.
+    pub(crate) fn cmap(&self, program: ObjectId, font: &[u8]) -> CmapIndex {
+        let mut users = self.users.get(&program).into_iter().flatten();
+        let only_cids = users.all(|(_, class)| matches!(class, FontClass::CidIdentity { .. }));
+        CmapIndex::parse(if only_cids { &[] } else { font })
+    }
+
+    /// Whether the text finds the same glyphs through `new` as through `old`,
+    /// which has the same subtables with maybe fewer characters.
+    pub(crate) fn finds_the_same(
+        &self,
+        program: ObjectId,
+        old: &CmapIndex,
+        new: &CmapIndex,
+    ) -> bool {
+        let users = self.users.get(&program).into_iter().flatten();
+        users.into_iter().all(|(font, class)| {
+            let strings = self.usage.strings.get(font).into_iter().flatten();
+            // CIDs do not go through it.
+            matches!(class, FontClass::CidIdentity { .. })
+                || codes(strings).all(|code| {
+                    let itself = old.maps_itself(class, code);
+                    let (old, new) = (
+                        old.find(class, code, !itself),
+                        new.find(class, code, !itself),
+                    );
+                    // A viewer may know only one of the ways, and find nothing
+                    // in `old`. (Every viewer finds a
+                    // character that maps itself.)
+                    match itself {
+                        true => {
+                            let gids = |ways: BTreeSet<(Way, u16)>| -> BTreeSet<u16> {
+                                ways.into_iter().map(|(_, gid)| gid).collect()
+                            };
+                            gids(old) == gids(new)
+                        }
+                        false => old == new,
+                    }
+                })
+        })
+    }
+}
+
+/// The codes in the text of a simple font, each once.
+fn codes<'a>(strings: impl Iterator<Item = &'a Vec<u8>>) -> impl Iterator<Item = u8> {
+    let mut shown = [false; 256];
+    for &code in strings.flatten() {
+        shown[code as usize] = true;
+    }
+    (0..=255u8).filter(move |&c| shown[c as usize])
+}
+
 // ---------------------------------------------------------------------------
 // TrueType parsing.
 
@@ -743,6 +844,10 @@ pub(crate) fn be16(d: &[u8], o: usize) -> Option<u16> {
 pub(crate) fn be32(d: &[u8], o: usize) -> Option<u32> {
     Some(u32::from_be_bytes(d.get(o..o + 4)?.try_into().ok()?))
 }
+
+/// The platform and encoding of a `cmap` subtable, if it is one, and a
+/// character: see [`CmapIndex::find`].
+type Way = (Option<(u16, u16)>, u16);
 
 /// The ways from a character to a glyph: a font's `cmap`, and the glyph names
 /// of its `post`.
@@ -864,13 +969,39 @@ impl CmapIndex {
     /// and on what the program has, and not all viewers follow it: so all
     /// characters the code may stand for are looked up in all subtables.
     fn simple(&self, class: &FontClass, code: u8) -> BTreeSet<u16> {
+        let ways = self.find(class, code, true);
+        ways.into_iter().map(|(_, gid)| gid).collect()
+    }
+
+    /// Whether all Unicode subtables have the very character that `code`
+    /// stands for, so that no viewer has to look for one like it.
+    fn maps_itself(&self, class: &FontClass, code: u8) -> bool {
+        let FontClass::SimpleWinAnsi { differences } = class else {
+            return false;
+        };
+        let unicode = match differences.get(&code) {
+            Some((_, unicode)) => Some(*unicode),
+            // Viewers take these for a space and a hyphen.
+            None if matches!(code, 0xA0 | 0xAD) => None,
+            None => glyphnames::win_ansi(code),
+        };
+        let mut tables = self.subtables.iter().filter(|t| t.0 != 1).peekable();
+        tables.peek().is_some()
+            && unicode.is_some_and(|u| tables.all(|t| self.read(t.2, u as u32).is_some()))
+    }
+
+    /// [`Self::simple`], with or without the characters that are `alike`, and
+    /// with the way to each glyph: the subtable (None for the glyph names) and
+    /// the character looked up.
+    fn find(&self, class: &FontClass, code: u8, alike: bool) -> BTreeSet<(Way, u16)> {
         let mut unicodes: Vec<u16> = Vec::new();
-        let mut gids: Vec<u16> = Vec::new();
+        let mut found: Vec<(Way, u16)> = Vec::new();
         match class {
             FontClass::SimpleWinAnsi { differences } => match differences.get(&code) {
                 Some((name, unicode)) => {
                     unicodes.push(*unicode);
-                    gids.extend(self.by_name.get(name).into_iter().flatten());
+                    let named = self.by_name.get(name).into_iter().flatten();
+                    found.extend(named.map(|&gid| ((None, *unicode), gid)));
                 }
                 None => unicodes.extend(glyphnames::win_ansi(code)),
             },
@@ -881,13 +1012,20 @@ impl CmapIndex {
                 unicodes.extend(glyphnames::win_ansi(code));
             }
         }
-        let unicodes: BTreeSet<u16> = unicodes.into_iter().flat_map(glyphnames::alike).collect();
+        let unicodes: BTreeSet<u16> = match alike {
+            true => unicodes.into_iter().flat_map(glyphnames::alike).collect(),
+            false => unicodes.into_iter().collect(),
+        };
         for &u in &unicodes {
-            gids.extend(self.by_unicode.get(&u).into_iter().flatten());
+            let named = self.by_unicode.get(&u).into_iter().flatten();
+            found.extend(named.map(|&gid| ((None, u), gid)));
         }
         let direct = [0, 0xF000, 0xF100, 0xF200].map(|high| high + code as u16);
-        for &(platform, _, off) in &self.subtables {
-            let mut look = |c: u16| gids.extend(self.read(off, c as u32));
+        for &(platform, encoding, off) in &self.subtables {
+            let mut look = |c: u16| {
+                let gid = self.read(off, c as u32);
+                found.extend(gid.map(|gid| ((Some((platform, encoding)), c), gid)));
+            };
             unicodes.iter().copied().chain(direct).for_each(&mut look);
             if platform == 1 {
                 let codes = unicodes.iter().filter_map(|&u| glyphnames::mac_code(u));
@@ -895,7 +1033,7 @@ impl CmapIndex {
             }
         }
         // Glyph 0 is as good as none (and is kept anyway).
-        gids.into_iter().filter(|&g| g != 0).collect()
+        found.into_iter().filter(|&(_, g)| g != 0).collect()
     }
 
     /// Look `code` up in the (platform, encoding) subtable.
@@ -1413,40 +1551,32 @@ pub(crate) fn add_composite_closure(font: &[u8], gids: &mut BTreeSet<u16>) -> Op
 /// Shrink embedded TrueType programs to the glyph slots the document can
 /// reach. With `drop_outlines`, also empty the outlines of glyphs no shown
 /// text reaches (opt-in; see CompressOptions::subset_outlines). Returns
-/// (programs shrunk, stream bytes saved).
+/// (programs shrunk, stream bytes saved). `usage` is what
+/// [`collect_font_usage`] found.
 pub(crate) fn subset_truetype_fonts(
     doc: &mut Document,
+    usage: Option<&FontUsage>,
     log: &mut Vec<String>,
     drop_outlines: bool,
 ) -> (usize, i64) {
-    subset_truetype_fonts_in(doc, log, drop_outlines, crate::parallel::batch_bytes())
+    let batch = crate::parallel::batch_bytes();
+    subset_truetype_fonts_in(doc, usage, log, drop_outlines, batch)
 }
 
 /// `subset_truetype_fonts`, compressing `batch` bytes of programs at a time
 /// (any batch gives the same result).
 fn subset_truetype_fonts_in(
     doc: &mut Document,
+    usage: Option<&FontUsage>,
     log: &mut Vec<String>,
     drop_outlines: bool,
     batch: usize,
 ) -> (usize, i64) {
-    let Some(usage) = collect_font_usage(doc) else {
+    let Some(usage) = usage else {
         log.push("font subsetting: skipped (document outside the walker's model)".into());
         return (0, 0);
     };
-
-    // Group font dicts by TrueType program; every user of a program must be
-    // fully interpretable or the program is left alone.
-    let mut programs: HashMap<ObjectId, Vec<(ObjectId, FontClass)>> = HashMap::new();
-    let (fonts, mut blocked) = known_fonts(doc, &usage);
-    for (fid, dict) in fonts {
-        match classify(doc, dict) {
-            Some((program, class)) => programs.entry(program).or_default().push((fid, class)),
-            // Not eligible itself, so a program it shares must not be shrunk
-            // based on partial knowledge.
-            None => blocked.extend(font_programs(doc, dict)),
-        }
-    }
+    let programs = ProgramText::of(doc, usage);
 
     // Truncated programs are compressed together (on several threads) and
     // then applied in program order, as one after another would be: each
@@ -1502,12 +1632,7 @@ fn subset_truetype_fonts_in(
     };
     let mut pending: Vec<Truncated> = Vec::new();
     let mut held = 0usize;
-    let mut ids: Vec<ObjectId> = programs.keys().copied().collect();
-    ids.sort();
-    for program_id in ids {
-        if blocked.contains(&program_id) {
-            continue;
-        }
+    for program_id in programs.ids() {
         // A program reached through a reference may be one still pending:
         // apply those first, so it is read as it would be one at a time.
         if !matches!(doc.objects.get(&program_id), Some(Object::Stream(_))) {
@@ -1547,22 +1672,10 @@ fn subset_truetype_fonts_in(
             outlined.clone()
         };
         keep.insert(0);
-        let mut resolvable = true;
-        let cmap = CmapIndex::parse(&font);
-        for (fid, class) in &programs[&program_id] {
-            let empty = HashSet::new();
-            let strings = usage.strings.get(fid).unwrap_or(&empty);
-            match used_gids(class, strings, &cmap) {
-                Some(gids) => keep.extend(gids),
-                None => {
-                    resolvable = false;
-                    break;
-                }
-            }
-        }
-        if !resolvable {
+        let Some(shown) = programs.glyphs(program_id, &CmapIndex::parse(&font)) else {
             continue;
-        }
+        };
+        keep.extend(shown);
         if add_composite_closure(&font, &mut keep).is_none() {
             continue;
         }
@@ -1815,7 +1928,10 @@ mod tests {
         let run = |batch: usize| {
             let mut doc = doc.clone();
             let mut log = Vec::new();
-            let stats = subset_truetype_fonts_in(&mut doc, &mut log, true, batch);
+            let stats = {
+                let usage = collect_font_usage(&doc);
+                subset_truetype_fonts_in(&mut doc, usage.as_ref(), &mut log, true, batch)
+            };
             (stats, log, format!("{:?}", doc.objects))
         };
         let one_by_one = run(0);
@@ -2332,7 +2448,8 @@ mod tests {
                 let fonts = dictionary! { "Helv" => Object::Reference(f2) };
                 doc.add_object(dictionary! { "Other" => dictionary! { "Font" => fonts } });
             }
-            subset_truetype_fonts(&mut doc, &mut Vec::new(), true).0
+            let usage = collect_font_usage(&doc);
+            subset_truetype_fonts(&mut doc, usage.as_ref(), &mut Vec::new(), true).0
         };
         assert_eq!(shortened("WinAnsiEncoding", false), 1);
         assert_eq!(shortened("MacExpertEncoding", false), 0);
@@ -2356,7 +2473,9 @@ mod tests {
                 f.set("Encoding", name("WinAnsiEncoding"));
             }
         }
-        assert_eq!(subset_truetype_fonts(&mut doc, &mut Vec::new(), true).0, 1);
+        let usage = collect_font_usage(&doc);
+        let shrunk = subset_truetype_fonts(&mut doc, usage.as_ref(), &mut Vec::new(), true).0;
+        assert_eq!(shrunk, 1);
         let stream = doc.get_object(program).unwrap().as_stream().unwrap();
         assert!(!crate::filters::has_params(&stream.dict));
     }
