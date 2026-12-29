@@ -534,6 +534,9 @@ impl<'a> Parser<'a> {
         if self.at(q) != Some(b']') {
             return Err(Stop::Back);
         }
+        // There is room for four after the first: most of what a document full
+        // of small arrays and dictionaries would take.
+        items.shrink_to_fit();
         Ok((items, q + 1))
     }
 
@@ -580,6 +583,7 @@ impl<'a> Parser<'a> {
         if !self.starts(q, b">>") {
             return Err(Stop::Back);
         }
+        dict.shrink_to_fit();
         Ok((dict, q + 2))
     }
 
