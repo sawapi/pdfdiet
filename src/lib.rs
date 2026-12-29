@@ -722,17 +722,26 @@ fn process_image(
     // resampling and JPEG (of this image and of its mask) spread them
     // into the visible edge; replace them with nearby visible colors.
     let mut img = decoded;
+    // (An image that is a mask itself is used without its own: nothing of it
+    // is hidden then.)
+    let has =
+        |key: &[u8]| matches!(doc.get_object(info.id), Ok(Object::Stream(s)) if s.dict.has(key));
+    let two_colors = recompress::has_two_colors(&img);
     let mut original = None;
-    let hidden = fill_hidden(doc, info.id, (info.width, info.height), |hidden| {
-        original = Some(img.clone());
-        recompress::bleed(
-            &mut img.samples,
-            info.width as usize,
-            info.height as usize,
-            img.channels.into(),
-            hidden,
-        );
-    });
+    let hidden = match mask_use {
+        Some(_) if has(b"SMask") || has(b"Mask") => Hidden::Unknown,
+        Some(_) => Hidden::Nothing,
+        None => fill_hidden(doc, info.id, (info.width, info.height), |hidden| {
+            original = two_colors.then(|| img.clone());
+            recompress::bleed(
+                &mut img.samples,
+                info.width as usize,
+                info.height as usize,
+                img.channels.into(),
+                hidden,
+            );
+        }),
+    };
     out.nothing_hidden = hidden == Hidden::Nothing;
     let (mut new_w, mut new_h) = target_size(info, opts);
 
@@ -740,11 +749,7 @@ fn process_image(
     // stored as 8-bit) become palette images at full resolution: exact, and
     // nothing to blur. One whose shape is all in its soft mask (a signature,
     // a logo) has just one color, and is as exact in any size.
-    let has_soft_mask = matches!(
-        doc.get_object(info.id),
-        Ok(Object::Stream(s)) if s.dict.has(b"SMask")
-    );
-    let one_color = has_soft_mask && hidden != Hidden::Unknown && {
+    let one_color = has(b"SMask") && hidden != Hidden::Unknown && {
         let c = usize::from(img.channels);
         img.samples.chunks_exact(c).all(|p| p == &img.samples[..c])
     };
@@ -755,9 +760,10 @@ fn process_image(
         original = None;
     }
     let exact = original.as_ref().unwrap_or(&img);
+    let is_filled = hidden == Hidden::Filled && original.is_none();
     match recompress_two_color(doc, &mut out.staged, info, exact, mask_use.is_some()) {
         TwoColor::Recompressed { to } => {
-            out.nothing_hidden |= one_color;
+            out.nothing_hidden |= is_filled;
             out.log.push(format!(
                 "obj {} {}: {} -> {} bytes [2-color, lossless]",
                 info.id.0, info.id.1, info.stream_len, to
@@ -780,7 +786,7 @@ fn process_image(
         Some(of) => {
             new_w = new_w.max(of.size.0).min(img.width);
             new_h = new_h.max(of.size.1).min(img.height);
-            of.may_blur
+            of.may_blur && hidden != Hidden::Unknown
         }
         None => hidden != Hidden::Unknown,
     };
@@ -1849,6 +1855,33 @@ mod signature_tests {
         let ([image, _], log) =
             compress_masked(300, ("DeviceGray", samples.clone()), "SMask", mask);
         assert!(image.0 == 300 && image.2 == samples, "{log:?}");
+        // One that is not there hides nothing.
+        let mut doc = Document::with_version("1.7");
+        let nowhere = doc.new_object_id();
+        let dict = dictionary! { "SMask" => nowhere };
+        let image = doc.add_object(Stream::new(dict, Vec::new()));
+        let hidden = fill_hidden(&doc, image, (300, 300), |_| panic!());
+        assert_eq!(hidden, Hidden::Nothing);
+        // Then the other kind counts; but not through a second reference.
+        let mut stencil_dict = stencil();
+        stencil_dict.set("Subtype", "Image");
+        let mask = doc.add_object(Stream::new(stencil_dict, pack(false)));
+        let hop = doc.add_object(Object::Reference(mask));
+        for (mask, expected) in [(mask, Hidden::Filled), (hop, Hidden::Unknown)] {
+            let dict = dictionary! { "SMask" => nowhere, "Mask" => mask };
+            let image = doc.add_object(Stream::new(dict, Vec::new()));
+            let mut found = Vec::new();
+            let hidden = fill_hidden(&doc, image, (300, 300), |hidden| found = hidden);
+            assert_eq!(hidden, expected);
+            if hidden == Hidden::Filled {
+                assert!(
+                    found
+                        .iter()
+                        .zip(&visible)
+                        .all(|(hidden, visible)| hidden != visible)
+                );
+            }
+        }
     }
 
     #[test]
@@ -1879,5 +1912,56 @@ mod signature_tests {
             image.2.chunks(3).all(|p| p[0] > 180 && p[2] < 80),
             "{log:?}"
         );
+    }
+
+    #[test]
+    fn hidden_pixels_are_those_that_all_of_the_mask_hides() {
+        let sizes = [1, 2, 3, 5, 7, 12];
+        for (i, (w, h)) in sizes
+            .iter()
+            .flat_map(|&w| sizes.map(|h| (w, h)))
+            .enumerate()
+        {
+            for (mw, mh) in sizes.iter().flat_map(|&w| sizes.map(|h| (w, h))) {
+                let alpha: Vec<u8> = (0..mw * mh)
+                    .map(|k| u8::from((k * 7 + i * 5 + k / 3) % 4 == 0))
+                    .collect();
+                let mut doc = Document::with_version("1.7");
+                let mut dict = gray_mask(mw as i64);
+                dict.set("Height", mh as i64);
+                let mask = doc.add_object(Stream::new(dict, alpha.clone()));
+                let image =
+                    doc.add_object(Stream::new(dictionary! { "SMask" => mask }, Vec::new()));
+                let near = |p: usize, of: usize, m: usize, n: usize| {
+                    let far = if n < of { of } else { 0 };
+                    m * of < (p + 1) * n + far && p * n < (m + 1) * of + far
+                };
+                let is_hidden = |x: usize, y: usize| {
+                    (0..mw * mh).all(|k| {
+                        let covers = near(x, w, k % mw, mw) && near(y, h, k / mw, mh);
+                        !covers || alpha[k] == 0
+                    })
+                };
+                let expected: Vec<bool> = (0..w * h).map(|p| is_hidden(p % w, p / w)).collect();
+                let mut found = None;
+                fill_hidden(&doc, image, (w as i64, h as i64), |hidden| {
+                    found = Some(hidden)
+                });
+                let mixed = expected.contains(&true) && expected.contains(&false);
+                assert_eq!(found, mixed.then_some(expected), "{w}x{h} {mw}x{mh}");
+            }
+        }
+        // Each axis on its own: no more work than there are samples.
+        let mut doc = Document::with_version("1.7");
+        let mut dict = gray_mask(1);
+        dict.set("Height", 65_535);
+        let mut alpha = vec![0; 65_535];
+        alpha[65_534] = 255;
+        let mask = doc.add_object(Stream::new(dict, alpha));
+        let image = doc.add_object(Stream::new(dictionary! { "SMask" => mask }, Vec::new()));
+        for _ in 0..100 {
+            let hidden = fill_hidden(&doc, image, (65_535, 1), |_| panic!());
+            assert_eq!(hidden, Hidden::Nothing);
+        }
     }
 }

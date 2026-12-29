@@ -342,6 +342,16 @@ pub(crate) enum TwoColor {
     MoreColors,
 }
 
+/// Whether the pixels have at most two colors.
+pub(crate) fn has_two_colors(img: &Pixels) -> bool {
+    let mut pixels = img.samples.chunks_exact(img.channels.into());
+    let Some(first) = pixels.next() else {
+        return true;
+    };
+    let second = pixels.find(|p| *p != first);
+    second.is_none_or(|second| pixels.all(|p| p == first || p == second))
+}
+
 /// Re-encode an image whose decoded pixels take at most two colors
 /// losslessly, at its own resolution, with Flate; nothing is resampled or
 /// JPEG-encoded, so a QR code or binarized line art keeps every edge.
@@ -472,7 +482,7 @@ pub(crate) enum Hidden {
 /// neighboring visible colors makes any such leak invisible.
 ///
 /// The mask is read as it is in the file, in any size: a pixel is hidden if
-/// all of the mask that covers it is. /Matte masks never get here (the pair
+/// all of the mask that covers it is transparent. /Matte masks never get here (the pair
 /// code keeps their samples consistent instead).
 pub(crate) fn fill_hidden(
     doc: &Document,
@@ -483,12 +493,22 @@ pub(crate) fn fill_hidden(
     let Ok(Object::Stream(s)) = doc.get_object(id) else {
         return Hidden::Unknown;
     };
-    // A soft mask overrides the other kind.
-    let mask = match (s.dict.get(b"SMask"), s.dict.get(b"Mask")) {
-        (Ok(soft), _) => read_mask(doc, soft, true),
-        (_, Ok(stencil)) => read_mask(doc, stencil, false),
+    // A soft mask overrides the other kind. One that leads nowhere is none.
+    let leads_to = |key: &[u8]| {
+        let mask = s.dict.get(key).ok()?;
+        matches!(resolve(doc, mask), Ok(Object::Stream(_))).then_some(mask)
+    };
+    let (mask, soft) = match (leads_to(b"SMask"), leads_to(b"Mask")) {
+        (Some(soft), _) => (soft, true),
+        (_, Some(stencil)) => (stencil, false),
         _ => return Hidden::Nothing,
     };
+    // Viewers ignore one that is reached through a second reference.
+    let is_direct = matches!(
+        mask,
+        Object::Reference(id) if matches!(doc.objects.get(id), Some(Object::Stream(_)))
+    );
+    let mask = is_direct.then(|| read_mask(doc, mask, soft)).flatten();
     let (Some((mw, mh, clear)), (w @ 1.., h @ 1..)) = (mask, size) else {
         return Hidden::Unknown;
     };
@@ -496,16 +516,31 @@ pub(crate) fn fill_hidden(
         return Hidden::Nothing;
     }
     let (w, h) = (w as usize, h as usize);
-    // What of `n` mask samples covers pixel `i` of `of`.
-    let cover = |i: usize, of: usize, n: usize| i * n / of..((i + 1) * n).div_ceil(of);
-    let mut hidden = Vec::with_capacity(w * h);
+    // What of `n` mask samples covers pixel `i` of `of`. Viewers smooth a mask
+    // that is coarser than the image, so there its neighbors count, too.
+    let cover = |i: usize, of: usize, n: usize| {
+        let more = usize::from(n < of);
+        let end = ((i + 1) * n).div_ceil(of) + more;
+        (i * n / of).saturating_sub(more)..end.min(n)
+    };
+    // First the rows are put together, then the columns, so that no sample is
+    // looked at once for every pixel it is near.
+    let mut hidden: Vec<bool> = Vec::with_capacity(w * h);
+    let mut last = 0..0;
     for y in 0..h {
         let rows = cover(y, h, mh);
-        hidden.extend((0..w).map(|x| {
-            let columns = cover(x, w, mw);
-            rows.clone()
-                .all(|r| clear[r * mw..][columns.clone()].iter().all(|&c| c))
-        }));
+        if rows == last {
+            hidden.extend_from_within((y - 1) * w..);
+            continue;
+        }
+        let mut line = clear[rows.start * mw..][..mw].to_vec();
+        for r in rows.start + 1..rows.end {
+            for (all, &c) in line.iter_mut().zip(&clear[r * mw..]) {
+                *all &= c;
+            }
+        }
+        hidden.extend((0..w).map(|x| line[cover(x, w, mw)].iter().all(|&c| c)));
+        last = rows;
     }
     if !hidden.contains(&true) || !hidden.contains(&false) {
         return Hidden::Nothing;
