@@ -8,6 +8,9 @@
   B, are packed better without a loss. They were left as they are.
 - JPEGs whose scans list the components in another order than the header are
   left as they are. Recompressing them changed their colors on macOS.
+- Updated documents with more or less space than usual around the offset after
+  `startxref` are read. So are those where an offset leads to the space before
+  a cross-reference table.
 - Documents with a field for a signature where nobody has signed yet are no
   longer refused as digitally signed.
 - Type 1 fonts with a glyph that has more stem hints in one direction than a
