@@ -37,7 +37,7 @@ fn ours(pdf: &[u8], offset: usize) -> Option<Object> {
     parser
         .indirect_object(offset, Some((1, 0)), &mut |_, _| None)
         .ok()
-        .map(|(_, object)| object)
+        .map(|(_, object)| crate::model::tests::rounded(object))
 }
 
 #[track_caller]
@@ -470,7 +470,8 @@ fn object_stream_members_read_as_before() {
         }
         let ours = (start < content.len())
             .then(|| Parser::new(&content, PLENTY).member(start).ok())
-            .flatten();
+            .flatten()
+            .map(crate::model::tests::rounded);
         if ours != theirs {
             differ.push(String::from_utf8_lossy(&member).into_owned());
         }

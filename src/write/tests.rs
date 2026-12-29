@@ -34,6 +34,7 @@ fn same(doc: &Document) -> Vec<u8> {
             read.objects.retain(|id, object| {
                 let is_own = !doc.objects.contains_key(id);
                 assert!(!is_own || matches!(object, Object::Stream(_)));
+                *object = crate::model::tests::rounded(object.clone());
                 !is_own && id.0 != 0
             });
             for key in [
@@ -102,7 +103,7 @@ impl Rng {
             1e-9,
             3.4e38,
             0.1,
-            f32::MIN_POSITIVE,
+            f32::MIN_POSITIVE.into(),
         ];
         match self.below(if depth < 4 { 11 } else { 8 }) {
             0 => Object::Null,
@@ -376,8 +377,30 @@ fn mere_references_stay_out_of_object_streams() {
 #[test]
 fn reals_are_finite() {
     let mut out = Vec::new();
-    write_object(&mut out, &Object::Real(f32::NEG_INFINITY));
-    assert_eq!(out, format!("{}", f32::MIN).as_bytes());
+    write_object(&mut out, &Object::Real(f64::NEG_INFINITY));
+    assert_eq!(out, format!("{}", f64::from(f32::MIN)).as_bytes());
+}
+
+#[test]
+fn reals_keep_the_digits_that_count() {
+    for (value, text) in [
+        (139.767125456, "139.767125456"),
+        (3949876.543, "3949876.543"),
+        // An f32 has this value, but Rust writes fewer digits for that.
+        (3949876.75, "3949876.75"),
+        (595.32001, "595.32001"),
+        (123.456789012345, "123.4567890123"),
+        (-99999.98765432109, "-99999.9876543211"),
+        (1234567890.12345, "1234567890.12345"),
+        (-0.10000000149011612, "-0.1"),
+        (1e-50, "0"),
+        (0.5, "0.5"),
+        (2.0, "2"),
+    ] {
+        let mut out = Vec::new();
+        write_object(&mut out, &Object::Real(value));
+        assert_eq!(String::from_utf8(out).unwrap(), text);
+    }
 }
 
 #[test]
