@@ -1560,6 +1560,9 @@ fn names_every_code(doc: &Document, font: &Dictionary) -> bool {
     let (Some(first), Some(last)) = (code(b"FirstChar"), code(b"LastChar")) else {
         return false;
     };
+    if last < first {
+        return false;
+    }
     let named = is_named.get(first..last.saturating_add(1));
     named.is_some_and(|named| named.iter().all(|&is_named| is_named))
 }
@@ -2327,6 +2330,9 @@ mod tests {
             );
             assert!(converts("", encoding));
         }
+        let mut backwards = dict(vec![("FirstChar", 34.into()), ("LastChar", 33.into())]);
+        backwards.set("Encoding", names(0, 256).unwrap());
+        assert!(!names_every_code(&Document::new(), &backwards));
         let mut with_base = dict(vec![("BaseEncoding", name("WinAnsiEncoding"))]);
         with_base.set("Differences", Object::Array(vec![]));
         assert!(converts(standard, Some(with_base.into())));
