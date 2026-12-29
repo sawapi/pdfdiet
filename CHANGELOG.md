@@ -21,6 +21,8 @@
   as pdf.js, left out such a glyph.
 - Type 1 fonts as macOS writes them for fonts such as PingFang are converted to
   CFF. Documents with many of them get about 10% smaller.
+- Large Flate images take less memory, above all on macOS: a file made to have
+  80 images with one large mask took 6.8 GB and takes 0.7 GB.
 - Small files made to take minutes, whose many pages share a long list of
   annotations or are below a long chain of page tree nodes, take seconds.
 - Numbers keep up to ten decimals. Those with more than about seven digits

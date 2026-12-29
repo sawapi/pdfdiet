@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::dictionary;
 use crate::model::tests::reworded;
 
 /// `rows` as a stream whose rows are predicted as `kinds` say in turn.
@@ -710,4 +711,27 @@ fn parameters_do_not_count_for_a_filter_that_is_added() {
         assert!(!stream.dict.has(b"Filter"));
         assert_eq!(stream.content.len(), 1000);
     }
+}
+
+#[test]
+fn samples_decode_as_other_data() {
+    let samples: Vec<u8> = (0..60_000u32).map(|i| (i / 7) as u8).collect();
+    let mut stream = Stream::new(Dictionary::new(), samples.clone());
+    compress(&mut stream);
+    assert!(stream.dict.has(b"Filter"));
+    // As long as said, shorter, longer, and cut off.
+    let mut cut = stream.clone();
+    cut.content.truncate(stream.content.len() / 2);
+    for stream in [&stream, &cut] {
+        for len in [60_000, 60_100, 59_999, 100, 1 << 30] {
+            let (a, b) = (decode_samples(stream, len), decode(stream, len));
+            assert!(a.ok() == b.ok(), "{len}");
+        }
+    }
+    assert!(decode_samples(&stream, 60_000).ok() == Some(samples));
+    // With a predictor.
+    let params = dictionary! { "Predictor" => 15, "Columns" => 99 };
+    stream.dict.set("DecodeParms", params);
+    let (a, b) = (decode_samples(&stream, 60_000), decode(&stream, 60_000));
+    assert!(a.ok() == b.ok());
 }
