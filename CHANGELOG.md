@@ -8,6 +8,9 @@
   B, are packed better without a loss. They were left as they are.
 - JPEGs whose scans list the components in another order than the header are
   left as they are. Recompressing them changed their colors on macOS.
+- Long tagged documents full of tables are no longer refused with "too much
+  work reading objects" that early: one with 240 cells on each page may have
+  over 1,200 pages instead of 650. They also take a little less memory.
 - Recompressed images of documents and screenshots are a little smaller, and
   so are CMYK images (smallpeg 0.20). Photos stay about the same.
 

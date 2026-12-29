@@ -198,6 +198,16 @@ impl Dictionary {
         }
     }
 
+    /// Give back the room for more entries.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.entries.shrink_to_fit();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.entries.capacity()
+    }
+
     /// Take out an entry. The last one takes its place.
     pub(crate) fn remove(&mut self, key: &[u8]) -> Option<Object> {
         let place = self.place(key)?;

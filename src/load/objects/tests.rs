@@ -842,7 +842,7 @@ fn large_documents_may_take_more() {
     let small = crate::load::allowance(1000);
     let large = crate::load::allowance(3 << 30);
     // A small file may not hold values by the gigabyte.
-    assert!(small.values < 3_001_000 && small.bytes < 257 << 20);
+    assert!(small.values < 7_001_000 && small.bytes < 257 << 20);
     // A large one may be all stream data, or all small objects.
     assert!(large.bytes > 6 << 30 && large.scanned > 12 << 30);
     assert!(large.values > 700_000_000);

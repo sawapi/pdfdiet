@@ -703,3 +703,18 @@ fn object_stream_members(
     }
     compared
 }
+
+/// One of a million small arrays and dictionaries should not have room for
+/// more in it.
+#[test]
+fn containers_take_no_more_room_than_they_need() {
+    let mut parser = Parser::new(b"<< /A [1] /B << /C 2 >> >>", PLENTY);
+    let (dict, _) = parser.dictionary_at(0).unwrap();
+    assert_eq!(dict.capacity(), 2);
+    let Ok(Object::Array(items)) = dict.get(b"A") else {
+        panic!("{dict:?}");
+    };
+    assert_eq!(items.capacity(), 1);
+    let inner = dict.get(b"B").and_then(Object::as_dict).unwrap();
+    assert_eq!(inner.capacity(), 1);
+}
