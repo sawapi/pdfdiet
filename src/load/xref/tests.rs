@@ -1014,7 +1014,6 @@ fn the_offset_may_have_any_space_around_it() {
         "startxref @\n%%EOF\n",
         "startxref\n@ %%EOF",
         "startxref\n@                              \n%%EOF",
-        &format!("startxref\n@\n%%EOF\n{zeros}"),
     ] {
         assert_eq!(listed(&with(tail)), Ok((xref, all.clone())), "{tail:?}");
     }
@@ -1024,6 +1023,10 @@ fn the_offset_may_have_any_space_around_it() {
         "startxref\n\n%%EOF",
         "startxref\n@\nx\n%%EOF",
         "startxref\n@ 1\n%%EOF",
+        // Something may have been there.
+        "startxref\n@\n\0\0\0%%EOF",
+        "startxref\n\0\0@\n%%EOF",
+        &format!("startxref\n@\n%%EOF\n{zeros}"),
         &format!("startxref\n@\n%%EOF\n{}", "x".repeat(600)),
     ] {
         assert!(listed(&with(tail)).is_err(), "{tail:?}");
@@ -1048,7 +1051,7 @@ fn offsets_may_lead_to_the_space_before_a_section() {
     assert_eq!(numbers(&pdf("\n", 1, None)), Ok(vec![3, 4]));
     assert_eq!(numbers(&pdf("\r\n\r\n", 4, None)), Ok(vec![3, 4]));
     assert!(numbers(&pdf("\n\n\n\n\n", 5, None)).is_err());
-    // An older section at 0 is none; anywhere else there has to be one.
-    assert_eq!(numbers(&pdf("\n", 0, Some(0))), Ok(vec![4]));
-    assert!(numbers(&pdf("\n", 0, Some(2))).is_err());
+    assert!(numbers(&pdf("\0", 1, None)).is_err());
+    // There has to be an older section, or its objects would be lost.
+    assert!(numbers(&pdf("\n", 0, Some(0))).is_err());
 }

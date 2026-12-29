@@ -141,8 +141,6 @@ fn hybrid(
 ) -> Result<Option<i64>, LoadError> {
     let prev = trailer.remove(b"Prev");
     let prev = prev.and_then(|prev| prev.as_i64().ok());
-    // That is where the header is: some programs mean that there is none.
-    let prev = prev.filter(|&prev| !parser.lenient || prev != 0);
     let offset = match trailer.remove(b"XRefStm") {
         None | Some(Object::Null) => return Ok(prev),
         // Not a number, which leads nowhere either.
@@ -233,16 +231,12 @@ fn last(buf: &[u8], pattern: &[u8], from: usize) -> Option<usize> {
 /// The offset after `startxref`, which must sit within 25 bytes before the
 /// last `%%EOF` of the last 512 bytes.
 ///
-/// When `lenient`, whitespace at the end of the file does not count, and there
-/// may be any before and after the offset. And one that comes after that `%%EOF` counts instead: the end
+/// When `lenient`, there may be any [`spaces`] before and after the offset. And
+/// one that comes after that `%%EOF` counts instead: the end
 /// of the file is gone, and what ends in `%%EOF` is only an older revision. If
 /// there is just something else of an update there, no offset is right.
 fn xref_start(buf: &[u8], lenient: bool) -> Result<usize, LoadError> {
-    let end = match lenient {
-        true => buf.len() - buf.iter().rev().take_while(|&&c| is_whitespace(c)).count(),
-        false => buf.len(),
-    };
-    let eof = last(&buf[..end], b"%%EOF", end - end.min(512))
+    let eof = last(buf, b"%%EOF", buf.len() - buf.len().min(512))
         .filter(|&eof| eof > 25)
         .ok_or(LoadError::Start)?;
     if lenient {
@@ -260,7 +254,7 @@ fn xref_start(buf: &[u8], lenient: bool) -> Result<usize, LoadError> {
         }
         let at = last(&buf[..eof], b"startxref", eof - eof.min(512)).ok_or(LoadError::Start)?;
         let (value, p) = offset_at(buf, at + 9, true).ok_or(LoadError::Start)?;
-        return match blanks(buf, p) == eof {
+        return match spaces(buf, p) == eof {
             true => Ok(value),
             false => Err(LoadError::Start),
         };
@@ -295,11 +289,21 @@ fn goes_on(buf: &[u8], mut p: usize) -> bool {
     }
 }
 
+/// Whitespace but zeros, which may stand where something was lost.
+fn is_space(c: u8) -> bool {
+    c != 0 && is_whitespace(c)
+}
+
+/// Where the spaces at `p` end.
+fn spaces(buf: &[u8], p: usize) -> usize {
+    p + buf[p..].iter().take_while(|&&c| is_space(c)).count()
+}
+
 /// The number on the line after the one `p` is on, or when `lenient` after any
 /// whitespace, and where it ends.
 fn offset_at(buf: &[u8], mut p: usize, lenient: bool) -> Option<(usize, usize)> {
     if lenient {
-        p = Some(blanks(buf, p)).filter(|&after| after > p)?;
+        p = Some(spaces(buf, p)).filter(|&after| after > p)?;
     } else {
         if buf.get(p) == Some(&b' ') {
             p += 1;
@@ -331,7 +335,7 @@ fn section(
     if parser.lenient {
         // Not more, as any number of sections may lead to the same place.
         let near = &buf[offset..buf.len().min(offset + 4)];
-        offset += near.iter().take_while(|&&c| is_whitespace(c)).count();
+        offset += near.iter().take_while(|&&c| is_space(c)).count();
     }
     if let Some(table) = table(buf, offset, parser, spend)? {
         let (xref, trailer) = table;
