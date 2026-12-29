@@ -8,6 +8,10 @@
   B, are packed better without a loss. They were left as they are.
 - JPEGs whose scans list the components in another order than the header are
   left as they are. Recompressing them changed their colors on macOS.
+- Updated documents with an odd but clear end are read: more or less space
+  than usual around the offset after `startxref`, or many zeros after the last
+  `%%EOF`. So are those where an offset leads to the space before a
+  cross-reference table, or where the first revision has `/Prev 0`.
 - Recompressed images of documents and screenshots are a little smaller, and
   so are CMYK images (smallpeg 0.20). Photos stay about the same.
 

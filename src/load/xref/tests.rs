@@ -987,3 +987,68 @@ fn hidden_objects_are_listed_as_deleted_but_are_not() {
         assert!(!xref.freed.contains(&3));
     }
 }
+
+/// Where the sections that `pdf` is read by with repairs start, newest first,
+/// as far as they can be told by the objects they list.
+fn listed(pdf: &[u8]) -> Result<(usize, Vec<u32>), String> {
+    let mut parser = Parser::new(pdf, PLENTY);
+    parser.lenient = true;
+    let sections = read(pdf, &mut parser).map_err(|e| e.to_string())?;
+    let mut numbers: Vec<u32> = sections.xref.entries.keys().copied().collect();
+    numbers.sort();
+    Ok((sections.xref_start, numbers))
+}
+
+#[test]
+fn the_offset_may_have_any_space_around_it() {
+    let pdf = tables(&["3 1\n0000000009 00000 n \n", "4 1\n0000000009 00000 n \n"]);
+    let (xref, all) = listed(&pdf).unwrap();
+    assert_eq!(all, [3, 4]);
+    let body = &pdf[..pdf.windows(9).rposition(|w| w == b"startxref").unwrap()];
+    let with = |tail: &str| [body, tail.replace('@', &xref.to_string()).as_bytes()].concat();
+    let zeros = "\0".repeat(600);
+    for tail in [
+        "startxref\n@\n\n%%EOF\n",
+        "startxref\r\n@\r\n\r\n%%EOF\r\n",
+        "startxref\n\n@\n%%EOF\n",
+        "startxref @\n%%EOF\n",
+        "startxref\n@ %%EOF",
+        "startxref\n@                              \n%%EOF",
+        &format!("startxref\n@\n%%EOF\n{zeros}"),
+    ] {
+        assert_eq!(listed(&with(tail)), Ok((xref, all.clone())), "{tail:?}");
+    }
+    // Anything else there is no longer about the end of this document.
+    for tail in [
+        "startxref@\n%%EOF",
+        "startxref\n\n%%EOF",
+        "startxref\n@\nx\n%%EOF",
+        "startxref\n@ 1\n%%EOF",
+        &format!("startxref\n@\n%%EOF\n{}", "x".repeat(600)),
+    ] {
+        assert!(listed(&with(tail)).is_err(), "{tail:?}");
+    }
+}
+
+#[test]
+fn offsets_may_lead_to_the_space_before_a_section() {
+    let rows = |number| format!("xref\n{number} 1\n0000000009 00000 n \ntrailer\n<< /Size 9");
+    let pdf = |space: &str, back: usize, prev: Option<usize>| {
+        let mut pdf = format!("%PDF-1.7\n%{space}").into_bytes();
+        let first = pdf.len();
+        pdf.extend(format!("{} >>\n%{space}", rows(3)).bytes());
+        let second = pdf.len();
+        let prev = prev.unwrap_or(first - back);
+        pdf.extend(format!("{} /Prev {prev} >>\n", rows(4)).bytes());
+        tail(&mut pdf, second - back);
+        pdf
+    };
+    let numbers = |pdf: &[u8]| listed(pdf).map(|(_, numbers)| numbers);
+    assert_eq!(numbers(&pdf("\n", 0, None)), Ok(vec![3, 4]));
+    assert_eq!(numbers(&pdf("\n", 1, None)), Ok(vec![3, 4]));
+    assert_eq!(numbers(&pdf("\r\n\r\n", 4, None)), Ok(vec![3, 4]));
+    assert!(numbers(&pdf("\n\n\n\n\n", 5, None)).is_err());
+    // An older section at 0 is none; anywhere else there has to be one.
+    assert_eq!(numbers(&pdf("\n", 0, Some(0))), Ok(vec![4]));
+    assert!(numbers(&pdf("\n", 0, Some(2))).is_err());
+}

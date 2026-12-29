@@ -21,7 +21,7 @@ use std::collections::HashSet;
 
 use crate::model::{Dictionary, Object, Stream, Xref, XrefEntry};
 
-use super::parse::{ParseError, Parser};
+use super::parse::{ParseError, Parser, is_whitespace};
 use super::rebuild::{blanks, header_at};
 use super::{Limits, LoadError, inflate};
 
@@ -141,6 +141,8 @@ fn hybrid(
 ) -> Result<Option<i64>, LoadError> {
     let prev = trailer.remove(b"Prev");
     let prev = prev.and_then(|prev| prev.as_i64().ok());
+    // That is where the header is: some programs mean that there is none.
+    let prev = prev.filter(|&prev| !parser.lenient || prev != 0);
     let offset = match trailer.remove(b"XRefStm") {
         None | Some(Object::Null) => return Ok(prev),
         // Not a number, which leads nowhere either.
@@ -231,17 +233,22 @@ fn last(buf: &[u8], pattern: &[u8], from: usize) -> Option<usize> {
 /// The offset after `startxref`, which must sit within 25 bytes before the
 /// last `%%EOF` of the last 512 bytes.
 ///
-/// When `lenient`, one that comes after that `%%EOF` counts instead: the end
+/// When `lenient`, whitespace at the end of the file does not count, and there
+/// may be any before and after the offset. And one that comes after that `%%EOF` counts instead: the end
 /// of the file is gone, and what ends in `%%EOF` is only an older revision. If
 /// there is just something else of an update there, no offset is right.
 fn xref_start(buf: &[u8], lenient: bool) -> Result<usize, LoadError> {
-    let eof = last(buf, b"%%EOF", buf.len() - buf.len().min(512))
+    let end = match lenient {
+        true => buf.len() - buf.iter().rev().take_while(|&&c| is_whitespace(c)).count(),
+        false => buf.len(),
+    };
+    let eof = last(&buf[..end], b"%%EOF", end - end.min(512))
         .filter(|&eof| eof > 25)
         .ok_or(LoadError::Start)?;
     if lenient {
         let after = eof + 5;
         if let Some(at) = last(buf, b"startxref", after) {
-            let (value, p) = offset_at(buf, at + 9).ok_or(LoadError::Start)?;
+            let (value, p) = offset_at(buf, at + 9, true).ok_or(LoadError::Start)?;
             let rest = buf[p..].trim_ascii();
             return match b"%%EOF".starts_with(rest) {
                 true => Ok(value),
@@ -251,9 +258,15 @@ fn xref_start(buf: &[u8], lenient: bool) -> Result<usize, LoadError> {
         if goes_on(buf, after) {
             return Err(LoadError::Start);
         }
+        let at = last(&buf[..eof], b"startxref", eof - eof.min(512)).ok_or(LoadError::Start)?;
+        let (value, p) = offset_at(buf, at + 9, true).ok_or(LoadError::Start)?;
+        return match blanks(buf, p) == eof {
+            true => Ok(value),
+            false => Err(LoadError::Start),
+        };
     }
     let at = last(&buf[..eof], b"startxref", eof - 25).ok_or(LoadError::Start)?;
-    let (value, mut p) = offset_at(buf, at + 9).ok_or(LoadError::Start)?;
+    let (value, mut p) = offset_at(buf, at + 9, false).ok_or(LoadError::Start)?;
     while buf.get(p) == Some(&b' ') {
         p += 1;
     }
@@ -282,14 +295,19 @@ fn goes_on(buf: &[u8], mut p: usize) -> bool {
     }
 }
 
-/// The number on the line after the one `p` is on, and where it ends.
-fn offset_at(buf: &[u8], mut p: usize) -> Option<(usize, usize)> {
-    if buf.get(p) == Some(&b' ') {
-        p += 1;
-    }
-    p = eol(buf, p)?;
-    while buf.get(p) == Some(&b' ') {
-        p += 1;
+/// The number on the line after the one `p` is on, or when `lenient` after any
+/// whitespace, and where it ends.
+fn offset_at(buf: &[u8], mut p: usize, lenient: bool) -> Option<(usize, usize)> {
+    if lenient {
+        p = Some(blanks(buf, p)).filter(|&after| after > p)?;
+    } else {
+        if buf.get(p) == Some(&b' ') {
+            p += 1;
+        }
+        p = eol(buf, p)?;
+        while buf.get(p) == Some(&b' ') {
+            p += 1;
+        }
     }
     let signed = p + usize::from(matches!(buf.get(p), Some(b'+' | b'-')));
     let digits = buf[signed..].iter().take_while(|c| c.is_ascii_digit());
@@ -303,13 +321,18 @@ fn offset_at(buf: &[u8], mut p: usize) -> Option<(usize, usize)> {
 }
 
 /// The section at `offset`: a table and its trailer, or else a
-/// cross-reference stream.
+/// cross-reference stream. Some offsets lead to the end of the line before it.
 fn section(
     buf: &[u8],
-    offset: usize,
+    mut offset: usize,
     parser: &mut Parser,
     spend: &mut Spend,
 ) -> Result<(Xref, Dictionary), LoadError> {
+    if parser.lenient {
+        // Not more, as any number of sections may lead to the same place.
+        let near = &buf[offset..buf.len().min(offset + 4)];
+        offset += near.iter().take_while(|&&c| is_whitespace(c)).count();
+    }
     if let Some(table) = table(buf, offset, parser, spend)? {
         let (xref, trailer) = table;
         return Ok((xref, trailer));
