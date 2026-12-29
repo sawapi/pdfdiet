@@ -24,6 +24,9 @@ pub(in crate::load) fn difference(pdf: &[u8]) -> Option<String> {
     match (ours, theirs) {
         (Ok(mut ours), Ok((doc, _))) => {
             let mut doc = Document::from(doc);
+            for object in ours.objects.values_mut() {
+                *object = crate::model::tests::rounded(object.clone());
+            }
             // In an encrypted document this used to count from the object,
             // and strings in stream dictionaries were not decrypted.
             for objects in [&mut ours.objects, &mut doc.objects] {
@@ -1234,8 +1237,8 @@ fn odd_numbers_are_read_as_viewers_do() {
         ("--.5", -0.5),
         ("4.", 4.0),
         ("99999999999999999999", 1e20),
-        ("1e99", f32::MAX),
-        ("-1e99", f32::MIN),
+        ("1e99", f32::MAX.into()),
+        ("-1e99", f32::MIN.into()),
     ];
     for (text, value) in reals {
         let read = dictionary(&format!("/K {text} /Z 7")).unwrap();

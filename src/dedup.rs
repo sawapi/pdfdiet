@@ -54,7 +54,7 @@ fn write_object_key(obj: &Object, out: &mut Vec<u8>) {
             out.push(2);
             out.extend_from_slice(&i.to_be_bytes());
         }
-        // Bit pattern, not the decimal rendering: 1e8f32 must not key like
+        // Bit pattern, not the decimal rendering: 1e8 must not key like
         // Integer(100000000), and -0.0 must not key like 0.0.
         Object::Real(r) => {
             out.push(3);

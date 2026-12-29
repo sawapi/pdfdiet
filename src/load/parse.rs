@@ -315,8 +315,11 @@ impl<'a> Parser<'a> {
         if !is_real && let Ok(integer) = text.parse() {
             return Some((Object::Integer(integer), q));
         }
-        let real: f32 = text.parse().ok()?;
-        Some((Object::Real(real.clamp(f32::MIN, f32::MAX)), q))
+        let real: f64 = text.parse().ok()?;
+        Some((
+            Object::Real(real.clamp(f32::MIN.into(), f32::MAX.into())),
+            q,
+        ))
     }
 
     /// A real or an integer.
@@ -332,7 +335,7 @@ impl<'a> Parser<'a> {
             None
         };
         if let Some(end) = real_end
-            && let Ok(real) = ascii(&self.buf[p..end]).parse::<f32>()
+            && let Ok(real) = ascii(&self.buf[p..end]).parse::<f64>()
         {
             return Some((Object::Real(real), end));
         }

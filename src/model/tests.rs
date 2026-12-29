@@ -3,13 +3,34 @@
 
 use super::*;
 
+/// With reals as exact as the library used before had them.
+pub(crate) fn rounded(object: Object) -> Object {
+    let round = |dict: Dictionary| -> Dictionary {
+        let mut dict = dict;
+        for (_, value) in dict.iter_mut() {
+            *value = rounded(std::mem::replace(value, Object::Null));
+        }
+        dict
+    };
+    match object {
+        Object::Real(value) => Object::Real((value as f32).into()),
+        Object::Array(items) => Object::Array(items.into_iter().map(rounded).collect()),
+        Object::Dictionary(dict) => Object::Dictionary(round(dict)),
+        Object::Stream(mut stream) => {
+            stream.dict = round(stream.dict);
+            Object::Stream(stream)
+        }
+        object => object,
+    }
+}
+
 impl From<lopdf::Object> for Object {
     fn from(object: lopdf::Object) -> Self {
         match object {
             lopdf::Object::Null => Object::Null,
             lopdf::Object::Boolean(value) => Object::Boolean(value),
             lopdf::Object::Integer(value) => Object::Integer(value),
-            lopdf::Object::Real(value) => Object::Real(value),
+            lopdf::Object::Real(value) => Object::Real(value.into()),
             lopdf::Object::Name(name) => Object::Name(name),
             lopdf::Object::String(text, lopdf::StringFormat::Literal) => {
                 Object::String(text, StringFormat::Literal)
@@ -88,7 +109,7 @@ impl From<&Object> for lopdf::Object {
             Object::Null => lopdf::Object::Null,
             Object::Boolean(value) => lopdf::Object::Boolean(*value),
             Object::Integer(value) => lopdf::Object::Integer(*value),
-            Object::Real(value) => lopdf::Object::Real(*value),
+            Object::Real(value) => lopdf::Object::Real(*value as f32),
             Object::Name(name) => lopdf::Object::Name(name.clone()),
             Object::String(text, StringFormat::Literal) => {
                 lopdf::Object::String(text.clone(), lopdf::StringFormat::Literal)
