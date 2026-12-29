@@ -1200,11 +1200,33 @@ pub(crate) fn reachable(doc: &Document) -> std::collections::HashSet<ObjectId> {
     reached
 }
 
+/// Whether an entry of `dict` is /Sig.
+fn is_sig(doc: &Document, dict: &Dictionary, key: &[u8]) -> bool {
+    let value = dict.get(key).and_then(|value| resolve(doc, value));
+    matches!(value, Ok(Object::Name(name)) if name == b"Sig")
+}
+
+/// Whether `dict` is a field for a signature, by its own type or by that of a
+/// field above it.
+fn belongs_to_signature_field<'a>(doc: &'a Document, mut dict: &'a Dictionary) -> bool {
+    for _ in 0..32 {
+        if dict.has(b"FT") {
+            return is_sig(doc, dict, b"FT");
+        }
+        let above = dict.get(b"Parent");
+        let Ok(above) = above.and_then(|above| resolve_dict(doc, above)) else {
+            return false;
+        };
+        dict = above;
+    }
+    true
+}
+
 /// Whether the document carries digital signatures (which any rewrite would
 /// invalidate: their ByteRange refers to the original bytes). A field where
 /// nobody has signed yet is none. /SigFlags alone does not tell: it says that
-/// there are fields for signatures. If there are none, though, they may have
-/// been lost, and the document counts as signed.
+/// there are fields for signatures. If there are none, though, or the form
+/// lacks a field, they may have been lost, and the document counts as signed.
 fn document_is_signed(doc: &Document) -> bool {
     let catalog = doc.catalog();
     let in_catalog = |key: &[u8]| {
@@ -1217,21 +1239,16 @@ fn document_is_signed(doc: &Document) -> bool {
     if in_catalog(b"Perms").is_some_and(|perms| !perms.is_empty()) {
         return true;
     }
-    let is_sig = |dict: &Dictionary, key: &[u8]| {
-        let value = dict.get(key).and_then(|value| resolve(doc, value));
-        matches!(value, Ok(Object::Name(name)) if name == b"Sig")
-    };
-    let is_field = |dict: &Dictionary| is_sig(dict, b"FT");
     let is_signature = |dict: &Dictionary| {
         // To be safe, a signature that is missing in the file is one, too.
         let has_value = || {
             let value = dict.get(b"V").map(|value| resolve(doc, value));
             value.is_ok_and(|value| !matches!(value, Ok(Object::Null)))
         };
-        is_sig(dict, b"Type")
-            || (is_field(dict) && has_value())
+        is_sig(doc, dict, b"Type")
+            || (has_value() && belongs_to_signature_field(doc, dict))
             // A signature dictionary's own keys, /Type being optional.
-            || (dict.has(b"ByteRange") && dict.has(b"Contents") && dict.has(b"Filter"))
+            || (dict.has(b"ByteRange") && dict.has(b"Contents"))
     };
     // A field may hold its signature, or the form its fields, without a
     // reference.
@@ -1239,6 +1256,14 @@ fn document_is_signed(doc: &Document) -> bool {
     let has_form = form.is_some();
     let flags = form.and_then(|form| resolve(doc, form.get(b"SigFlags").ok()?).ok());
     let has_flags = flags.is_some_and(|flags| flags.as_i64().is_ok_and(|flags| flags != 0));
+    let fields = form.and_then(|form| resolve(doc, form.get(b"Fields").ok()?).ok());
+    let is_lost = |field: &Object| resolve_dict(doc, field).is_err();
+    if let Some(Object::Array(fields)) = fields
+        && has_flags
+        && fields.iter().any(is_lost)
+    {
+        return true;
+    }
     let mut has_field = false;
     let mut stack: Vec<&Object> = Vec::new();
     let has_signature = doc.objects.values().any(|object| {
@@ -1256,7 +1281,7 @@ fn document_is_signed(doc: &Document) -> bool {
             if is_signature(dict) {
                 return true;
             }
-            has_field |= is_field(dict);
+            has_field |= is_sig(doc, dict, b"FT");
             if has_form {
                 stack.extend(dict.iter().map(|(_, value)| value));
             }
@@ -1457,19 +1482,36 @@ mod signature_tests {
         });
         assert!(document_is_signed(&doc));
 
-        // The type of the field is inherited, and the signature has none.
+        // One of the fields is missing in the file.
         let doc = doc_with_catalog(|doc, catalog| {
-            let range = vec![0.into(), 10.into(), 20.into(), 10.into()];
-            let signature = dictionary! {
-                "Filter" => "Adobe.PPKLite", "ByteRange" => range,
-                "Contents" => Object::string_literal(vec![0u8; 8]),
-            };
-            let kid = doc.add_object(dictionary! { "V" => signature });
-            let field = dictionary! { "FT" => "Sig", "Kids" => vec![kid.into()] };
-            let field = doc.add_object(field);
-            catalog.set("AcroForm", dictionary! { "Fields" => vec![field.into()] });
+            let empty = doc.add_object(dictionary! { "FT" => "Sig" });
+            let fields = vec![empty.into(), (999, 0).into()];
+            let form = dictionary! { "Fields" => fields, "SigFlags" => 3 };
+            catalog.set("AcroForm", form);
         });
         assert!(document_is_signed(&doc));
+
+        // The type of the field is that of the one above it.
+        let is_signed = |kind: &str, value: Object| {
+            let doc = doc_with_catalog(|doc, catalog| {
+                let field = doc.add_object(dictionary! { "FT" => kind });
+                let kid = doc.add_object(dictionary! { "V" => value, "Parent" => field });
+                if let Some(Object::Dictionary(field)) = doc.objects.get_mut(&field) {
+                    field.set("Kids", vec![kid.into()]);
+                }
+                catalog.set("AcroForm", dictionary! { "Fields" => vec![field.into()] });
+            });
+            document_is_signed(&doc)
+        };
+        let signature = dictionary! {
+            "ByteRange" => vec![0.into(), 10.into(), 20.into(), 10.into()],
+            "Contents" => Object::string_literal(vec![0u8; 8]),
+        };
+        assert!(is_signed("Sig", signature.clone().into()));
+        assert!(is_signed("Sig", (999, 0).into()));
+        assert!(!is_signed("Sig", Object::Null));
+        assert!(!is_signed("Tx", Object::string_literal("text")));
+        assert!(is_signed("Tx", signature.into()));
     }
     #[test]
     fn unreadable_object_streams_are_refused() {
