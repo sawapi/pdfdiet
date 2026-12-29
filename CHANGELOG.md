@@ -8,6 +8,8 @@
   B, are packed better without a loss. They were left as they are.
 - JPEGs whose scans list the components in another order than the header are
   left as they are. Recompressing them changed their colors on macOS.
+- Documents with a field for a signature where nobody has signed yet are no
+  longer refused as digitally signed.
 - Type 1 fonts with a glyph that has more stem hints in one direction than a
   CFF glyph can state at once (24) are not converted to CFF. Some viewers, such
   as pdf.js, left out such a glyph.

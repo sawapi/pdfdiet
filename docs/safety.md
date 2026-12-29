@@ -23,6 +23,8 @@ The signed case covers more than it first appears. Many fillable
 government forms carry a usage-rights signature, which is what lets a free
 PDF reader save your entries at all. Recompressing such a file would break
 it while leaving the form fields visibly intact, so those are refused too.
+A form with empty fields for signatures, where nobody has signed yet, is
+processed.
 
 ## Left alone
 
