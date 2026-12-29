@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::model::{Dictionary, Document, Object, ObjectId, each_dict};
 
-use crate::{MAX_INFLATE, dict_int, filter_names, inflate};
+use crate::{MAX_INFLATE, filter_names, inflate, resolve, resolve_dict};
 
 // ---------------------------------------------------------------------------
 // Type 1 parsing.
@@ -54,6 +54,8 @@ struct Type1Font {
     /// None = StandardEncoding; Some = the glyph name of every code, empty
     /// for none.
     encoding: Option<Vec<Vec<u8>>>,
+    /// False if the program has another, different one.
+    encoding_is_sure: bool,
     private: PrivateInfo,
     subrs: Vec<Vec<u8>>,
     /// (name, decrypted charstring) in source order.
@@ -371,7 +373,13 @@ fn parse_type1(data: &[u8]) -> Option<Type1Font> {
         .and_then(|i| parse_number_array(clear, i))
         .and_then(|b| <[f64; 4]>::try_from(b).ok());
 
-    let encoding = parse_encoding(clear, find_key(clear, b"Encoding")?)?;
+    let mut encoding_at = find_key(clear, b"Encoding")?;
+    let encoding = parse_encoding(clear, encoding_at)?;
+    let mut encoding_is_sure = true;
+    while let Some(next) = find_key(&clear[encoding_at..], b"Encoding") {
+        encoding_at += next;
+        encoding_is_sure &= parse_encoding(clear, encoding_at).as_ref() == Some(&encoding);
+    }
 
     let scalar = |key: &[u8]| parse_scalar(clear, find_key(clear, key)?);
     let italic_angle = scalar(b"ItalicAngle");
@@ -422,7 +430,10 @@ fn parse_type1(data: &[u8]) -> Option<Type1Font> {
         if count.fract() != 0.0 || count < 0.0 || count as usize > plain.len() / 8 {
             return None;
         }
-        let count = count as usize;
+        // The array may be left empty, whatever its size: `4 array ND`.
+        let is_empty = matches!(next_token(&plain, pos), Some((Token::Word(b"array"), at))
+            if matches!(next_token(&plain, at), Some((Token::Word(b"ND" | b"|-" | b"def"), _))));
+        let count = if is_empty { 0 } else { count as usize };
         subrs = vec![Vec::new(); count];
         for _ in 0..count {
             let off = find(&plain[pos..], b"dup ")?;
@@ -437,11 +448,12 @@ fn parse_type1(data: &[u8]) -> Option<Type1Font> {
     // CharStrings.
     let cs_at = find(&plain, b"/CharStrings")?;
     let (declared, mut pos) = parse_number(&plain, cs_at + 12)?;
-    if declared.fract() != 0.0 || declared < 1.0 || declared as usize > plain.len() / 8 {
+    if declared.fract() != 0.0 || declared < 1.0 {
         return None;
     }
-    // The number is only how many glyphs the dictionary was made for, and
-    // there may be more: they end where the dictionary does.
+    // The number is only how many glyphs the dictionary was made for: a
+    // subset may state that of the whole font, and there may be more. They end
+    // where the dictionary does.
     let mut charstrings = Vec::new();
     let mut names = HashSet::new();
     loop {
@@ -478,6 +490,7 @@ fn parse_type1(data: &[u8]) -> Option<Type1Font> {
         underline_position,
         underline_thickness,
         encoding,
+        encoding_is_sure,
         private,
         subrs,
         charstrings,
@@ -1226,8 +1239,12 @@ pub(crate) const STANDARD_NAMES: [&str; 149] = [
 ];
 
 /// Convert a Type 1 font program to a bare CFF (Type1C) font.
+#[cfg(test)]
 pub(crate) fn type1_to_cff(data: &[u8]) -> Option<Vec<u8>> {
-    let font = parse_type1(data)?;
+    to_cff(&parse_type1(data)?)
+}
+
+fn to_cff(font: &Type1Font) -> Option<Vec<u8>> {
     if font.charstrings.is_empty() {
         return None;
     }
@@ -1476,11 +1493,15 @@ pub(crate) fn type1_to_cff(data: &[u8]) -> Option<Vec<u8>> {
 /// than search for `eexec`, so when they disagree the font is ambiguous:
 /// converting it could make it render or extract differently from what that
 /// viewer showed, and it is left alone.
-fn type1_lengths_consistent(dict: &Dictionary, data: &[u8]) -> bool {
-    let (Some(l1), Some(l2)) = (dict_int(dict, b"Length1"), dict_int(dict, b"Length2")) else {
+fn type1_lengths_consistent(doc: &Document, dict: &Dictionary, data: &[u8]) -> bool {
+    let length = |key: &[u8]| {
+        let value = dict.get(key).and_then(|value| resolve(doc, value));
+        value.and_then(Object::as_i64).ok()
+    };
+    let (Some(l1), Some(l2)) = (length(b"Length1"), length(b"Length2")) else {
         return false;
     };
-    let l3 = dict_int(dict, b"Length3").unwrap_or(0);
+    let l3 = length(b"Length3").unwrap_or(0);
     if l1 < 0 || l2 < 0 || l3 < 0 {
         return false;
     }
@@ -1491,7 +1512,56 @@ fn type1_lengths_consistent(dict: &Dictionary, data: &[u8]) -> bool {
     while matches!(data.get(enc_start), Some(b' ' | b'\r' | b'\n' | b'\t')) {
         enc_start += 1;
     }
-    l1 as usize == enc_start && (l1 + l2 + l3) as usize == data.len()
+    let all = l1.checked_add(l2).and_then(|all| all.checked_add(l3));
+    l1 as usize == enc_start && all == Some(data.len() as i64)
+}
+
+/// Whether a font names the glyphs of all its codes itself, so that the
+/// encoding in its program does not matter.
+fn names_every_code(doc: &Document, font: &Dictionary) -> bool {
+    fn entry<'a>(doc: &'a Document, dict: &'a Dictionary, key: &[u8]) -> Option<&'a Object> {
+        resolve(doc, dict.get(key).ok()?).ok()
+    }
+    let is_known = |name: &Object| {
+        let name = name.as_name().unwrap_or_default();
+        matches!(name, b"WinAnsiEncoding" | b"MacRomanEncoding")
+    };
+    let encoding = match entry(doc, font, b"Encoding") {
+        Some(Object::Dictionary(encoding)) => encoding,
+        Some(name) => return is_known(name),
+        None => return false,
+    };
+    if entry(doc, encoding, b"BaseEncoding").is_some_and(is_known) {
+        return true;
+    }
+    let Some(Object::Array(differences)) = entry(doc, encoding, b"Differences") else {
+        return false;
+    };
+    // More than a number and a name for each code, which any number of fonts
+    // could share.
+    if differences.len() > 512 {
+        return false;
+    }
+    let mut is_named = [false; 256];
+    let mut code = 0usize;
+    for item in differences {
+        match item {
+            Object::Integer(first) => code = usize::try_from(*first).unwrap_or(256),
+            Object::Name(_) => {
+                if let Some(is_named) = is_named.get_mut(code) {
+                    *is_named = true;
+                }
+                code = code.saturating_add(1);
+            }
+            _ => return false,
+        }
+    }
+    let code = |key| usize::try_from(entry(doc, font, key)?.as_i64().ok()?).ok();
+    let (Some(first), Some(last)) = (code(b"FirstChar"), code(b"LastChar")) else {
+        return false;
+    };
+    let named = is_named.get(first..last.saturating_add(1));
+    named.is_some_and(|named| named.iter().all(|&is_named| is_named))
 }
 
 /// Convert every eligible Type 1 program (FontDescriptor /FontFile) to CFF
@@ -1522,6 +1592,23 @@ pub(crate) fn convert_type1_fonts(doc: &mut Document, log: &mut Vec<String>) -> 
         .collect();
     ids.sort();
 
+    // Programs whose own encoding counts for some font.
+    let mut encoding_counts: HashSet<ObjectId> = HashSet::new();
+    if !ids.is_empty() {
+        for obj in doc.objects.values() {
+            each_dict(obj, &mut |font| {
+                let descriptor = font.get(b"FontDescriptor");
+                let descriptor = descriptor.and_then(|descriptor| resolve_dict(doc, descriptor));
+                if let Ok(Object::Reference(id)) = descriptor.and_then(|d| d.get(b"FontFile"))
+                    && !encoding_counts.contains(id)
+                    && !names_every_code(doc, font)
+                {
+                    encoding_counts.insert(*id);
+                }
+            });
+        }
+    }
+
     let mut done: HashSet<ObjectId> = HashSet::new();
     let mut converted = 0usize;
     let mut saved = 0i64;
@@ -1543,14 +1630,17 @@ pub(crate) fn convert_type1_fonts(doc: &mut Document, log: &mut Vec<String>) -> 
         let Ok(data) = inflate(stream, MAX_INFLATE) else {
             continue;
         };
-        if !type1_lengths_consistent(&stream.dict, &data) {
+        if !type1_lengths_consistent(doc, &stream.dict, &data) {
             log.push(format!(
                 "font program {} {}: Type1 left as-is (Length1/2/3 disagree with the program)",
                 program_id.0, program_id.1
             ));
             continue;
         }
-        let Some(cff) = type1_to_cff(&data) else {
+        // With two encodings, some viewers go by the first and some by the last.
+        let font = parse_type1(&data);
+        let font = font.filter(|f| f.encoding_is_sure || !encoding_counts.contains(&program_id));
+        let Some(cff) = font.and_then(|font| to_cff(&font)) else {
             log.push(format!(
                 "font program {} {}: Type1 left as-is (outside converter model)",
                 program_id.0, program_id.1
@@ -1681,17 +1771,30 @@ mod tests {
     fn type1_lengths_must_match_the_program() {
         let data = b"%!FontType1 clear part currentfile eexec\nCIPHERTEXT0000".to_vec();
         let l1 = data.iter().position(|&b| b == b'C').unwrap() as i64; // after "eexec\n"
+        let mut doc = Document::new();
         let mut d = Dictionary::new();
         d.set("Length1", l1);
         d.set("Length2", data.len() as i64 - l1);
         d.set("Length3", 0i64);
-        assert!(type1_lengths_consistent(&d, &data));
+        assert!(type1_lengths_consistent(&doc, &d, &data));
         d.set("Length1", 0i64);
-        assert!(!type1_lengths_consistent(&d, &data));
+        assert!(!type1_lengths_consistent(&doc, &d, &data));
         d.set("Length1", l1);
         let mut longer = data.clone();
         longer.extend_from_slice(b"junk");
-        assert!(!type1_lengths_consistent(&d, &longer));
+        assert!(!type1_lengths_consistent(&doc, &d, &longer));
+        d.set("Length2", i64::MAX);
+        d.set("Length3", i64::MAX);
+        assert!(!type1_lengths_consistent(&doc, &d, &data));
+        // Quartz writes them as objects of their own.
+        d.set("Length1", doc.add_object(Object::Integer(l1)));
+        d.set(
+            "Length2",
+            doc.add_object(Object::Integer(data.len() as i64 - l1)),
+        );
+        d.set("Length3", doc.add_object(Object::Integer(0)));
+        assert!(type1_lengths_consistent(&doc, &d, &data));
+        assert!(!type1_lengths_consistent(&doc, &d, &longer));
     }
 
     use super::*;
@@ -2142,6 +2245,95 @@ mod tests {
             assert!(!ok(&[&hmove, draw, &[9], draw].concat()));
             assert!(ok(&[&hmove, draw, &[9], &hmove, draw].concat()));
         }
+    }
+
+    /// As Quartz writes it: the size of the whole font for the glyphs, no
+    /// subroutines in an array for four, and a second encoding.
+    fn quartz_type1(subrs: &str, second_encoding: &str) -> Vec<u8> {
+        let names: Vec<String> = (0..200).map(|i| format!("gid{i}")).collect();
+        let mut glyphs = vec![(".notdef", glyph(&[]))];
+        glyphs.extend(names.iter().map(|name| (&name[..], glyph(&DOT))));
+        let encoding = format!(
+            "256 array 0 1 255 {{1 index exch/.notdef put}} for\ndup 0 /gid3 put\n\
+             readonly def\n{second_encoding}"
+        );
+        let font = type1(&encoding, &glyphs, 46552, "end\n");
+        let clear = find(&font, b"eexec").unwrap() + 6;
+        let mut plain = decrypt(&font[clear..], 55665, 4);
+        plain.splice(0..0, subrs.bytes());
+        [&font[..clear], &encrypt(&plain, 55665, 4)].concat()
+    }
+
+    #[test]
+    fn fonts_with_an_empty_array_of_subroutines_are_read() {
+        for (subrs, is_read) in [
+            ("/Subrs 4 array\n ND\n", true),
+            ("/Subrs 4 array def\n", true),
+            ("/Subrs 0 array\nND\n", true),
+            ("/Subrs 4 array\n", false),
+            ("/Subrs 4 array dup 0 1 RD x NP ND\n", false),
+        ] {
+            let font = parse_type1(&quartz_type1(subrs, ""));
+            assert_eq!(font.is_some(), is_read, "{subrs:?}");
+            assert!(font.is_none_or(|f| f.subrs.is_empty() && f.charstrings.len() == 201));
+        }
+    }
+
+    #[test]
+    fn with_two_encodings_the_font_must_name_the_glyphs() {
+        let converts = |second: &str, encoding: Option<Object>| {
+            let program = quartz_type1("/Subrs 4 array\n ND\n", second);
+            let clear = find(&program, b"eexec").unwrap() + 6;
+            let mut doc = Document::new();
+            let lengths = vec![
+                ("Length1", (clear as i64).into()),
+                ("Length2", ((program.len() - clear) as i64).into()),
+            ];
+            let program = doc.add_object(Stream::new(dict(lengths), program));
+            let descriptor = doc.add_object(dict(vec![("FontFile", program.into())]));
+            let mut font = dict(vec![
+                ("FontDescriptor", descriptor.into()),
+                ("FirstChar", 33.into()),
+                ("LastChar", 34.into()),
+            ]);
+            if let Some(encoding) = encoding {
+                font.set("Encoding", encoding);
+            }
+            doc.add_object(font);
+            convert_type1_fonts(&mut doc, &mut Vec::new()).0 == 1
+        };
+        let name = |name: &str| Object::Name(name.as_bytes().to_vec());
+        let names = |first: i64, count| {
+            let mut all = vec![first.into()];
+            all.extend((0..count).map(|_| name("gid3")));
+            Some(dict(vec![("Differences", all.into())]).into())
+        };
+        let standard = "/Encoding StandardEncoding def\n";
+        for (encoding, is_enough) in [
+            (names(33, 2), true),
+            (names(0, 256), true),
+            (names(33, 1), false),
+            (names(34, 1), false),
+            (names(-1, 2), false),
+            (names(33, 600), false),
+            (Some(name("MacRomanEncoding")), true),
+            (Some(name("Odd")), false),
+            (None, false),
+        ] {
+            assert_eq!(
+                converts(standard, encoding.clone()),
+                is_enough,
+                "{encoding:?}"
+            );
+            assert!(converts("", encoding));
+        }
+        let mut with_base = dict(vec![("BaseEncoding", name("WinAnsiEncoding"))]);
+        with_base.set("Differences", Object::Array(vec![]));
+        assert!(converts(standard, Some(with_base.into())));
+        // The same once more, and one that cannot be read.
+        let same = "/Encoding 256 array dup 0 /gid3 put def\n";
+        assert!(converts(same, None));
+        assert!(!converts("/Encoding other def\n", None));
     }
 
     fn dict(pairs: Vec<(&str, Object)>) -> Dictionary {
