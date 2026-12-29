@@ -445,7 +445,7 @@ fn a_document_has_a_page_only_if_one_says_so() {
 fn resources_are_those_of_a_page_and_the_nodes_above() {
     let named = |name: &str| dictionary! { name => 1 };
     let names = |doc: &Document| -> Vec<String> {
-        let found = doc.page_resources((5, 0)).into_iter();
+        let found = doc.page_resources((5, 0), || Some(())).unwrap().into_iter();
         found
             .flat_map(|dict| dict.iter().map(|(name, _)| name.escape_ascii().to_string()))
             .collect()
@@ -529,7 +529,11 @@ fn deep_page_trees_end() {
         doc.add_object(dictionary! { "Parent" => (n + 1, 0), "Resources" => (n, 0) });
     }
     doc.add_object(Dictionary::new());
-    assert_eq!(doc.page_resources((1, 0)).len(), 299_999);
+    let all = doc.page_resources((1, 0), || Some(())).unwrap();
+    assert_eq!(all.len(), 299_999);
+    let mut steps = 0..1000;
+    let cut = doc.page_resources((1, 0), || steps.next().map(|_| ()));
+    assert!(cut.is_none());
 }
 
 /// An error of the library used before as it is worded now, not to send

@@ -552,8 +552,12 @@ impl Document {
     }
 
     /// The resources of a page, and those of the nodes above it, nearest
-    /// first.
-    pub(crate) fn page_resources(&self, page: ObjectId) -> Vec<&Dictionary> {
+    /// first. None if `step`, called for each of them, returns that.
+    pub(crate) fn page_resources(
+        &self,
+        page: ObjectId,
+        mut step: impl FnMut() -> Option<()>,
+    ) -> Option<Vec<&Dictionary>> {
         let mut found = Vec::new();
         let mut seen = HashSet::new();
         let mut next = Ok(page);
@@ -561,13 +565,14 @@ impl Document {
             && seen.insert(id)
             && let Ok(node) = self.get_dictionary(id)
         {
+            step()?;
             found.extend(match node.get(b"Resources") {
                 Ok(Object::Reference(id)) => self.get_dictionary(*id),
                 resources => resources.and_then(Object::as_dict),
             });
             next = node.get(b"Parent").and_then(Object::as_reference);
         }
-        found
+        Some(found)
     }
 }
 
