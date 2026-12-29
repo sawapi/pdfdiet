@@ -89,7 +89,12 @@ fn main() {
             }
             _ => "",
         };
-        eprintln!("error: {}{hint}", printable(&e.to_string()));
+        // If nobody reads it, the exit code still tells.
+        let _ = writeln!(
+            std::io::stderr(),
+            "error: {}{hint}",
+            printable(&e.to_string())
+        );
         std::process::exit(1);
     }
 }
