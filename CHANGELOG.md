@@ -4,6 +4,10 @@
 
 ### All builds
 
+- An updated document whose last `%%EOF` is missing or cut off is read in its
+  newest revision. Before, a short update was lost without a word: the output
+  had the content of the revision before. If more of the update is gone, the
+  document is refused.
 - Merging the subsets of a TrueType font no longer turns spaces into letters.
   This happened where the program that wrote the PDF numbers the glyphs of
   each subset anew, and one subset has a space where another has a letter:

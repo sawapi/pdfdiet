@@ -22,6 +22,7 @@ use std::collections::HashSet;
 use crate::model::{Dictionary, Object, Stream, Xref, XrefEntry};
 
 use super::parse::{ParseError, Parser};
+use super::rebuild::{blanks, header_at};
 use super::{Limits, LoadError, inflate};
 
 /// Rows of every cross-reference section of one document, read or skipped.
@@ -75,7 +76,7 @@ pub(crate) fn read(input: &[u8], parser: &mut Parser) -> Result<Sections, LoadEr
     let start = document_start(input);
     let buf = &input[start..];
     let (version, binary_mark) = head(buf)?;
-    let xref_start = xref_start(buf)?;
+    let xref_start = xref_start(buf, parser.lenient)?;
     if xref_start > buf.len() {
         return Err(LoadError::Start);
     }
@@ -229,33 +230,30 @@ fn last(buf: &[u8], pattern: &[u8], from: usize) -> Option<usize> {
 
 /// The offset after `startxref`, which must sit within 25 bytes before the
 /// last `%%EOF` of the last 512 bytes.
-fn xref_start(buf: &[u8]) -> Result<usize, LoadError> {
+///
+/// When `lenient`, one that comes after that `%%EOF` counts instead: the end
+/// of the file is gone, and what ends in `%%EOF` is only an older revision. If
+/// there is just something else of an update there, no offset is right.
+fn xref_start(buf: &[u8], lenient: bool) -> Result<usize, LoadError> {
     let eof = last(buf, b"%%EOF", buf.len() - buf.len().min(512))
         .filter(|&eof| eof > 25)
         .ok_or(LoadError::Start)?;
+    if lenient {
+        let after = eof + 5;
+        if let Some(at) = last(buf, b"startxref", after) {
+            let (value, p) = offset_at(buf, at + 9).ok_or(LoadError::Start)?;
+            let rest = buf[p..].trim_ascii();
+            return match b"%%EOF".starts_with(rest) {
+                true => Ok(value),
+                false => Err(LoadError::Start),
+            };
+        }
+        if goes_on(buf, after) {
+            return Err(LoadError::Start);
+        }
+    }
     let at = last(&buf[..eof], b"startxref", eof - 25).ok_or(LoadError::Start)?;
-    let mut p = at + 9;
-    if buf.get(p) == Some(&b' ') {
-        p += 1;
-    }
-    p = eol(buf, p).ok_or(LoadError::Start)?;
-    while buf.get(p) == Some(&b' ') {
-        p += 1;
-    }
-    let signed = p + usize::from(matches!(buf.get(p), Some(b'+' | b'-')));
-    let end = signed
-        + buf[signed..]
-            .iter()
-            .take_while(|c| c.is_ascii_digit())
-            .count();
-    if end == signed {
-        return Err(LoadError::Start);
-    }
-    let value: i64 = std::str::from_utf8(&buf[p..end])
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .ok_or(LoadError::Start)?;
-    p = end;
+    let (value, mut p) = offset_at(buf, at + 9).ok_or(LoadError::Start)?;
     while buf.get(p) == Some(&b' ') {
         p += 1;
     }
@@ -263,8 +261,45 @@ fn xref_start(buf: &[u8]) -> Result<usize, LoadError> {
     if !buf[p..].starts_with(b"%%EOF") {
         return Err(LoadError::Start);
     }
+    Ok(value)
+}
+
+/// Whether a document goes on at `p`, after an `%%EOF`: with an update, or
+/// with the end of a stream that has a whole document in it. Other text may
+/// follow a document, even one that talks about objects and streams.
+fn goes_on(buf: &[u8], mut p: usize) -> bool {
+    loop {
+        p = blanks(buf, p);
+        let rest = &buf[p..];
+        // Another document is no update.
+        if !rest.starts_with(b"%") || rest.starts_with(b"%PDF-") {
+            return header_at(buf, p).is_some()
+                || rest.starts_with(b"xref")
+                || rest.starts_with(b"endstream");
+        }
+        let line = rest.iter().take_while(|c| !matches!(c, b'\r' | b'\n'));
+        p += line.count();
+    }
+}
+
+/// The number on the line after the one `p` is on, and where it ends.
+fn offset_at(buf: &[u8], mut p: usize) -> Option<(usize, usize)> {
+    if buf.get(p) == Some(&b' ') {
+        p += 1;
+    }
+    p = eol(buf, p)?;
+    while buf.get(p) == Some(&b' ') {
+        p += 1;
+    }
+    let signed = p + usize::from(matches!(buf.get(p), Some(b'+' | b'-')));
+    let digits = buf[signed..].iter().take_while(|c| c.is_ascii_digit());
+    let end = signed + digits.count();
+    if end == signed {
+        return None;
+    }
+    let value: i64 = std::str::from_utf8(&buf[p..end]).ok()?.parse().ok()?;
     // A negative value wraps past the end and is refused there.
-    Ok(value as usize)
+    Some((value as usize, end))
 }
 
 /// The section at `offset`: a table and its trailer, or else a

@@ -197,6 +197,63 @@ fn headers_and_startxref_read_as_before() {
     same(b"%PDF-1.7\nstartxref\n0\n%%EOF\n");
 }
 
+/// Reading an updated document of which the end is gone must not lead to the
+/// older revision, unless next to nothing is left of the update.
+#[test]
+fn an_update_that_is_cut_off_does_not_bring_the_old_revision_back() {
+    let old = classic("/Size 3 /Root 1 0 R");
+    let mut pdf = old.clone();
+    let two = pdf.len();
+    pdf.extend_from_slice(b"2 0 obj\n(new)\nendobj\n");
+    let xref = pdf.len();
+    let prev = table_at(&old);
+    pdf.extend_from_slice(
+        format!("xref\n2 1\n{two:010} 00000 n \ntrailer\n<< /Size 3 /Root 1 0 R /Prev {prev} >>\n")
+            .as_bytes(),
+    );
+    tail(&mut pdf, xref);
+    let start = |pdf: &[u8]| {
+        let mut parser = Parser::new(pdf, PLENTY);
+        parser.lenient = true;
+        read(pdf, &mut parser).ok().map(|s| s.xref_start)
+    };
+    assert_eq!(start(&old), Some(prev));
+    assert_eq!(start(&pdf), Some(xref));
+    let number_ends = pdf.len() - b"\n%%EOF\n".len();
+    for end in old.len()..pdf.len() {
+        let expected = match end {
+            _ if end >= number_ends => Some(xref),
+            _ if end < two + b"2 0 obj".len() => Some(prev),
+            _ => None,
+        };
+        assert_eq!(start(&pdf[..end]), expected, "{end} of {}", pdf.len());
+    }
+    // What is no part of a document may follow, but not after a loose end.
+    let ends = |tail: &[u8]| start(&[&pdf[..number_ends], tail].concat());
+    assert_eq!(ends(b"\n%%EOF\n<html>"), Some(xref));
+    assert_eq!(ends(b"\r\n  \n"), Some(xref));
+    assert_eq!(ends(b"\n<html>"), None);
+    // Text is no update, whatever its words are, nor is another document.
+    for text in [
+        "Warning: readfile(/x): failed to open stream: No such file",
+        "Content-Type: application/octet-stream",
+        "Cannot use object of type stdClass, see xref and trailer",
+        "%PDF-1.5\n1 0 obj\n<< >>\nendobj\n",
+    ] {
+        let tail = format!("\n%%EOF\n{text}");
+        assert_eq!(ends(tail.as_bytes()), Some(xref), "{text}");
+    }
+    for update in [
+        "% by X\r\n9 0 obj\n<<",
+        "\0 9  0\nobj",
+        "xref\n0 1",
+        "\nendstream\n",
+    ] {
+        let tail = format!("\n%%EOF\n{update}");
+        assert_eq!(ends(tail.as_bytes()), None, "{update}");
+    }
+}
+
 #[test]
 fn tables_read_as_before() {
     let good = classic("/Size 3 /Root 1 0 R");
