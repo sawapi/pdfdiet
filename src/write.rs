@@ -292,6 +292,11 @@ fn write_real(out: &mut Vec<u8>, value: f64) {
     let short = short.and_then(|text| text.parse::<f64>().ok());
     if short.is_none_or(|short| (short - value).abs() > 1e-8) {
         out.truncate(start);
+        // Ten decimals are enough. A large number has hardly more.
+        let value = match value.abs() < 1e5 {
+            true => (value * 1e10).round() / 1e10,
+            false => value,
+        };
         put(out, format_args!("{value}"));
     }
 }
