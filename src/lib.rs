@@ -37,6 +37,7 @@
 )]
 
 use model::{Dictionary, Document, Object, ObjectId, Stream, XrefEntry};
+use std::collections::HashMap;
 
 mod ccitt;
 mod cffsubrs;
@@ -1200,41 +1201,125 @@ pub(crate) fn reachable(doc: &Document) -> std::collections::HashSet<ObjectId> {
     reached
 }
 
-/// Whether the document carries digital signatures (which any rewrite would
-/// invalidate — their ByteRange refers to the original bytes).
-fn document_is_signed(doc: &Document) -> bool {
-    if let Ok(catalog) = doc.catalog() {
-        if let Ok(acro) = catalog.get(b"AcroForm").and_then(|o| resolve_dict(doc, o))
-            && acro
-                .get(b"SigFlags")
-                .ok()
-                .and_then(|o| resolve(doc, o).ok())
-                .and_then(|o| o.as_i64().ok())
-                .unwrap_or(0)
-                != 0
-        {
-            return true;
-        }
-        // Usage-rights (UR3) and certification (DocMDP) signatures hang
-        // off the catalog's /Perms, with no form field and possibly no
-        // /Type on the signature dictionary.
-        if let Ok(perms) = catalog.get(b"Perms").and_then(|o| resolve_dict(doc, o))
-            && !perms.is_empty()
-        {
-            return true;
-        }
+/// Whether an entry of `dict` is /Sig. One that is a reference to a reference,
+/// which nobody writes, counts as such: following long chains for each of
+/// millions of objects would take minutes.
+fn is_sig(doc: &Document, dict: &Dictionary, key: &[u8]) -> bool {
+    let value = match dict.get(key) {
+        Ok(Object::Reference(id)) => doc.objects.get(id),
+        value => value.ok(),
+    };
+    match value {
+        Some(Object::Name(name)) => name == b"Sig",
+        value => matches!(value, Some(Object::Reference(_))),
     }
-    doc.objects.values().any(|obj| {
-        let dict = match obj {
-            Object::Dictionary(d) => d,
-            Object::Stream(s) => &s.dict,
-            _ => return false,
+}
+
+/// Whether `dict` is a field for a signature, by its own type or by that of a
+/// field above it. `known` has what was found for those above.
+fn belongs_to_signature_field<'a>(
+    doc: &'a Document,
+    mut dict: &'a Dictionary,
+    known: &mut HashMap<ObjectId, bool>,
+) -> bool {
+    let mut above = Vec::new();
+    let belongs = loop {
+        if dict.has(b"FT") {
+            break is_sig(doc, dict, b"FT");
+        }
+        dict = match dict.get(b"Parent") {
+            Ok(Object::Dictionary(parent)) => parent,
+            Ok(Object::Reference(id)) => {
+                if let Some(&belongs) = known.get(id) {
+                    break belongs;
+                }
+                // In case they go round in a circle.
+                known.insert(*id, true);
+                above.push(*id);
+                match doc.objects.get(id) {
+                    Some(Object::Dictionary(parent)) => parent,
+                    parent => break matches!(parent, Some(Object::Reference(_))),
+                }
+            }
+            _ => break false,
         };
-        matches!(dict.get(b"Type"), Ok(Object::Name(n)) if n == b"Sig")
-            || matches!(dict.get(b"FT"), Ok(Object::Name(n)) if n == b"Sig")
+    };
+    known.extend(above.into_iter().map(|id| (id, belongs)));
+    belongs
+}
+
+/// Whether the document carries digital signatures (which any rewrite would
+/// invalidate: their ByteRange refers to the original bytes). A field where
+/// nobody has signed yet is none. /SigFlags alone does not tell: it says that
+/// there are fields for signatures. If there are none, though, or the form
+/// lacks a field, they may have been lost, and the document counts as signed.
+fn document_is_signed(doc: &Document) -> bool {
+    let catalog = doc.catalog();
+    let in_catalog = |key: &[u8]| {
+        let entry = catalog.as_ref().ok()?.get(key).ok()?;
+        resolve_dict(doc, entry).ok()
+    };
+    // Usage-rights (UR3) and certification (DocMDP) signatures hang off the
+    // catalog's /Perms, with no form field and possibly no /Type on the
+    // signature dictionary.
+    if in_catalog(b"Perms").is_some_and(|perms| !perms.is_empty()) {
+        return true;
+    }
+    let mut known = HashMap::new();
+    let mut is_signature = |dict: &Dictionary| {
+        // To be safe, a signature that is missing in the file is one, too.
+        let has_value = || {
+            let value = match dict.get(b"V") {
+                Ok(Object::Reference(id)) => doc.objects.get(id),
+                Ok(value) => Some(value),
+                Err(_) => return false,
+            };
+            !matches!(value, Some(Object::Null))
+        };
+        is_sig(doc, dict, b"Type")
+            || (has_value() && belongs_to_signature_field(doc, dict, &mut known))
             // A signature dictionary's own keys, /Type being optional.
-            || (dict.has(b"ByteRange") && dict.has(b"Contents") && dict.has(b"Filter"))
-    })
+            || (dict.has(b"ByteRange") && dict.has(b"Contents"))
+    };
+    // A field may hold its signature, or the form its fields, without a
+    // reference.
+    let form = in_catalog(b"AcroForm");
+    let has_form = form.is_some();
+    let flags = form.and_then(|form| resolve(doc, form.get(b"SigFlags").ok()?).ok());
+    let has_flags = flags.is_some_and(|flags| flags.as_i64().is_ok_and(|flags| flags != 0));
+    let fields = form.and_then(|form| resolve(doc, form.get(b"Fields").ok()?).ok());
+    let is_lost = |field: &Object| resolve_dict(doc, field).is_err();
+    if let Some(Object::Array(fields)) = fields
+        && has_flags
+        && fields.iter().any(is_lost)
+    {
+        return true;
+    }
+    let mut has_field = false;
+    let mut stack: Vec<&Object> = Vec::new();
+    let has_signature = doc.objects.values().any(|object| {
+        stack.push(object);
+        while let Some(object) = stack.pop() {
+            let dict = match object {
+                Object::Dictionary(dict) => dict,
+                Object::Stream(stream) => &stream.dict,
+                Object::Array(items) if has_form => {
+                    stack.extend(items);
+                    continue;
+                }
+                _ => continue,
+            };
+            if is_signature(dict) {
+                return true;
+            }
+            has_field |= is_sig(doc, dict, b"FT");
+            if has_form {
+                stack.extend(dict.iter().map(|(_, value)| value));
+            }
+        }
+        false
+    });
+    has_signature || (has_flags && !has_field)
 }
 
 /// Remove what viewers make themselves or do not need: page thumbnails
@@ -1388,16 +1473,87 @@ mod signature_tests {
     }
 
     #[test]
-    fn indirect_sigflags_count_as_signed() {
+    fn only_fields_with_a_signature_count_as_signed() {
+        // The field's /V, and whether the field stands in the form itself.
+        let is_signed = |value: Option<fn(&mut Document) -> Object>, is_direct: bool| {
+            let doc = doc_with_catalog(|doc, catalog| {
+                let mut field = dictionary! { "FT" => "Sig" };
+                if let Some(value) = value {
+                    field.set("V", value(doc));
+                }
+                let field = match is_direct {
+                    true => field.into(),
+                    false => Object::Reference(doc.add_object(field)),
+                };
+                let form = dictionary! { "Fields" => vec![field], "SigFlags" => 3 };
+                catalog.set("AcroForm", form);
+            });
+            document_is_signed(&doc)
+        };
+        for is_direct in [false, true] {
+            assert!(!is_signed(None, is_direct));
+            assert!(!is_signed(Some(|_| Object::Null), is_direct));
+            assert!(!is_signed(
+                Some(|doc| doc.add_object(Object::Null).into()),
+                is_direct
+            ));
+            assert!(is_signed(Some(|_| Dictionary::new().into()), is_direct));
+            assert!(is_signed(
+                Some(|doc| doc.add_object(Dictionary::new()).into()),
+                is_direct
+            ));
+            assert!(is_signed(Some(|_| (999, 0).into()), is_direct));
+        }
+        assert!(!document_is_signed(&doc_with_catalog(|_, _| {})));
+
+        // There should be a field.
         let doc = doc_with_catalog(|doc, catalog| {
             let flags = doc.add_object(Object::Integer(3));
-            let mut acro = Dictionary::new();
-            acro.set("Fields", Object::Array(vec![]));
-            acro.set("SigFlags", Object::Reference(flags));
-            catalog.set("AcroForm", acro);
+            catalog.set("AcroForm", dictionary! { "SigFlags" => flags });
         });
         assert!(document_is_signed(&doc));
-        assert!(!document_is_signed(&doc_with_catalog(|_, _| {})));
+
+        // One of the fields is missing in the file.
+        let doc = doc_with_catalog(|doc, catalog| {
+            let empty = doc.add_object(dictionary! { "FT" => "Sig" });
+            let fields = vec![empty.into(), (999, 0).into()];
+            let form = dictionary! { "Fields" => fields, "SigFlags" => 3 };
+            catalog.set("AcroForm", form);
+        });
+        assert!(document_is_signed(&doc));
+
+        // The type of the field is that of the one above it.
+        let is_signed = |kind: &str, value: Object| {
+            let doc = doc_with_catalog(|doc, catalog| {
+                let field = doc.add_object(dictionary! { "FT" => kind });
+                let kid = doc.add_object(dictionary! { "V" => value, "Parent" => field });
+                if let Some(Object::Dictionary(field)) = doc.objects.get_mut(&field) {
+                    field.set("Kids", vec![kid.into()]);
+                }
+                catalog.set("AcroForm", dictionary! { "Fields" => vec![field.into()] });
+            });
+            document_is_signed(&doc)
+        };
+        let signature = dictionary! {
+            "ByteRange" => vec![0.into(), 10.into(), 20.into(), 10.into()],
+            "Contents" => Object::string_literal(vec![0u8; 8]),
+        };
+        assert!(is_signed("Sig", signature.clone().into()));
+        assert!(is_signed("Sig", (999, 0).into()));
+        assert!(!is_signed("Sig", Object::Null));
+        assert!(!is_signed("Tx", Object::string_literal("text")));
+        assert!(is_signed("Tx", signature.into()));
+
+        // Fields that are above each other end the search.
+        let doc = doc_with_catalog(|doc, catalog| {
+            let one = doc.add_object(dictionary! { "V" => 1 });
+            let other = doc.add_object(dictionary! { "Parent" => one });
+            if let Some(Object::Dictionary(one)) = doc.objects.get_mut(&one) {
+                one.set("Parent", other);
+            }
+            catalog.set("AcroForm", dictionary! { "Fields" => vec![one.into()] });
+        });
+        assert!(document_is_signed(&doc));
     }
     #[test]
     fn unreadable_object_streams_are_refused() {

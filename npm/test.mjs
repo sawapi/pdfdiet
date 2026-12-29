@@ -205,6 +205,17 @@ try {
   assert.ok(out.length < input.length / 10, `cli: ${input.length} -> ${out.length} bytes`);
   const table = execFileSync(process.execPath, [cli, "inspect", inPath], { encoding: "utf8" });
   assert.match(table, /600x600/, "cli: inspect lists the image");
+  // Nobody reads the output: no error, and the file is written.
+  if (process.platform !== "win32") {
+    // The longest name that common file systems allow.
+    const long = join(dir, `${"n".repeat(251)}.pdf`);
+    for (const args of [["inspect", inPath], ["compress", inPath, "-o", long]]) {
+      const all = [process.execPath, cli, ...args];
+      const piped = spawnSync("sh", ["-c", '"$@" | true', "sh", ...all], { encoding: "utf8" });
+      assert.equal(piped.stderr, "", "cli: closed pipe");
+    }
+    assert.deepEqual(readFileSync(long), out, "cli: long output name");
+  }
   // A refused document: exit status 1 and a one-line message, no stack trace.
   const signedPath = join(dir, "signed.pdf");
   writeFileSync(signedPath, signedPdf());
