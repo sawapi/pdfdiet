@@ -482,12 +482,15 @@ pub(crate) fn compress_document(
 
     // Subsets that keep the original glyph numbering become one union
     // program per font (before truncation, which can then trim the union).
-    let (unioned, union_saved) = fontunion::union_cid_truetype_subsets(doc, &mut stats.log);
+    // Neither this nor the next pass changes what text is shown in which font.
+    let usage = subset::collect_font_usage(doc);
+    let (unioned, union_saved) =
+        fontunion::union_cid_truetype_subsets(doc, usage.as_ref(), &mut stats.log);
     stats.fonts_merged += unioned;
     stats.stream_bytes_saved += union_saved;
 
     let (fonts_subset, subset_saved) =
-        subset::subset_truetype_fonts(doc, &mut stats.log, opts.subset_outlines);
+        subset::subset_truetype_fonts(doc, usage.as_ref(), &mut stats.log, opts.subset_outlines);
     stats.fonts_subset = fonts_subset;
     stats.stream_bytes_saved += subset_saved;
     if opts.subset_outlines {
