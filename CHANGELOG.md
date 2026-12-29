@@ -6,6 +6,8 @@
 
 - JPEGs coded in RGB whose components are named by letters, such as R, G and
   B, are packed better without a loss. They were left as they are.
+- JPEGs whose scans list the components in another order than the header are
+  left as they are. Recompressing them changed their colors on macOS.
 - Recompressed images of documents and screenshots are a little smaller, and
   so are CMYK images (smallpeg 0.20). Photos stay about the same.
 
