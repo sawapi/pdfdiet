@@ -13,6 +13,13 @@
   each subset anew, and one subset has a space where another has a letter:
   "Fig 1" could become "Fig-1". Subsets are now merged only if the text of the
   document is known not to reach such glyphs.
+- Images of one color that have their shape in a soft mask (signatures, logos)
+  no longer get jagged edges: a mask is not made smaller than its image any
+  more. Images of one color are made smaller together with their mask.
+- Images cut out by a 1-bit or inverted mask, and CMYK images, no longer get a
+  dark fringe from the hidden colors around them. If a mask is of a kind that
+  is not read (JPEG 2000, JBIG2, CCITT), its image is only packed better.
+- Thin lines of a mask that is finer than its image keep their colors.
 
 ## 0.9.1
 
