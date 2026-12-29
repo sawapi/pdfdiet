@@ -37,6 +37,7 @@
 )]
 
 use model::{Dictionary, Document, Object, ObjectId, Stream, XrefEntry};
+use std::collections::HashMap;
 
 mod ccitt;
 mod cffsubrs;
@@ -1200,26 +1201,51 @@ pub(crate) fn reachable(doc: &Document) -> std::collections::HashSet<ObjectId> {
     reached
 }
 
-/// Whether an entry of `dict` is /Sig.
+/// Whether an entry of `dict` is /Sig. One that is a reference to a reference,
+/// which nobody writes, counts as such: following long chains for each of
+/// millions of objects would take minutes.
 fn is_sig(doc: &Document, dict: &Dictionary, key: &[u8]) -> bool {
-    let value = dict.get(key).and_then(|value| resolve(doc, value));
-    matches!(value, Ok(Object::Name(name)) if name == b"Sig")
+    let value = match dict.get(key) {
+        Ok(Object::Reference(id)) => doc.objects.get(id),
+        value => value.ok(),
+    };
+    match value {
+        Some(Object::Name(name)) => name == b"Sig",
+        value => matches!(value, Some(Object::Reference(_))),
+    }
 }
 
 /// Whether `dict` is a field for a signature, by its own type or by that of a
-/// field above it.
-fn belongs_to_signature_field<'a>(doc: &'a Document, mut dict: &'a Dictionary) -> bool {
-    for _ in 0..32 {
+/// field above it. `known` has what was found for those above.
+fn belongs_to_signature_field<'a>(
+    doc: &'a Document,
+    mut dict: &'a Dictionary,
+    known: &mut HashMap<ObjectId, bool>,
+) -> bool {
+    let mut above = Vec::new();
+    let belongs = loop {
         if dict.has(b"FT") {
-            return is_sig(doc, dict, b"FT");
+            break is_sig(doc, dict, b"FT");
         }
-        let above = dict.get(b"Parent");
-        let Ok(above) = above.and_then(|above| resolve_dict(doc, above)) else {
-            return false;
+        dict = match dict.get(b"Parent") {
+            Ok(Object::Dictionary(parent)) => parent,
+            Ok(Object::Reference(id)) => {
+                if let Some(&belongs) = known.get(id) {
+                    break belongs;
+                }
+                // In case they go round in a circle.
+                known.insert(*id, true);
+                above.push(*id);
+                match doc.objects.get(id) {
+                    Some(Object::Dictionary(parent)) => parent,
+                    parent => break matches!(parent, Some(Object::Reference(_))),
+                }
+            }
+            _ => break false,
         };
-        dict = above;
-    }
-    true
+    };
+    known.extend(above.into_iter().map(|id| (id, belongs)));
+    belongs
 }
 
 /// Whether the document carries digital signatures (which any rewrite would
@@ -1239,14 +1265,19 @@ fn document_is_signed(doc: &Document) -> bool {
     if in_catalog(b"Perms").is_some_and(|perms| !perms.is_empty()) {
         return true;
     }
-    let is_signature = |dict: &Dictionary| {
+    let mut known = HashMap::new();
+    let mut is_signature = |dict: &Dictionary| {
         // To be safe, a signature that is missing in the file is one, too.
         let has_value = || {
-            let value = dict.get(b"V").map(|value| resolve(doc, value));
-            value.is_ok_and(|value| !matches!(value, Ok(Object::Null)))
+            let value = match dict.get(b"V") {
+                Ok(Object::Reference(id)) => doc.objects.get(id),
+                Ok(value) => Some(value),
+                Err(_) => return false,
+            };
+            !matches!(value, Some(Object::Null))
         };
         is_sig(doc, dict, b"Type")
-            || (has_value() && belongs_to_signature_field(doc, dict))
+            || (has_value() && belongs_to_signature_field(doc, dict, &mut known))
             // A signature dictionary's own keys, /Type being optional.
             || (dict.has(b"ByteRange") && dict.has(b"Contents"))
     };
@@ -1512,6 +1543,17 @@ mod signature_tests {
         assert!(!is_signed("Sig", Object::Null));
         assert!(!is_signed("Tx", Object::string_literal("text")));
         assert!(is_signed("Tx", signature.into()));
+
+        // Fields that are above each other end the search.
+        let doc = doc_with_catalog(|doc, catalog| {
+            let one = doc.add_object(dictionary! { "V" => 1 });
+            let other = doc.add_object(dictionary! { "Parent" => one });
+            if let Some(Object::Dictionary(one)) = doc.objects.get_mut(&one) {
+                one.set("Parent", other);
+            }
+            catalog.set("AcroForm", dictionary! { "Fields" => vec![one.into()] });
+        });
+        assert!(document_is_signed(&doc));
     }
     #[test]
     fn unreadable_object_streams_are_refused() {
