@@ -13,7 +13,7 @@ use crate::images::{ImageInfo, target_size};
 use crate::jpeg::{ChromaClass, classify_chroma, encode_jpeg};
 use crate::limits::{MAX_INFLATE, inflate};
 use crate::parallel::Reads;
-use crate::{CompressOptions, CompressStats, filter_names, resolve};
+use crate::{CompressOptions, CompressStats, dict_int, filter_names, resolve};
 
 /// Downsample and recompress premultiplied-alpha (/Matte) pairs as pairs.
 ///
@@ -420,6 +420,8 @@ pub(crate) fn recompress_two_color(
         return TwoColor::MoreColors;
     };
     let dict = &mut stream.dict;
+    dict.set("Width", img.width as i64);
+    dict.set("Height", img.height as i64);
     dict.set("ColorSpace", colorspace);
     dict.set("BitsPerComponent", 8i64);
     dict.remove(b"Decode");
@@ -446,9 +448,20 @@ fn flate_or_raw(samples: Vec<u8>) -> (Vec<u8>, Option<&'static [u8]>) {
     (flate.content, filter)
 }
 
-/// Replace the colors of an image's fully transparent pixels (soft-mask
-/// value 0) with those of the nearest visible ones. Returns whether
-/// anything changed.
+/// What a mask hides of its image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Hidden {
+    /// All pixels are visible, or none is; or there is no mask.
+    Nothing,
+    /// Some pixels were hidden and have got other colors.
+    Filled,
+    /// The mask is of a kind that is not read.
+    Unknown,
+}
+
+/// Replace the colors of an image's fully transparent pixels with those of
+/// the nearest visible ones: `fill` is called with those pixels, if there
+/// are some, and should pass them to [`bleed`]. `size` is the image's.
 ///
 /// Those colors are invisible in the original, so this changes nothing a
 /// reader shows. It matters once the image is resampled or JPEG-encoded, and
@@ -458,41 +471,122 @@ fn flate_or_raw(samples: Vec<u8>) -> (Vec<u8>, Option<&'static [u8]>) {
 /// around a white QR-code card on a real leaflet). Filling them with the
 /// neighboring visible colors makes any such leak invisible.
 ///
-/// The mask is read as it is in the file (any size; sampled nearest), and
-/// only an 8-bit gray mask that decodes cleanly is used. /Matte masks never
-/// get here (the pair code keeps their samples consistent instead).
-pub(crate) fn bleed_under_soft_mask(doc: &Document, id: ObjectId, img: &mut Pixels) -> bool {
+/// The mask is read as it is in the file, in any size: a pixel is hidden if
+/// all of the mask that covers it is. /Matte masks never get here (the pair
+/// code keeps their samples consistent instead).
+pub(crate) fn fill_hidden(
+    doc: &Document,
+    id: ObjectId,
+    size: (i64, i64),
+    fill: impl FnOnce(Vec<bool>),
+) -> Hidden {
     let Ok(Object::Stream(s)) = doc.get_object(id) else {
-        return false;
+        return Hidden::Unknown;
     };
-    let Ok(Object::Reference(mask_id)) = s.dict.get(b"SMask") else {
-        return false;
+    // A soft mask overrides the other kind.
+    let mask = match (s.dict.get(b"SMask"), s.dict.get(b"Mask")) {
+        (Ok(soft), _) => read_mask(doc, soft, true),
+        (_, Ok(stencil)) => read_mask(doc, stencil, false),
+        _ => return Hidden::Nothing,
     };
-    let Ok(mask) = decode_samples(doc, *mask_id) else {
-        return false;
+    let (Some((mw, mh, clear)), (w @ 1.., h @ 1..)) = (mask, size) else {
+        return Hidden::Unknown;
     };
-    if !mask.is_gray() {
-        return false;
+    if !clear.contains(&true) || !clear.contains(&false) {
+        return Hidden::Nothing;
     }
-    let (w, h) = (img.width as usize, img.height as usize);
-    let (mw, mh) = (mask.width as usize, mask.height as usize);
-    let hidden: Vec<bool> = (0..w * h)
-        .map(|i| {
-            let (x, y) = (i % w, i / w);
-            mask.samples[(y * mh / h) * mw + x * mw / w] == 0
-        })
-        .collect();
+    let (w, h) = (w as usize, h as usize);
+    // What of `n` mask samples covers pixel `i` of `of`.
+    let cover = |i: usize, of: usize, n: usize| i * n / of..((i + 1) * n).div_ceil(of);
+    let mut hidden = Vec::with_capacity(w * h);
+    for y in 0..h {
+        let rows = cover(y, h, mh);
+        hidden.extend((0..w).map(|x| {
+            let columns = cover(x, w, mw);
+            rows.clone()
+                .all(|r| clear[r * mw..][columns.clone()].iter().all(|&c| c))
+        }));
+    }
     if !hidden.contains(&true) || !hidden.contains(&false) {
-        return false;
+        return Hidden::Nothing;
     }
-    bleed(&mut img.samples, w, h, img.channels.into(), hidden);
-    true
+    fill(hidden);
+    Hidden::Filled
+}
+
+/// The width and height of a mask, and which of its samples are fully
+/// transparent.
+fn read_mask(doc: &Document, mask: &Object, soft: bool) -> Option<(usize, usize, Vec<bool>)> {
+    let Ok(Object::Stream(s)) = resolve(doc, mask) else {
+        return None;
+    };
+    let dict = &s.dict;
+    if soft
+        && let Object::Reference(id) = mask
+        && let Ok(mask) = decode_samples(doc, *id)
+    {
+        let (w, h) = (mask.width as usize, mask.height as usize);
+        let clear = mask.samples.iter().map(|&s| s == 0).collect();
+        return mask.is_gray().then_some((w, h, clear));
+    }
+    let bits = match soft {
+        true if colorspace_components(doc, dict) == Some(1)
+            && matches!(indexed_palette(doc, dict), Ok(None)) =>
+        {
+            dict_int(dict, b"BitsPerComponent")?
+        }
+        false if matches!(dict.get(b"ImageMask"), Ok(Object::Boolean(true))) => 1,
+        _ => return None,
+    };
+    let inverted = match dict.get(b"Decode") {
+        Err(_) => false,
+        Ok(decode) => {
+            let Ok(Object::Array(ends)) = resolve(doc, decode) else {
+                return None;
+            };
+            let one = |o: &Object| match o {
+                Object::Integer(i @ 0..=1) => Some(*i == 1),
+                Object::Real(r) if *r == 0.0 || *r == 1.0 => Some(*r == 1.0),
+                _ => None,
+            };
+            match ends.as_slice() {
+                [a, b] if one(a)? != one(b)? => one(a)?,
+                _ => return None,
+            }
+        }
+    };
+    let (w, h) = (dict_int(dict, b"Width")?, dict_int(dict, b"Height")?);
+    if !(1..=65_535).contains(&w)
+        || !(1..=65_535).contains(&h)
+        || (w * h) as u64 > crate::decode::MAX_PIXELS
+        || !matches!(bits, 1 | 2 | 4 | 8)
+        || crate::filters::has_params(dict)
+    {
+        return None;
+    }
+    let len = (w * bits + 7) / 8 * h;
+    let filters = filter_names(dict);
+    let data = match filters.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => s.content.clone(),
+        ["FlateDecode"] => inflate(s, len as usize + h as usize).ok()?,
+        _ => return None,
+    };
+    // A soft mask is transparent where it is 0, a stencil where it is 1.
+    let clear_at = if soft == inverted { u8::MAX } else { 0 };
+    let levels: Vec<u8> = (0..1u32 << bits)
+        .map(|v| (v * 255 / ((1 << bits) - 1)) as u8)
+        .collect();
+    // Some files have a few bytes more.
+    let data = data.get(..len as usize)?;
+    let samples = crate::decode::expand_indices(data, w as u32, h as u32, bits, 1, &levels).ok()?;
+    let clear = samples.iter().map(|&s| s == clear_at).collect();
+    Some((w as usize, h as usize, clear))
 }
 
 /// Fill every `unknown` pixel, layer by layer outward from the known ones,
 /// with the mean of its already-known 8-neighbors. Exact for pixels next to
 /// the visible area, smooth further out; O(pixels).
-fn bleed(pixels: &mut [u8], w: usize, h: usize, c: usize, mut unknown: Vec<bool>) {
+pub(crate) fn bleed(pixels: &mut [u8], w: usize, h: usize, c: usize, mut unknown: Vec<bool>) {
     let neighbors = |i: usize| {
         let (x, y) = ((i % w) as isize, (i / w) as isize);
         (-1isize..=1)
@@ -509,7 +603,7 @@ fn bleed(pixels: &mut [u8], w: usize, h: usize, c: usize, mut unknown: Vec<bool>
     while !layer.is_empty() {
         let mut fills = Vec::with_capacity(layer.len());
         for &i in &layer {
-            let mut sum = [0u32; 3];
+            let mut sum = [0u32; 4];
             let mut n = 0;
             for j in neighbors(i).filter(|&j| !unknown[j]) {
                 for k in 0..c {

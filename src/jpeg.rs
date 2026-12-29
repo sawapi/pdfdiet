@@ -10,7 +10,7 @@ use crate::decode::{
 };
 use crate::images::{ImageInfo, target_size};
 use crate::limits::{MAX_INFLATE, MAX_PASS_BYTES, inflate};
-use crate::recompress::Staged;
+use crate::recompress::{Hidden, Staged, bleed, fill_hidden};
 use crate::{CompressOptions, dict_int, resolve};
 
 /// Is this JPEG progressive (SOF2)? `None` for malformed or exotic
@@ -181,6 +181,14 @@ pub(crate) fn recompress_cmyk_jpeg(
         return CmykOutcome::NotApplicable;
     }
     let resized = (w, h) != (src.width, src.height);
+    let mut src = src;
+    let hidden = fill_hidden(doc, info.id, (info.width, info.height), |hidden| {
+        let (w, h) = (src.width as usize, src.height as usize);
+        bleed(&mut src.pixels, w, h, 4, hidden);
+    });
+    if hidden == Hidden::Unknown {
+        return CmykOutcome::NotApplicable;
+    }
     let pixels = if resized {
         smallpeg::resize_cmyk(&src.pixels, src.width, src.height, w, h)
     } else {

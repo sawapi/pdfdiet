@@ -77,7 +77,7 @@ use jpeg::{
     strip_jpeg_metadata, try_lossless_jpeg_optimize,
 };
 use recompress::{
-    BilevelOutcome, MatteHalf, Staged, TwoColor, bleed_under_soft_mask, recompress_bilevel,
+    BilevelOutcome, Hidden, MatteHalf, Staged, TwoColor, fill_hidden, recompress_bilevel,
     recompress_matte_pairs, recompress_two_color, resize_image, smallest_encoding,
 };
 
@@ -455,10 +455,7 @@ pub(crate) fn compress_document(
         .objects
         .values()
         .filter_map(|o| match o {
-            Object::Stream(s) => match s.dict.get(b"SMask") {
-                Ok(Object::Reference(id)) => Some(*id),
-                _ => None,
-            },
+            Object::Stream(s) => soft_mask_of(doc, &s.dict),
             _ => None,
         })
         .collect();
@@ -589,6 +586,18 @@ struct ImageOutcome {
     saved: i64,
     recompressed: usize,
     staged: Staged,
+    /// No color that its mask hides differs from the visible ones around it,
+    /// so the mask may be blurred.
+    nothing_hidden: bool,
+}
+
+/// What the images with a certain soft mask need of it.
+struct MaskUse {
+    /// See [`ImageOutcome::nothing_hidden`]; for all of them.
+    may_blur: bool,
+    /// Their largest width and height. Some viewers draw a mask that is
+    /// smaller than its image without any smoothing.
+    size: (u32, u32),
 }
 
 /// Recompress one image, reading the document only. `matte` says what
@@ -598,7 +607,7 @@ fn process_image(
     info: &ImageInfo,
     opts: &CompressOptions,
     matte: Option<&MatteHalf>,
-    is_soft_mask: bool,
+    mask_use: Option<&MaskUse>,
     defaults_are_plain: bool,
 ) -> ImageOutcome {
     let mut out = ImageOutcome::default();
@@ -672,6 +681,7 @@ fn process_image(
                     ));
                     out.saved += info.stream_len as i64 - to as i64;
                     out.recompressed += 1;
+                    out.nothing_hidden = true;
                     return out;
                 }
                 // Fall through to the lossless attempt below; if that
@@ -708,11 +718,46 @@ fn process_image(
         }
     };
 
+    // Colors under fully transparent pixels are never shown, but
+    // resampling and JPEG (of this image and of its mask) spread them
+    // into the visible edge; replace them with nearby visible colors.
+    let mut img = decoded;
+    let mut original = None;
+    let hidden = fill_hidden(doc, info.id, (info.width, info.height), |hidden| {
+        original = Some(img.clone());
+        recompress::bleed(
+            &mut img.samples,
+            info.width as usize,
+            info.height as usize,
+            img.channels.into(),
+            hidden,
+        );
+    });
+    out.nothing_hidden = hidden == Hidden::Nothing;
+    let (mut new_w, mut new_h) = target_size(info, opts);
+
     // Images made of at most two colors (QR codes, binarized line art
-    // stored as 8-bit) become 1-bit palette images at full resolution:
-    // exact, and nothing to blur.
-    match recompress_two_color(doc, &mut out.staged, info, &decoded, is_soft_mask) {
+    // stored as 8-bit) become palette images at full resolution: exact, and
+    // nothing to blur. One whose shape is all in its soft mask (a signature,
+    // a logo) has just one color, and is as exact in any size.
+    let has_soft_mask = matches!(
+        doc.get_object(info.id),
+        Ok(Object::Stream(s)) if s.dict.has(b"SMask")
+    );
+    let one_color = has_soft_mask && hidden != Hidden::Unknown && {
+        let c = usize::from(img.channels);
+        img.samples.chunks_exact(c).all(|p| p == &img.samples[..c])
+    };
+    if one_color {
+        let len = new_w as usize * new_h as usize * usize::from(img.channels);
+        img.samples.truncate(len);
+        (img.width, img.height) = (new_w, new_h);
+        original = None;
+    }
+    let exact = original.as_ref().unwrap_or(&img);
+    match recompress_two_color(doc, &mut out.staged, info, exact, mask_use.is_some()) {
         TwoColor::Recompressed { to } => {
+            out.nothing_hidden |= one_color;
             out.log.push(format!(
                 "obj {} {}: {} -> {} bytes [2-color, lossless]",
                 info.id.0, info.id.1, info.stream_len, to
@@ -730,12 +775,34 @@ fn process_image(
         }
         TwoColor::MoreColors => {}
     }
-    let mut img = decoded;
-    // Colors under fully transparent pixels are never shown, but
-    // resampling and JPEG (of this image and of its mask) spread them
-    // into the visible edge; replace them with nearby visible colors.
-    let bled = bleed_under_soft_mask(doc, info.id, &mut img);
-    let (new_w, new_h) = target_size(info, opts);
+    drop(original);
+    let blur = match mask_use {
+        Some(of) => {
+            new_w = new_w.max(of.size.0).min(img.width);
+            new_h = new_h.max(of.size.1).min(img.height);
+            of.may_blur
+        }
+        None => hidden != Hidden::Unknown,
+    };
+    if !blur {
+        let why = match mask_use {
+            Some(_) => "would show hidden colors",
+            None => "has a mask that is not read",
+        };
+        if let Some((from, to)) = try_lossless_jpeg_optimize(doc, &mut out.staged, info) {
+            out.log.push(format!(
+                "obj {} {}: {} -> {} bytes [lossless entropy; {why}]",
+                info.id.0, info.id.1, from, to
+            ));
+            out.saved += from as i64 - to as i64;
+            out.recompressed += 1;
+        } else {
+            out.log
+                .push(format!("keep obj {} {}: {why}", info.id.0, info.id.1));
+        }
+        return out;
+    }
+    let bled = hidden == Hidden::Filled;
     let resized = new_w != info.width as u32 || new_h != info.height as u32;
     if resized {
         img = resize_image(&img, new_w, new_h);
@@ -844,6 +911,7 @@ fn process_image(
             dict.remove(b"Filter");
         }
     }
+    out.nothing_hidden = true;
     dict.remove(b"DecodeParms");
     dict.remove(b"Decode");
     dict.set("Length", jpeg.len() as i64);
@@ -886,8 +954,9 @@ fn grays_are_plain(doc: &Document, id: ObjectId, defaults_are_plain: bool) -> bo
 /// pass, on several threads, with the same result as one image after
 /// another in `images` order. An image can read other images (its soft
 /// mask, to bleed colors under it; an /Indexed lookup table stored in an
-/// image stream), so images run in batches: see parallel::batches.
-/// Returns the outcomes in order.
+/// image stream), so images run in batches: see parallel::batches. Soft masks
+/// come last, as what may be done with them depends on what has become of
+/// their images. Returns the outcomes in order.
 fn process_images(
     doc: &mut Document,
     images: &[ImageInfo],
@@ -896,15 +965,87 @@ fn process_images(
     soft_masks: &std::collections::HashSet<ObjectId>,
 ) -> Vec<Option<ImageOutcome>> {
     let mut outcomes: Vec<Option<ImageOutcome>> = (0..images.len()).map(|_| None).collect();
-    let units: Vec<usize> = (0..images.len())
+    let (masks, units): (Vec<usize>, Vec<usize>) = (0..images.len())
         .filter(|&i| !matches!(matte_done.get(&images[i].id), Some(MatteHalf::Written)))
+        .partition(|&i| soft_masks.contains(&images[i].id));
+    let defaults_are_plain = profile::defaults_are_plain(doc);
+    let mut uses = std::collections::HashMap::new();
+    for units in [units, masks] {
+        process_batches(
+            doc,
+            images,
+            &units,
+            opts,
+            matte_done,
+            &uses,
+            defaults_are_plain,
+            &mut outcomes,
+        );
+        if uses.is_empty() {
+            uses = mask_uses(doc, images, &outcomes);
+        }
+    }
+    outcomes
+}
+
+/// How each soft mask is used, once its images are done.
+fn mask_uses(
+    doc: &Document,
+    images: &[ImageInfo],
+    outcomes: &[Option<ImageOutcome>],
+) -> std::collections::HashMap<ObjectId, MaskUse> {
+    let free: std::collections::HashSet<ObjectId> = images
+        .iter()
+        .zip(outcomes)
+        .filter(|(_, outcome)| outcome.as_ref().is_some_and(|o| o.nothing_hidden))
+        .map(|(info, _)| info.id)
         .collect();
+    let mut uses = std::collections::HashMap::new();
+    for (id, object) in &doc.objects {
+        let Object::Stream(s) = object else { continue };
+        let Some(mask) = soft_mask_of(doc, &s.dict) else {
+            continue;
+        };
+        let side = |key: &[u8]| {
+            let side = dict_int(&s.dict, key).unwrap_or(0);
+            u32::try_from(side).unwrap_or(u32::MAX)
+        };
+        let of = uses.entry(mask).or_insert(MaskUse {
+            may_blur: true,
+            size: (0, 0),
+        });
+        of.may_blur &= free.contains(id);
+        of.size.0 = of.size.0.max(side(b"Width"));
+        of.size.1 = of.size.1.max(side(b"Height"));
+    }
+    uses
+}
+
+/// The object that an image's /SMask refers to.
+fn soft_mask_of(doc: &Document, image: &Dictionary) -> Option<ObjectId> {
+    match image.get(b"SMask") {
+        Ok(Object::Reference(id)) => doc.follow(*id).ok(),
+        _ => None,
+    }
+}
+
+/// Run process_image over `units` of the images: see process_images.
+#[allow(clippy::too_many_arguments)]
+fn process_batches(
+    doc: &mut Document,
+    images: &[ImageInfo],
+    units: &[usize],
+    opts: &CompressOptions,
+    matte_done: &std::collections::HashMap<ObjectId, MatteHalf>,
+    uses: &std::collections::HashMap<ObjectId, MaskUse>,
+    defaults_are_plain: bool,
+    outcomes: &mut [Option<ImageOutcome>],
+) {
     let batches = parallel::batches(
-        &units,
+        units,
         |i| parallel::reachable(doc, images[i].id, parallel::REACH_LIMIT),
         |i| vec![images[i].id],
     );
-    let defaults_are_plain = profile::defaults_are_plain(doc);
     for batch in batches {
         let snapshot: &Document = doc;
         let results = parallel::map_bounded(
@@ -917,7 +1058,7 @@ fn process_images(
                     info,
                     opts,
                     matte_done.get(&info.id),
-                    soft_masks.contains(&info.id),
+                    uses.get(&info.id),
                     defaults_are_plain,
                 )
             },
@@ -927,7 +1068,6 @@ fn process_images(
             outcomes[i] = Some(outcome);
         }
     }
-    outcomes
 }
 
 /// Roughly how many pixels processing the image may hold at once: its own
@@ -937,7 +1077,7 @@ pub(crate) fn work_pixels(doc: &Document, info: &ImageInfo) -> u64 {
     let Some(Object::Stream(s)) = doc.objects.get(&info.id) else {
         return 1;
     };
-    let mask = match s.dict.get(b"SMask") {
+    let mask = match s.dict.get(b"SMask").or_else(|_| s.dict.get(b"Mask")) {
         // Resolved the way bleeding and the /Matte pass resolve it, through
         // chains of references.
         Ok(Object::Reference(m)) => match doc.get_object(*m) {
@@ -1555,5 +1695,189 @@ mod signature_tests {
         };
         image.dict.set("SMask", hop);
         assert_eq!(work_pixels(&doc, &info), 100_000_001);
+    }
+
+    /// Compresses a page with an image of `n` pixels a side, drawn at `n` dpi,
+    /// and its mask. Gives the sizes and samples of both, and the log.
+    fn compress_masked(
+        n: i64,
+        image: (&str, Vec<u8>),
+        key: &str,
+        mask: (Dictionary, Vec<u8>),
+    ) -> ([(i64, i64, Vec<u8>); 2], Vec<String>) {
+        let mut doc = Document::with_version("1.7");
+        let (mut dict, samples) = mask;
+        dict.set("Subtype", "Image");
+        let mask = doc.add_object(Stream::new(dict, samples));
+        let dict = dictionary! {
+            "Subtype" => "Image", "Width" => n, "Height" => n, "BitsPerComponent" => 8,
+            "ColorSpace" => image.0, key => mask,
+        };
+        let image = doc.add_object(Stream::new(dict, image.1));
+        let draw = b"72 0 0 72 0 0 cm /I Do".to_vec();
+        let content = doc.add_object(Stream::new(dictionary! {}, draw));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Contents" => content,
+            "MediaBox" => vec![0.into(), 0.into(), 72.into(), 72.into()],
+            "Resources" => dictionary! { "XObject" => dictionary! { "I" => image } },
+        });
+        let pages = dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 };
+        let pages = doc.add_object(pages);
+        let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", root);
+        let stats = compress_document(&mut doc, &CompressOptions::default()).unwrap();
+        let read = |id| {
+            let s = doc.get_object(id).unwrap().as_stream().unwrap();
+            let side = |key| dict_int(&s.dict, key).unwrap();
+            let samples = match decode::decode_samples(&doc, id) {
+                Ok(image) => image.samples,
+                Err(_) => match smallpeg::decode_cmyk_with(&s.content, &decode::jpeg_limits()) {
+                    Some(image) => image.pixels,
+                    None => Vec::new(),
+                },
+            };
+            (side(b"Width"), side(b"Height"), samples)
+        };
+        ([read(image), read(mask)], stats.log)
+    }
+
+    /// A disk with a soft edge, 300 dots a side; and which are not hidden.
+    fn disk() -> (Vec<u8>, Vec<bool>) {
+        let alpha: Vec<u8> = (0..300 * 300)
+            .map(|i| {
+                let (x, y) = ((i % 300) as f64 - 149.5, (i / 300) as f64 - 149.5);
+                ((100.0 - x.hypot(y)).clamp(0.0, 1.0) * 255.0) as u8
+            })
+            .collect();
+        let visible = alpha.iter().map(|&a| a > 0).collect();
+        (alpha, visible)
+    }
+
+    fn gray_mask(n: i64) -> Dictionary {
+        dictionary! {
+            "Width" => n, "Height" => n, "BitsPerComponent" => 8, "ColorSpace" => "DeviceGray",
+        }
+    }
+
+    #[test]
+    fn a_soft_mask_does_not_become_smaller_than_its_image() {
+        let (alpha, visible) = disk();
+        let color = |of: fn(usize) -> [u8; 3]| -> Vec<u8> {
+            let of = |(i, &v): (usize, &bool)| if v { of(i) } else { [0; 3] };
+            visible.iter().enumerate().flat_map(of).collect()
+        };
+        let run = |samples| {
+            let mask = (gray_mask(300), alpha.clone());
+            compress_masked(300, ("DeviceRGB", samples), "SMask", mask)
+        };
+        // One color: any size will do, and nothing of the black is left.
+        let ([image, mask], log) = run(color(|_| [255, 190, 30]));
+        assert_eq!((image.0, mask.0), (150, 150), "{log:?}");
+        assert!(image.2.chunks(3).all(|p| p == [255, 190, 30]));
+        // Two colors, and black where it is hidden: more than two when that
+        // is filled, but the image itself keeps its size.
+        let two = |i: usize| match i / 8 % 2 {
+            0 => [0; 3],
+            _ => [255, 190, 30],
+        };
+        let samples = color(two);
+        let ([image, mask], log) = run(samples.clone());
+        assert_eq!((image.0, mask.0), (300, 300), "{log:?}");
+        assert!(image.2 == samples && mask.2 == alpha, "{log:?}");
+        // Many colors.
+        let ([image, mask], log) = run(color(|i| [200, (i % 300 / 3) as u8, 30]));
+        assert_eq!((image.0, mask.0), (150, 150), "{log:?}");
+        assert!(image.2.chunks(3).all(|p| p[0] > 150), "{log:?}");
+    }
+
+    #[test]
+    fn masks_of_all_kinds_hide_colors() {
+        let (_, visible) = disk();
+        let pack = |one: bool| -> Vec<u8> {
+            let row = |row: &[bool]| -> Vec<u8> {
+                let byte = |bits: &[bool]| {
+                    let bit = |(i, &v): (usize, &bool)| u8::from(v == one) << (7 - i);
+                    bits.iter().enumerate().map(bit).sum()
+                };
+                row.chunks(8).map(byte).collect()
+            };
+            visible.chunks(300).flat_map(row).collect()
+        };
+        let bits = |space: &str, value: Object| {
+            dictionary! {
+                "Width" => 300, "Height" => 300, "BitsPerComponent" => 1, space => value,
+            }
+        };
+        let stencil = || bits("ImageMask", Object::Boolean(true));
+        let soft = || bits("ColorSpace", "DeviceGray".into());
+        let inverted = |mut dict: Dictionary| {
+            dict.set("Decode", vec![1.into(), 0.into()]);
+            dict
+        };
+        let light = |i: usize| (240 - i % 300 / 8) as u8;
+        let samples: Vec<u8> = (0..300 * 300)
+            .map(|i| if visible[i] { light(i) } else { 0 })
+            .collect();
+        for (key, dict, one_is_visible) in [
+            ("Mask", stencil(), false),
+            ("Mask", inverted(stencil()), true),
+            ("SMask", soft(), true),
+            ("SMask", inverted(soft()), false),
+        ] {
+            let mask = (dict, pack(one_is_visible));
+            let ([image, _], log) =
+                compress_masked(300, ("DeviceGray", samples.clone()), key, mask);
+            assert_eq!(image.0, 150, "{key} {one_is_visible} {log:?}");
+            let darkest = image.2.iter().min();
+            assert!(darkest > Some(&180), "{key} {one_is_visible} {darkest:?}");
+        }
+        // CMYK: hidden black ink.
+        let ink: Vec<u8> = (0..300 * 300)
+            .flat_map(|i| match visible[i] {
+                true => [(i % 300 / 8) as u8, 20, 20, 0],
+                false => [0, 0, 0, 255],
+            })
+            .collect();
+        let mask = (soft(), pack(true));
+        let ([image, _], log) = compress_masked(300, ("DeviceCMYK", ink), "SMask", mask);
+        assert_eq!(image.0, 150, "{log:?}");
+        assert!(image.2.chunks(4).all(|p| p[3] < 40), "{log:?}");
+        // One that is not read: the image stays as it is.
+        let mut dict = soft();
+        dict.set("Filter", "JBIG2Decode");
+        let mask = (dict, vec![0; 9]);
+        let ([image, _], log) =
+            compress_masked(300, ("DeviceGray", samples.clone()), "SMask", mask);
+        assert!(image.0 == 300 && image.2 == samples, "{log:?}");
+    }
+
+    #[test]
+    fn a_pixel_that_is_hidden_in_part_keeps_its_color() {
+        // Red lines on blue, of which the finer mask shows a part only.
+        let n = 100;
+        let red = |y: usize| y % 10 == 5;
+        let samples: Vec<u8> = (0..n * n)
+            .flat_map(|i| match red(i / n) {
+                true => [220 + (i % 7) as u8, 20, 20],
+                false => [20, 30, 200 + (i % 7) as u8],
+            })
+            .collect();
+        let m = 4 * n;
+        let alpha: Vec<u8> = (0..m * m)
+            .map(|i| {
+                if red(i / m / 4) && i / m % 4 == 2 {
+                    255
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let mask = (gray_mask(m as i64), alpha);
+        let ([image, _], log) = compress_masked(n as i64, ("DeviceRGB", samples), "SMask", mask);
+        assert!(log.iter().any(|l| l.contains("[bled]")), "{log:?}");
+        assert!(
+            image.2.chunks(3).all(|p| p[0] > 180 && p[2] < 80),
+            "{log:?}"
+        );
     }
 }
