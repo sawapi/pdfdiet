@@ -11,6 +11,8 @@
 - Type 1 fonts with a glyph that has more stem hints in one direction than a
   CFF glyph can state at once (24) are not converted to CFF. Some viewers, such
   as pdf.js, left out such a glyph.
+- Type 1 fonts as macOS writes them for fonts such as PingFang are converted to
+  CFF. Documents with many of them get about 10% smaller.
 - Recompressed images of documents and screenshots are a little smaller, and
   so are CMYK images (smallpeg 0.20). Photos stay about the same.
 
