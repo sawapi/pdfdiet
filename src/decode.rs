@@ -328,7 +328,7 @@ pub(crate) fn decode_is_default(doc: &Document, dict: &Dictionary) -> bool {
         .iter()
         .map(|o| match o {
             Object::Integer(i) => Some(*i as f64),
-            Object::Real(r) => Some(*r as f64),
+            Object::Real(r) => Some(*r),
             _ => None,
         })
         .collect::<Option<Vec<f64>>>()

@@ -255,3 +255,37 @@ fn masks_are_as_large_as_their_images() {
     assert_eq!(run("", annotation, ""), SMALL);
     assert_eq!(run("/Matte[0]", annotation, ""), None);
 }
+
+#[test]
+fn pages_that_share_a_long_list_do_not_take_forever() {
+    use crate::model::{Document, Object, dictionary};
+    // Walking this in full would take a step for each pair of a page and an
+    // annotation.
+    let measure = |n: usize| {
+        let mut doc = Document::new();
+        let image = doc.add_object(Stream::new(
+            dictionary! { "Subtype" => "Image", "Width" => 9, "Height" => 9 },
+            Vec::new(),
+        ));
+        let content = Stream::new(Dictionary::new(), b"72 0 0 72 0 0 cm /I Do".to_vec());
+        let content = doc.add_object(content);
+        let annotation = doc.add_object(Dictionary::new());
+        let annotations = doc.add_object(vec![Object::Reference(annotation); n]);
+        let pages = doc.add_object(Dictionary::new());
+        let page = |_| {
+            doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages, "Annots" => annotations,
+                "Contents" => content,
+                "Resources" => dictionary! { "XObject" => dictionary! { "I" => image } },
+            })
+        };
+        let kids: Vec<Object> = (0..n).map(page).map(Object::from).collect();
+        let node = dictionary! { "Type" => "Pages", "Kids" => kids };
+        doc.objects.insert(pages, node.into());
+        let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", root);
+        extents(&doc).get(&image).map(|extent| extent.w_inch)
+    };
+    assert_eq!(measure(500), Some(1.0));
+    assert_eq!(measure(3_300), None);
+}

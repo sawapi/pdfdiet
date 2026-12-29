@@ -23,6 +23,11 @@
   CFF. Documents with many of them get about 10% smaller.
 - Large Flate images take less memory, above all on macOS: a file made to have
   80 images with one large mask took 6.8 GB and takes 0.7 GB.
+- Small files made to take minutes, whose many pages share a long list of
+  annotations or are below a long chain of page tree nodes, take seconds.
+- Numbers keep up to ten decimals. Those with more than about seven digits
+  were rounded, which moved the coordinates of maps (GeoPDF) by up to half a
+  meter.
 - Recompressed images of documents and screenshots are a little smaller, and
   so are CMYK images (smallpeg 0.20). Photos stay about the same.
 
