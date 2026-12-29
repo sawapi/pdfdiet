@@ -8,6 +8,9 @@
   B, are packed better without a loss. They were left as they are.
 - JPEGs whose scans list the components in another order than the header are
   left as they are. Recompressing them changed their colors on macOS.
+- Type 1 fonts with a glyph that has more stem hints in one direction than a
+  CFF glyph can state at once (24) are not converted to CFF. Some viewers, such
+  as pdf.js, left out such a glyph.
 - Recompressed images of documents and screenshots are a little smaller, and
   so are CMYK images (smallpeg 0.20). Photos stay about the same.
 

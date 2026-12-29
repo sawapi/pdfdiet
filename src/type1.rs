@@ -950,6 +950,11 @@ fn emit_type2(glyph: &Glyph, default_width: f64, nominal_width: f64) -> Option<V
             if list.is_empty() {
                 return Some(());
             }
+            // One operator takes them all, and the stack of a Type 2 program
+            // holds 48 numbers. Some viewers leave out glyphs that need more.
+            if 2 * list.len() + usize::from(w.is_some()) > 48 {
+                return None;
+            }
             first_arg(out, w)?;
             let mut prev = 0.0;
             for &(pos, ext) in list {
@@ -1652,6 +1657,24 @@ mod tests {
         let t = std::time::Instant::now();
         assert!(emit_type2(&glyph, 500.0, 0.0).is_none());
         assert!(t.elapsed().as_secs() < 2);
+    }
+
+    #[test]
+    fn stems_that_do_not_fit_on_the_stack_are_refused() {
+        let converts = |horizontal, vertical, width| {
+            let stems = |n, is_h| (0..n).map(move |i| GOp::Stem(is_h, f64::from(i) * 20.0, 10.0));
+            let ops = stems(horizontal, true).chain(stems(vertical, false));
+            let ops = ops.collect();
+            emit_type2(&Glyph { width, ops }, 500.0, 0.0).is_some()
+        };
+        assert!(converts(24, 24, 500.0));
+        assert!(!converts(25, 0, 500.0));
+        assert!(!converts(0, 25, 500.0));
+        // A width of its own goes with the stems that come first.
+        assert!(converts(23, 24, 600.0));
+        assert!(!converts(24, 0, 600.0));
+        assert!(converts(0, 23, 600.0));
+        assert!(!converts(0, 24, 600.0));
     }
 
     #[test]
