@@ -11,6 +11,13 @@
 - Recompressed images of documents and screenshots are a little smaller, and
   so are CMYK images (smallpeg 0.20). Photos stay about the same.
 
+### Command-line tools
+
+- An output file can have a name as long as the file system allows. Names
+  close to that length failed with "File name too long".
+- `pdfdiet inspect in.pdf | head -1` and the like no longer end in an error
+  when the reader closes the pipe.
+
 ### npm
 
 - Images made smaller come out the same as from the Rust command-line tool.
