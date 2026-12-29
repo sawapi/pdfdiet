@@ -970,6 +970,12 @@ mod tests {
     /// numbered 1, 2, 3 instead of 0, 1, 2.
     #[test]
     fn optimizing_keeps_the_component_ids() {
+        for ids in [[0, 1, 2], *b"RGB"] {
+            optimizing_keeps(ids);
+        }
+    }
+
+    fn optimizing_keeps(new_ids: [u8; 3]) {
         let px: Vec<u8> = (0..32 * 32 * 3).map(|i| (i * 7 % 251) as u8).collect();
         let mut jpeg = smallpeg::Encoder::new(80)
             .progressive(false)
@@ -982,9 +988,9 @@ mod tests {
         };
         assert_eq!(ids(&jpeg), [(1, 1), (2, 2), (3, 3)]);
         let (frame, scan) = (find(&jpeg, 0xC0).unwrap(), find(&jpeg, 0xDA).unwrap());
-        for i in 0..3 {
-            jpeg[frame + 10 + i * 3] = i as u8;
-            jpeg[scan + 5 + i * 2] = i as u8;
+        for (i, id) in new_ids.into_iter().enumerate() {
+            jpeg[frame + 10 + i * 3] = id;
+            jpeg[scan + 5 + i * 2] = id;
         }
         // The Huffman tables twice, so that there is something to save.
         let tables = find(&jpeg, 0xC4).unwrap();
@@ -999,7 +1005,7 @@ mod tests {
         staged.apply(&mut doc);
         let after = &doc.get_object(id).unwrap().as_stream().unwrap().content;
         assert!(after.len() < jpeg.len());
-        assert_eq!(ids(after), [(0, 0), (1, 1), (2, 2)]);
+        assert_eq!(ids(after), new_ids.map(|id| (id, id)));
         assert!(is_same_picture(&jpeg, after));
 
         // Without the stray bytes, viewers might find other segments.
