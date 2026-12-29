@@ -35,6 +35,8 @@ pub(crate) struct FontUsage {
     /// Streams, Type 3 fonts, pages, resources and graphics states the walk
     /// was at, by where they are in memory (the document does not change).
     walked: HashSet<*const Dictionary>,
+    /// Resources all of whose fonts are tainted already.
+    kept_whole: HashSet<*const Dictionary>,
 }
 
 #[cfg(test)]
@@ -46,6 +48,7 @@ impl FontUsage {
             strings: texts.iter().map(text).collect(),
             tainted: HashSet::new(),
             walked: HashSet::new(),
+            kept_whole: HashSet::new(),
         }
     }
 }
@@ -123,6 +126,7 @@ pub(crate) fn collect_font_usage(doc: &Document) -> Option<FontUsage> {
         strings: HashMap::new(),
         tainted: HashSet::new(),
         walked: HashSet::new(),
+        kept_whole: HashSet::new(),
     };
     // Interactive forms can synthesize new appearance streams from /DA
     // default-appearance strings at fill time; way outside our model. A
@@ -296,6 +300,9 @@ fn taint_resource_fonts(doc: &Document, res: &Dictionary, usage: &mut FontUsage)
     let Ok(fonts) = res.get(b"Font") else {
         return Some(());
     };
+    if !usage.kept_whole.insert(res) {
+        return Some(());
+    }
     for (_name, font) in resolve_dict(doc, fonts).ok()?.iter() {
         let Object::Reference(fid) = font else {
             return None;
