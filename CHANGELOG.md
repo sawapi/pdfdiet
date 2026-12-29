@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### All builds
+
+- JPEGs coded in RGB whose components are named by letters, such as R, G and
+  B, are packed better without a loss. They were left as they are.
+- JPEGs whose scans list the components in another order than the header are
+  left as they are. Recompressing them changed their colors on macOS.
+- Recompressed images of documents and screenshots are a little smaller, and
+  so are CMYK images (smallpeg 0.20). Photos stay about the same.
+
+### npm
+
+- Images made smaller come out the same as from the Rust command-line tool.
+  A few samples used to differ slightly. In rare cases the encoder still
+  rounds differently.
+
 ## 0.9.2
 
 ### All builds

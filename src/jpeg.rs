@@ -298,6 +298,9 @@ pub(crate) fn try_lossless_jpeg_optimize(
     // The optimizer leaves out stray bytes, and viewers may then find segments
     // that they did not before.
     header_segments(&data)?;
+    if !scans_are_in_order(&data) {
+        return None;
+    }
     let was_progressive = jpeg_is_progressive(&data)?;
     let optimized = smallpeg::optimize_jpeg_baseline_with(&data, &jpeg_limits())?;
     if !huffman_symbols_baseline(&optimized) {
@@ -669,6 +672,9 @@ pub(crate) fn colors_are_sure(jpeg: &[u8]) -> bool {
     let Some(segments) = header_segments(jpeg) else {
         return false;
     };
+    if !scans_are_in_order(jpeg) {
+        return false;
+    }
     for (marker, segment) in segments {
         match marker {
             0xE0 => has_jfif |= segment.starts_with(b"JFIF\0"),
@@ -700,6 +706,36 @@ pub(crate) fn colors_are_sure(jpeg: &[u8]) -> bool {
 /// one is cut off or shorter than its length, or if there is anything between
 /// them: some viewers look for the next marker then, and some do not.
 fn header_segments(jpeg: &[u8]) -> Option<Vec<(u8, &[u8])>> {
+    split_header(jpeg).map(|(segments, _)| segments)
+}
+
+/// Whether each scan has its components in the order of the frame, as the
+/// standard demands. Where one has not, some viewers go by the names and some
+/// by the places, and writing the scan anew in order changes what the latter
+/// show.
+fn scans_are_in_order(jpeg: &[u8]) -> bool {
+    let Some((segments, scans)) = split_header(jpeg) else {
+        return false;
+    };
+    let frame = segments.iter().find(|(m, _)| matches!(m, 0xC0..=0xC2));
+    let names = frame.and_then(|(_, frame)| frame.get(6..));
+    let names: Vec<u8> = names.unwrap_or_default().chunks(3).map(|c| c[0]).collect();
+    // In the image data itself, 0xFF is never followed by 0xDA.
+    let starts = scans.windows(2).enumerate();
+    let mut starts = starts.filter(|(_, w)| *w == [0xFF, 0xDA]);
+    starts.all(|(at, _)| {
+        let count = scans.get(at + 4).copied().unwrap_or(0);
+        let parts = scans[at..].get(5..5 + 2 * usize::from(count));
+        let places = parts.unwrap_or_default().chunks(2);
+        places
+            .map(|part| names.iter().position(|&name| name == part[0]))
+            .is_sorted()
+    })
+}
+
+/// The markers before the image data, and the rest from the first scan on.
+#[allow(clippy::type_complexity)]
+fn split_header(jpeg: &[u8]) -> Option<(Vec<(u8, &[u8])>, &[u8])> {
     let mut segments = Vec::new();
     let mut rest = jpeg.get(2..).unwrap_or_default();
     while let [0xFF, marker, after @ ..] = rest {
@@ -714,7 +750,7 @@ fn header_segments(jpeg: &[u8]) -> Option<Vec<(u8, &[u8])>> {
                 rest = after;
                 continue;
             }
-            0xDA => return Some(segments),
+            0xDA => return Some((segments, rest)),
             0x00 => return None,
             _ => {}
         }
@@ -970,6 +1006,12 @@ mod tests {
     /// numbered 1, 2, 3 instead of 0, 1, 2.
     #[test]
     fn optimizing_keeps_the_component_ids() {
+        for ids in [[0, 1, 2], *b"RGB"] {
+            optimizing_keeps(ids);
+        }
+    }
+
+    fn optimizing_keeps(new_ids: [u8; 3]) {
         let px: Vec<u8> = (0..32 * 32 * 3).map(|i| (i * 7 % 251) as u8).collect();
         let mut jpeg = smallpeg::Encoder::new(80)
             .progressive(false)
@@ -982,9 +1024,9 @@ mod tests {
         };
         assert_eq!(ids(&jpeg), [(1, 1), (2, 2), (3, 3)]);
         let (frame, scan) = (find(&jpeg, 0xC0).unwrap(), find(&jpeg, 0xDA).unwrap());
-        for i in 0..3 {
-            jpeg[frame + 10 + i * 3] = i as u8;
-            jpeg[scan + 5 + i * 2] = i as u8;
+        for (i, id) in new_ids.into_iter().enumerate() {
+            jpeg[frame + 10 + i * 3] = id;
+            jpeg[scan + 5 + i * 2] = id;
         }
         // The Huffman tables twice, so that there is something to save.
         let tables = find(&jpeg, 0xC4).unwrap();
@@ -999,8 +1041,18 @@ mod tests {
         staged.apply(&mut doc);
         let after = &doc.get_object(id).unwrap().as_stream().unwrap().content;
         assert!(after.len() < jpeg.len());
-        assert_eq!(ids(after), [(0, 0), (1, 1), (2, 2)]);
+        assert_eq!(ids(after), new_ids.map(|id| (id, id)));
         assert!(is_same_picture(&jpeg, after));
+
+        // Some viewers go by the order in the scan, not by the names.
+        let mut swapped = jpeg.clone();
+        let scan = find(&swapped, 0xDA).unwrap() + 5;
+        swapped.swap(scan, scan + 2);
+        swapped.swap(scan + 1, scan + 3);
+        let (doc, _) = doc_with_image(|d| d.set("Filter", "DCTDecode"), &swapped);
+        assert!(try_lossless_jpeg_optimize(&doc, &mut Staged::default(), &info).is_none());
+        assert!(!scans_are_in_order(&swapped) && !colors_are_sure(&swapped));
+        assert!(scans_are_in_order(&jpeg));
 
         // Without the stray bytes, viewers might find other segments.
         jpeg.splice(2..2, *b"\xFF\0\0\x04");
