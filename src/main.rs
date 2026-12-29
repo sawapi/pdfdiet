@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -88,7 +89,12 @@ fn main() {
             }
             _ => "",
         };
-        eprintln!("error: {}{hint}", printable(&e.to_string()));
+        // If nobody reads it, the exit code still tells.
+        let _ = writeln!(
+            std::io::stderr(),
+            "error: {}{hint}",
+            printable(&e.to_string())
+        );
         std::process::exit(1);
     }
 }
@@ -117,10 +123,18 @@ fn printable(s: &str) -> String {
     out
 }
 
+/// Write a line to the standard output. If nobody reads it any more, as in
+/// `pdfdiet inspect in.pdf | head -1`, that is no error.
+fn say(line: &str) -> std::io::Result<()> {
+    match writeln!(std::io::stdout(), "{}", printable(line)) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
+}
+
 fn inspect(input: &PathBuf) -> Result<(), AnyError> {
     let images = inspect_bytes(&std::fs::read(input)?)?;
-    println!("{}", printable(&format_inspect_table(&images)));
-    Ok(())
+    Ok(say(&format_inspect_table(&images))?)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -146,9 +160,9 @@ fn compress(
     write_replacing(output, &pdf)?;
 
     for line in &stats.log {
-        println!("{}", printable(line));
+        say(line)?;
     }
-    println!(
+    say(&format!(
         "\n{}/{} images recompressed, {} font subsets merged, {} fonts subsetted, {} fonts converted to CFF, {} bytes saved in streams",
         stats.images_recompressed,
         stats.images_total,
@@ -156,15 +170,14 @@ fn compress(
         stats.fonts_subset,
         stats.fonts_converted,
         stats.stream_bytes_saved
-    );
+    ))?;
     let (in_size, out_size) = (data.len(), pdf.len());
-    println!(
+    Ok(say(&format!(
         "{} -> {} bytes ({:.1}%)",
         in_size,
         out_size,
         out_size as f64 / in_size as f64 * 100.0
-    );
-    Ok(())
+    ))?)
 }
 
 /// Write `data` to `path` through a temporary file in the same directory,
@@ -174,18 +187,21 @@ fn compress(
 /// its permissions.
 fn write_replacing(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let name = target.file_name().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "output must name a file")
-    })?;
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(name);
-    tmp_name.push(format!(".pdfdiet-{}.tmp", std::process::id()));
-    let tmp = target.with_file_name(tmp_name);
+    if target.file_name().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "output must name a file",
+        ));
+    }
+    // Without the name of the target, which may be as long as a name can be.
+    // The process id alone could be the same in two containers.
+    let random = std::hash::RandomState::new().build_hasher().finish();
+    let tmp = target.with_file_name(format!(".pdfdiet-{random:016x}.tmp"));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
     let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
         file.write_all(data)?;
         if let Ok(meta) = std::fs::metadata(&target) {
             file.set_permissions(meta.permissions())?;
@@ -218,6 +234,10 @@ mod tests {
         super::write_replacing(&file, b"one").unwrap();
         super::write_replacing(&file, b"two").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"two");
+        // The longest name that common file systems allow.
+        let long = dir.join(format!("{}.pdf", "n".repeat(251)));
+        super::write_replacing(&long, b"long").unwrap();
+        assert_eq!(std::fs::read(&long).unwrap(), b"long");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

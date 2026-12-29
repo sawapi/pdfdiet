@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { chmodSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { dirname, join } from "node:path";
 import { compress, PdfdietError } from "../dist/node.mjs";
 import { inspect_table } from "../node/pdfdiet_wasm.js";
 
@@ -46,7 +47,8 @@ function writeReplacing(path, data) {
   try {
     target = realpathSync(path);
   } catch {}
-  const tmp = join(dirname(target), `.${basename(target)}.pdfdiet-${process.pid}.tmp`);
+  // Without the name of the target, which may be as long as a name can be.
+  const tmp = join(dirname(target), `.pdfdiet-${randomBytes(8).toString("hex")}.tmp`);
   try {
     writeFileSync(tmp, data, { flag: "wx", flush: true });
     try {
@@ -84,6 +86,12 @@ function run(f) {
     process.exit(1);
   }
 }
+
+// If nobody reads the output any more, as in `pdfdiet inspect in.pdf | head -1`,
+// that is no error.
+process.stdout.on("error", (e) => {
+  if (e.code !== "EPIPE") throw e;
+});
 
 const args = process.argv.slice(2);
 const cmd = args.shift();
