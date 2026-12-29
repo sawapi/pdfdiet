@@ -21,6 +21,8 @@
   as pdf.js, left out such a glyph.
 - Type 1 fonts as macOS writes them for fonts such as PingFang are converted to
   CFF. Documents with many of them get about 10% smaller.
+- Small files made to take minutes, whose many pages share a long list of
+  annotations or are below a long chain of page tree nodes, take seconds.
 - Recompressed images of documents and screenshots are a little smaller, and
   so are CMYK images (smallpeg 0.20). Photos stay about the same.
 

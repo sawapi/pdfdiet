@@ -94,6 +94,10 @@ fn parse_cost(data: &[u8]) -> usize {
     ops + in_array.div_ceil(2) + other.div_ceil(8)
 }
 
+/// Steps of a walk: more than a file can have objects, so that only one whose
+/// pages share long lists runs out of them.
+const MAX_STEPS: usize = 10_000_000;
+
 /// Budgets for one content-stream walk of a document.
 pub(crate) struct Walk {
     /// Form/glyph-procedure invocations left.
@@ -101,6 +105,7 @@ pub(crate) struct Walk {
     live: usize,
     parsed: usize,
     inflated: usize,
+    steps: usize,
 }
 
 /// What one parse holds open in a Walk, to give back with `close`.
@@ -113,7 +118,15 @@ impl Walk {
             live: 0,
             parsed: 0,
             inflated: 0,
+            steps: MAX_STEPS,
         }
+    }
+
+    /// Count `n` steps to things that pages may share, such as the nodes above
+    /// them or a list of annotations. None if there were too many.
+    pub(crate) fn step(&mut self, n: usize) -> Option<()> {
+        self.steps = self.steps.checked_sub(n)?;
+        Some(())
     }
 
     /// Start a new page: nothing is open.

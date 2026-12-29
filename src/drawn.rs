@@ -95,7 +95,9 @@ pub(crate) fn extents(doc: &Document) -> HashMap<ObjectId, Extent> {
         lowest: usize::MAX,
     };
     for &page in &pages.ids {
-        measure.page(page);
+        if measure.page(page).is_none() {
+            return HashMap::new();
+        }
     }
     measure.not_walked(&pages.ids);
     measure.masks();
@@ -138,12 +140,14 @@ struct Measure<'a> {
 }
 
 impl<'a> Measure<'a> {
-    fn page(&mut self, id: ObjectId) {
-        let Ok(page) = self.doc.get_dictionary(id) else {
-            return;
+    /// None if this took too many steps.
+    fn page(&mut self, id: ObjectId) -> Option<()> {
+        let doc = self.doc;
+        let Ok(page) = doc.get_dictionary(id) else {
+            return Some(());
         };
         self.walked.insert(page);
-        let resources = self.doc.page_resources(id);
+        let resources = doc.page_resources(id, || self.walk.step(1))?;
         self.walk.page();
         self.walk.forms = MAX_FORMS;
         let done = match resources.len() {
@@ -159,13 +163,14 @@ impl<'a> Measure<'a> {
         }
         if resources.len() > MAX_RESOURCES {
             // Its annotations count as not walked.
-            return;
+            return Some(());
         }
         self.walk.page();
         let annotations = page.get(b"Annots").and_then(|o| resolve(self.doc, o));
         for annotation in annotations.and_then(Object::as_array).into_iter().flatten() {
-            self.annotation(annotation, &resources);
+            self.annotation(annotation, &resources)?;
         }
+        Some(())
     }
 
     fn content(
@@ -188,15 +193,21 @@ impl<'a> Measure<'a> {
     }
 
     /// The appearances of an annotation, in all its states.
-    fn annotation(&mut self, annotation: &'a Object, resources: &[&'a Dictionary]) {
+    /// None if this took too many steps.
+    fn annotation(&mut self, annotation: &'a Object, resources: &[&'a Dictionary]) -> Option<()> {
+        self.walk.step(1)?;
         let appearances = resolve_dict(self.doc, annotation)
             .and_then(|dict| dict.get(b"AP"))
             .and_then(|o| resolve_dict(self.doc, o));
         for (_, appearance) in appearances.into_iter().flat_map(Dictionary::iter) {
+            // To compare the resources with those of the last time takes long
+            // if there are many.
+            self.walk.step(1 + resources.len())?;
             match resolve(self.doc, appearance) {
                 Ok(Object::Stream(stream)) => self.enter(stream, resources, 0),
                 Ok(Object::Dictionary(states)) => {
                     for (_, state) in states.iter() {
+                        self.walk.step(1 + resources.len())?;
                         if let Ok(Object::Stream(stream)) = resolve(self.doc, state) {
                             self.enter(stream, resources, 0);
                         }
@@ -205,6 +216,7 @@ impl<'a> Measure<'a> {
                 _ => {}
             }
         }
+        Some(())
     }
 
     /// Follow the operations of a content stream that uses `resources`, the
