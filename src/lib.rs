@@ -1724,11 +1724,13 @@ mod signature_tests {
             "{:?}",
             stats.log
         );
-        // Damaged: the result is larger, but every viewer can read it.
-        let damaged = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n\
-            2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n\
-            3 0 obj<</Type/Page/Parent 2 0 R>>endobj\n\
-            trailer<</Root 1 0 R>>\nstartxref\n9999\n%%EOF";
+        // Damaged, as nothing leads to the table: the result is larger, but
+        // every viewer can read it.
+        let damaged = b"%PDF-1.4\n1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n\
+            2 0 obj\n<</Type/Pages/Kids[3 0 R]/Count 1>>\nendobj\n\
+            3 0 obj\n<</Type/Page/Parent 2 0 R>>\nendobj\n\
+            xref\n1 3\n0000000009 00000 n \n0000000058 00000 n \n0000000107 00000 n \n\
+            trailer\n<</Root 1 0 R/Size 4>>\nstartxref\n3\n%%EOF\n";
         let (repaired, stats) = compress_bytes(damaged, &options).unwrap();
         assert!(repaired.len() > damaged.len());
         assert!(stats.log[0].starts_with("rebuilt"), "{:?}", stats.log);
