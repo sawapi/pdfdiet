@@ -1487,6 +1487,28 @@ mod signature_tests {
     }
 
     #[test]
+    fn the_part_of_pdfa_is_read_from_the_metadata() {
+        let part = |xmp: &str| {
+            let doc = doc_with_catalog(|doc, catalog| {
+                let mut stream = Stream::new(Dictionary::new(), xmp.repeat(3).into());
+                filters::compress(&mut stream);
+                assert!(stream.dict.has(b"Filter"));
+                let id = doc.add_object(stream);
+                catalog.set("Metadata", id);
+            });
+            pdfa_part(&doc)
+        };
+        let filler = "<x>some more text, some more text</x>";
+        let of = |xmp: &str| part(&format!("{xmp}{filler}"));
+        assert_eq!(of("<pdfaid:part>1</pdfaid:part>"), Some(1));
+        assert_eq!(of("<rdf:Description pdfaid:part=\"2\" a=\"b\">"), Some(2));
+        assert_eq!(of("<rdf:Description pdfaid:part = '3'>"), Some(3));
+        assert_eq!(of("<pdfaid:part></pdfaid:part>"), None);
+        assert_eq!(of("<pdfaid:conformance>B</pdfaid:conformance>"), None);
+        assert_eq!(pdfa_part(&doc_with_catalog(|_, _| {})), None);
+    }
+
+    #[test]
     fn usage_rights_without_a_field_or_type_count_as_signed() {
         // A UR3 signature: referenced from /Perms only, no /Type key.
         let doc = doc_with_catalog(|doc, catalog| {
@@ -1697,28 +1719,6 @@ mod signature_tests {
         let table = out.get_object(a).unwrap().as_stream().unwrap();
         let table = filters::decode(table, usize::MAX).unwrap();
         assert_eq!(table, rgb_copy);
-    }
-
-    #[test]
-    fn the_part_of_pdfa_is_read_from_the_metadata() {
-        let part = |xmp: &str| {
-            let doc = doc_with_catalog(|doc, catalog| {
-                let mut stream = Stream::new(Dictionary::new(), xmp.repeat(3).into());
-                filters::compress(&mut stream);
-                assert!(stream.dict.has(b"Filter"));
-                let id = doc.add_object(stream);
-                catalog.set("Metadata", id);
-            });
-            pdfa_part(&doc)
-        };
-        let filler = "<x>some more text, some more text</x>";
-        let of = |xmp: &str| part(&format!("{xmp}{filler}"));
-        assert_eq!(of("<pdfaid:part>1</pdfaid:part>"), Some(1));
-        assert_eq!(of("<rdf:Description pdfaid:part=\"2\" a=\"b\">"), Some(2));
-        assert_eq!(of("<rdf:Description pdfaid:part = '3'>"), Some(3));
-        assert_eq!(of("<pdfaid:part></pdfaid:part>"), None);
-        assert_eq!(of("<pdfaid:conformance>B</pdfaid:conformance>"), None);
-        assert_eq!(pdfa_part(&doc_with_catalog(|_, _| {})), None);
     }
 
     #[test]
