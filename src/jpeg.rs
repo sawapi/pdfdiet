@@ -17,7 +17,7 @@ use crate::{CompressOptions, dict_int, resolve};
 /// (hierarchical/lossless/arithmetic/12-bit) files, which we then refuse to
 /// touch.
 fn jpeg_is_progressive(data: &[u8]) -> Option<bool> {
-    smallpeg::jpeg_info(data).map(|i| i.progressive)
+    smallpeg::jpeg_info(data).ok().map(|i| i.progressive)
 }
 
 enum CmykSource {
@@ -150,8 +150,8 @@ pub(crate) fn recompress_cmyk_jpeg(
             return CmykOutcome::NotApplicable;
         }
         CmykSource::Jpeg(jpeg) => match smallpeg::decode_cmyk_with(&jpeg, &jpeg_limits()) {
-            Some(img) => img,
-            None => return CmykOutcome::NotApplicable,
+            Ok(img) => img,
+            Err(_) => return CmykOutcome::NotApplicable,
         },
         CmykSource::Raw(samples) => {
             // Exact length only, as for RGB: anything else means we
@@ -304,7 +304,7 @@ pub(crate) fn try_lossless_jpeg_optimize(
         return None;
     }
     let was_progressive = jpeg_is_progressive(&data)?;
-    let optimized = smallpeg::optimize_jpeg_baseline_with(&data, &jpeg_limits())?;
+    let optimized = smallpeg::optimize_jpeg_baseline_with(&data, &jpeg_limits()).ok()?;
     if !huffman_symbols_baseline(&optimized) {
         return None;
     }
@@ -448,7 +448,7 @@ fn clean_jpeg(stream: &Stream, layers: Layers, room: &mut usize) -> Option<Optio
         &unwrapped
     };
     header_segments(jpeg)?;
-    let clean = smallpeg::strip_metadata(jpeg)?;
+    let clean = smallpeg::strip_metadata(jpeg).ok()?;
     if clean == *jpeg {
         return Some(None);
     }
@@ -482,10 +482,10 @@ fn is_same_picture(before: &[u8], after: &[u8]) -> bool {
         return false;
     }
     let picture = |jpeg: &[u8]| {
-        if let Some(image) = smallpeg::decode_jpeg_with(jpeg, &jpeg_limits()) {
+        if let Ok(image) = smallpeg::decode_jpeg_with(jpeg, &jpeg_limits()) {
             return Some((image.width, image.height, image.pixels));
         }
-        let image = smallpeg::decode_cmyk_with(jpeg, &jpeg_limits())?;
+        let image = smallpeg::decode_cmyk_with(jpeg, &jpeg_limits()).ok()?;
         Some((image.width, image.height, image.pixels))
     };
     picture(before).is_some_and(|before| picture(after) == Some(before))
