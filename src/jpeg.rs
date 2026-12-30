@@ -196,9 +196,7 @@ pub(crate) fn recompress_cmyk_jpeg(
     } else {
         src.pixels
     };
-    // The Photo tables, unlike the gray/RGB path's Annex-K: on the CMYK
-    // images of two MHLW PDFs they came out 4% smaller with slightly lower
-    // render differences (pdfcmp average page mean 0.450 -> 0.443).
+    // The Photo tables, as for gray and RGB (see encode_jpeg).
     let mut jpeg = smallpeg::Encoder::new(opts.jpeg_quality)
         .progressive(false)
         .quant_preset(smallpeg::QuantPreset::Photo)
@@ -636,8 +634,9 @@ fn color_seen(rgb: &Pixels) -> Seen {
 
 /// Encode as JPEG with smallpeg. Pinned to baseline output (progressive
 /// JPEG inside PDF has known viewer/printer compatibility concerns) and the
-/// Annex-K tables (measured better for document/scan content, and the
-/// configuration the encoder-swap acceptance tests were run under).
+/// Photo tables: with smallpeg 0.21, images taken from real documents came out
+/// about 9% smaller than with Annex-K at equal SSIMULACRA2 or butteraugli
+/// scores, at qualities 50, 65 and 80 alike.
 /// Smooth color images get 4:2:0 chroma subsampling (like every camera);
 /// images with sharp chroma edges keep full chroma resolution.
 pub(crate) fn encode_jpeg(img: &Pixels, quality: u8, sharp_chroma: bool) -> Option<Vec<u8>> {
@@ -646,7 +645,7 @@ pub(crate) fn encode_jpeg(img: &Pixels, quality: u8, sharp_chroma: bool) -> Opti
     }
     let enc = smallpeg::Encoder::new(quality)
         .progressive(false)
-        .quant_preset(smallpeg::QuantPreset::AnnexK);
+        .quant_preset(smallpeg::QuantPreset::Photo);
     let jpeg = if img.is_gray() {
         enc.encode_gray(&img.samples, img.width, img.height)
     } else {
