@@ -577,16 +577,23 @@ fn pdfa_part(doc: &Document) -> Option<u8> {
         return None;
     };
     let xmp = filters::decode(metadata, MAX_METADATA).ok()?;
-    let at = xmp.windows(KEY.len()).position(|w| w == KEY)? + KEY.len();
-    // An element or an attribute: `>1<`, `="1"`.
-    let rest = xmp[at..].trim_ascii_start();
-    let value = match rest.split_first()? {
-        (b'>', rest) => rest.trim_ascii_start(),
-        (b'=', rest) => rest.trim_ascii_start().get(1..)?.trim_ascii_start(),
-        _ => return None,
+    // Also in UTF-16, as far as this looks.
+    let xmp: Vec<u8> = xmp.into_iter().filter(|&b| b != 0).collect();
+    // An element or an attribute: `>1<`, `="1"`. A comment may name it, too.
+    let value = |at: usize| {
+        let rest = xmp[at + KEY.len()..].trim_ascii_start();
+        let value = match rest.split_first()? {
+            (b'>', rest) => rest,
+            (b'=', rest) => rest.trim_ascii_start().get(1..)?,
+            _ => return None,
+        };
+        let part = value.trim_ascii_start().first()?;
+        part.is_ascii_digit().then(|| part - b'0')
     };
-    let part = value.first()?;
-    part.is_ascii_digit().then(|| part - b'0')
+    let named = xmp.windows(KEY.len()).enumerate();
+    named
+        .filter(|(_, w)| *w == KEY)
+        .find_map(|(at, _)| value(at))
 }
 
 /// Merge streams that are the same.
@@ -1504,6 +1511,9 @@ mod signature_tests {
         assert_eq!(of("<rdf:Description pdfaid:part=\"2\" a=\"b\">"), Some(2));
         assert_eq!(of("<rdf:Description pdfaid:part = '3'>"), Some(3));
         assert_eq!(of("<pdfaid:part></pdfaid:part>"), None);
+        assert_eq!(of("<!-- pdfaid:part --><pdfaid:part> 1"), Some(1));
+        let wide: String = "<pdfaid:part>2".chars().flat_map(|c| ['\0', c]).collect();
+        assert_eq!(of(&wide), Some(2));
         assert_eq!(of("<pdfaid:conformance>B</pdfaid:conformance>"), None);
         assert_eq!(pdfa_part(&doc_with_catalog(|_, _| {})), None);
     }
