@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### All builds
+
+- The npm package and the macOS build write the same bytes for all 2,650 test
+  documents (smallpeg 0.21). One CMYK image came out slightly different.
+- At low quality settings, white paper in recompressed CMYK images stays
+  white. Smooth images may take up to about 3% more or less space.
+
 ## 0.9.3
 
 ### All builds

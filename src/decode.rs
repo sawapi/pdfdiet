@@ -73,7 +73,7 @@ pub(crate) fn inflate_dct_wrapper(stream: &Stream) -> Option<Vec<u8>> {
 /// frame would otherwise cost a gigabyte. Real JPEGs, even of blank pages,
 /// stay well above one byte per thousand pixels.
 pub(crate) fn jpeg_plausible(jpeg: &[u8], expected: Option<(u32, u32)>) -> bool {
-    let Some(info) = smallpeg::jpeg_info(jpeg) else {
+    let Ok(info) = smallpeg::jpeg_info(jpeg) else {
         return false;
     };
     let (w, h) = (info.width, info.height);
@@ -167,7 +167,7 @@ pub(crate) fn decode_samples(doc: &Document, id: ObjectId) -> Result<Pixels, &'s
                 data.extend([0xFF, 0xD9]);
             }
             let img = smallpeg::decode_jpeg_with(&data, &jpeg_limits())
-                .ok_or("damaged JPEG, or of a kind that is not read")?;
+                .map_err(|_| "damaged JPEG, or of a kind that is not read")?;
             // The JPEG's own component layout must agree with the PDF color
             // space; anything else would need a conversion we cannot do
             // faithfully.

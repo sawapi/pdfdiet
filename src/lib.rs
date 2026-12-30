@@ -1111,8 +1111,8 @@ fn stream_pixels(s: &Stream) -> u64 {
         return decode::MAX_PIXELS;
     }
     match smallpeg::jpeg_info(&s.content) {
-        Some(j) => declared.max(j.width as u64 * j.height as u64),
-        None => declared,
+        Ok(j) => declared.max(j.width as u64 * j.height as u64),
+        Err(_) => declared,
     }
 }
 
@@ -1894,8 +1894,8 @@ mod signature_tests {
             let samples = match decode::decode_samples(&doc, id) {
                 Ok(image) => image.samples,
                 Err(_) => match smallpeg::decode_cmyk_with(&s.content, &decode::jpeg_limits()) {
-                    Some(image) => image.pixels,
-                    None => Vec::new(),
+                    Ok(image) => image.pixels,
+                    Err(_) => Vec::new(),
                 },
             };
             (side(b"Width"), side(b"Height"), samples)
