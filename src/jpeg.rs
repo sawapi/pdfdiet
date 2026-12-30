@@ -591,8 +591,9 @@ enum Seen {
 /// of a pen or a seal by 60 and more.
 fn color_seen(rgb: &Pixels) -> Seen {
     const SIDE: u32 = 8;
-    // Blocks in each direction that are looked at together for a tint.
-    const TILE: usize = 8;
+    // Blocks in each direction that are looked at together for a tint: few, as
+    // the rows of a table may be striped.
+    const TILE: usize = 2;
     const MARK: f64 = 12.0;
     // The eye tells smaller differences apart on a large area.
     const TINT: f64 = 8.0;
@@ -1008,6 +1009,15 @@ mod tests {
             [243, 249, 255],
         ] {
             assert!(matches!(kind(color), ChromaClass::SmoothColor), "{color:?}");
+        }
+        // Every other row of a table, and one of its lines marked.
+        for rows in [2, 10] {
+            let image = from_fn(803, 1001, |_, y| match y / 32 % rows {
+                1 => [243, 255, 243],
+                _ => [255; 3],
+            });
+            let kind = classify_chroma(&image);
+            assert!(matches!(kind, ChromaClass::SmoothColor), "{rows}");
         }
         for color in [[244; 3], [255, 252, 250]] {
             assert!(matches!(kind(color), ChromaClass::Gray), "{color:?}");
