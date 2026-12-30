@@ -12,6 +12,12 @@
 - Pale colors on a part of a scanned page, such as light green, cream or pink
   boxes and table rows, are kept. The page became gray if nothing else on it
   was colored.
+- More small files made to keep pdfdiet busy for minutes are done within
+  seconds. Where images share one very large mask, only the first of them are
+  recompressed; the others are packed without a loss.
+- Documents where more than 16 references lead to each other in a row are
+  refused with "too much work reading references". None of 2,650 test
+  documents has that many.
 - The npm package and the macOS build write the same bytes for all 2,650 test
   documents (smallpeg 0.21). One CMYK image came out slightly different.
 - At low quality settings, white paper in recompressed images stays white.

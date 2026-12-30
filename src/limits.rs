@@ -129,6 +129,12 @@ impl Walk {
         Some(())
     }
 
+    /// Count a search for a name in `n` resources. A few are free, as every
+    /// operator with a name has to look.
+    pub(crate) fn search(&mut self, n: usize) -> Option<()> {
+        self.step(n / 4)
+    }
+
     /// Start a new page: nothing is open.
     pub(crate) fn page(&mut self) {
         self.live = 0;

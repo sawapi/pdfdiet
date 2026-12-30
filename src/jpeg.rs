@@ -178,6 +178,9 @@ pub(crate) fn recompress_cmyk_jpeg(
     if src.width as i64 != info.width || src.height as i64 != info.height {
         return CmykOutcome::NotApplicable;
     }
+    if !info.reads_mask {
+        return CmykOutcome::NotApplicable;
+    }
     let (w, h) = target_size(info, opts);
     if w > u16::MAX as u32 || h > u16::MAX as u32 {
         return CmykOutcome::NotApplicable;

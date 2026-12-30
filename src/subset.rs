@@ -61,13 +61,21 @@ struct Resources<'a> {
 }
 
 impl<'a> Resources<'a> {
-    /// Those of a stream or font that is used where `self` counts.
-    fn within(&self, doc: &'a Document, dict: &'a Dictionary, usage: &mut FontUsage) -> Self {
+    /// Those of a stream or font that is used where `self` counts. None if
+    /// this took too many steps.
+    fn within(
+        &self,
+        doc: &'a Document,
+        dict: &'a Dictionary,
+        usage: &mut FontUsage,
+        budget: &mut Walk,
+    ) -> Option<Self> {
+        budget.search(self.outer.len())?;
         let own = dict.get(b"Resources").and_then(|o| resolve_dict(doc, o));
         let own = own.ok();
         usage.walked.extend(own.map(|d| d as *const _));
         let outer = self.own.iter().chain(&self.outer).copied().collect();
-        Resources { own, outer }
+        Some(Resources { own, outer })
     }
 
     /// None if this took too many steps.
@@ -89,22 +97,37 @@ impl<'a> Resources<'a> {
 
     /// What `name` may stand for. If the stream has it itself, that is it.
     /// Otherwise viewers differ in whose resources they look at, the page's or
-    /// those of what is between, so all that have it count.
-    fn find(&self, doc: &'a Document, category: &[u8], name: &[u8]) -> Vec<&'a Object> {
+    /// those of what is between, so all that have it count. None if this took
+    /// too many steps.
+    fn find(
+        &self,
+        doc: &'a Document,
+        category: &[u8],
+        name: &[u8],
+        budget: &mut Walk,
+    ) -> Option<Vec<&'a Object>> {
         let get = |res: &&'a Dictionary| {
             let entries = res.get(category).and_then(|o| resolve_dict(doc, o));
             entries.and_then(|d| d.get(name)).ok()
         };
         if let Some(found) = self.own.as_ref().and_then(get) {
-            return vec![found];
+            return Some(vec![found]);
         }
+        budget.search(self.outer.len())?;
         let mut found: Vec<&Object> = Vec::new();
         for object in self.outer.iter().filter_map(get) {
-            if !found.contains(&object) {
+            budget.search(found.len())?;
+            // Values that are no references may be large, and only seem to be
+            // the same after a long comparison: each counts.
+            let is_same = |other: &&Object| match (other, object) {
+                (Object::Reference(a), Object::Reference(b)) => a == b,
+                _ => std::ptr::eq(*other, object),
+            };
+            if !found.iter().any(is_same) {
                 found.push(object);
             }
         }
-        found
+        Some(found)
     }
 }
 
@@ -330,7 +353,7 @@ fn walk_form<'a>(
         return None;
     };
     usage.walked.insert(&stream.dict);
-    let resources = around.within(doc, &stream.dict, usage);
+    let resources = around.within(doc, &stream.dict, usage, budget)?;
     let (content, opened) = budget.parse_stream(stream)?;
     walk_ops(
         doc,
@@ -371,7 +394,7 @@ fn walk_ops<'a>(
                 let Some(Object::Name(name)) = op.operands.first() else {
                     return None;
                 };
-                let fonts = resources.find(doc, b"Font", name);
+                let fonts = resources.find(doc, b"Font", name, budget)?;
                 cur_font = set_font(doc, &fonts, resources, usage, depth, budget)?;
             }
             "gs" => {
@@ -379,7 +402,7 @@ fn walk_ops<'a>(
                     return None;
                 };
                 let mut fonts: Vec<&Object> = Vec::new();
-                let states = resources.find(doc, b"ExtGState", name);
+                let states = resources.find(doc, b"ExtGState", name, budget)?;
                 for &egs in &states {
                     let egs = resolve_dict(doc, egs).ok()?;
                     usage.walked.insert(egs);
@@ -425,7 +448,7 @@ fn walk_ops<'a>(
                 let Some(Object::Name(name)) = op.operands.first() else {
                     return None;
                 };
-                let found = resources.find(doc, b"XObject", name);
+                let found = resources.find(doc, b"XObject", name, budget)?;
                 if found.is_empty() {
                     return None;
                 }
@@ -441,7 +464,7 @@ fn walk_ops<'a>(
             "scn" | "SCN" => {
                 // Tiling pattern content streams can draw text of their own.
                 if let Some(Object::Name(name)) = op.operands.last() {
-                    for pat in resources.find(doc, b"Pattern", name) {
+                    for pat in resources.find(doc, b"Pattern", name, budget)? {
                         if let Object::Stream(_) = resolve(doc, pat).ok()? {
                             walk_form(doc, pat, resources, &no_font(), usage, depth, budget)?;
                         }
@@ -494,7 +517,7 @@ fn walk_type3<'a>(
     }
     usage.walked.insert(font);
     usage.tainted.insert(fid);
-    let resources = around.within(doc, font, usage);
+    let resources = around.within(doc, font, usage, budget)?;
     let procs = font
         .get(b"CharProcs")
         .and_then(|o| resolve_dict(doc, o))
@@ -546,6 +569,7 @@ pub(crate) fn known_fonts<'a>(
 ) -> (Vec<(ObjectId, &'a Dictionary)>, HashSet<ObjectId>) {
     let mut known = Vec::new();
     let mut blocked = HashSet::new();
+    let mut seen = HashSet::new();
     for (&id, object) in &doc.objects {
         each_dict(object, &mut |dict| {
             if !is_font(dict) {
@@ -560,7 +584,7 @@ pub(crate) fn known_fonts<'a>(
             if top && !descendant && !usage.tainted.contains(&id) {
                 known.push((id, dict));
             } else {
-                blocked.extend(font_programs(doc, dict));
+                blocked.extend(font_programs(doc, dict, &mut seen));
             }
         });
     }
@@ -573,11 +597,19 @@ pub(crate) fn target(doc: &Document, reference: &Object) -> Option<ObjectId> {
     doc.follow(reference.as_reference().ok()?).ok()
 }
 
-/// All programs a font has, itself or through its descendants.
-pub(crate) fn font_programs(doc: &Document, font: &Dictionary) -> Vec<ObjectId> {
+/// All programs a font has, itself or through its descendants, but for lists
+/// of these that are in `seen`: many fonts may share a long one.
+pub(crate) fn font_programs(
+    doc: &Document,
+    font: &Dictionary,
+    seen: &mut HashSet<*const Object>,
+) -> Vec<ObjectId> {
     let descendants = font.get(b"DescendantFonts").and_then(|o| resolve(doc, o));
-    let descendants = descendants.and_then(Object::as_array).into_iter().flatten();
+    let descendants = descendants.ok().filter(|&list| seen.insert(list));
+    let descendants = descendants.and_then(|list| list.as_array().ok());
     descendants
+        .into_iter()
+        .flatten()
         .filter_map(|o| resolve_dict(doc, o).ok())
         .chain([font])
         .filter_map(|font| font_descriptor(doc, font))
@@ -638,6 +670,11 @@ fn classify(doc: &Document, font: &Dictionary) -> Option<(ObjectId, FontClass)> 
                         let Object::Array(items) = resolve(doc, dobj).ok()? else {
                             return None;
                         };
+                        // One number and one name for each code are all it
+                        // takes. Many fonts may share a long list.
+                        if items.len() > 2048 {
+                            return None;
+                        }
                         let mut code: i64 = -1;
                         for item in items {
                             match item {
@@ -769,11 +806,12 @@ impl<'a> ProgramText<'a> {
     pub(crate) fn of(doc: &Document, usage: &'a FontUsage) -> Self {
         let mut users: HashMap<ObjectId, Vec<(ObjectId, FontClass)>> = HashMap::new();
         let (fonts, mut blocked) = known_fonts(doc, usage);
+        let mut seen = HashSet::new();
         for (id, font) in fonts {
             match classify(doc, font) {
                 Some((program, class)) => users.entry(program).or_default().push((id, class)),
                 // What is known of a program it shares is not all.
-                None => blocked.extend(font_programs(doc, font)),
+                None => blocked.extend(font_programs(doc, font, &mut seen)),
             }
         }
         users.retain(|program, _| !blocked.contains(program));
@@ -2414,7 +2452,7 @@ mod tests {
             let (fonts, blocked) = known_fonts(doc, &usage);
             let ids: Vec<ObjectId> = fonts.iter().map(|f| f.0).collect();
             for (_, font) in fonts {
-                assert_eq!(font_programs(doc, font), [program]);
+                assert_eq!(font_programs(doc, font, &mut HashSet::new()), [program]);
             }
             (ids, blocked)
         };

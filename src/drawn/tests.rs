@@ -289,3 +289,21 @@ fn pages_that_share_a_long_list_do_not_take_forever() {
     assert_eq!(measure(500), Some(1.0));
     assert_eq!(measure(3_300), None);
 }
+
+#[test]
+fn searches_in_many_resources_do_not_take_forever() {
+    // 80 nodes above page 4, each with resources that do not have the name.
+    let dicts: Vec<String> = (10..90)
+        .map(|n| format!("/Parent {} 0 R/Resources<</N {n}>>", n + 1))
+        .collect();
+    let mut nodes: Vec<_> = (10..).zip(&dicts).map(|(n, d)| (n, &**d, None)).collect();
+    nodes.last_mut().unwrap().1 = "/Resources<<>>";
+    let page = format!("{IMAGE}/Parent 10 0 R");
+    let after = |searches: usize| {
+        let content = "/P scn ".repeat(searches) + LARGE;
+        size(&page, &content, &nodes)
+    };
+    assert_eq!(after(1000), Some((360.0, 180.0)));
+    // Not walked to the end, so the size is not known.
+    assert_eq!(after(600_000), None);
+}

@@ -790,6 +790,7 @@ mod tests {
             filters: vec![],
             stream_len: data.len(),
             extent: None,
+            reads_mask: true,
         };
         assert!(matches!(
             recompress_bilevel(&doc, &mut Staged::default(), &info),
@@ -854,6 +855,7 @@ mod tests {
                 w_inch: 0.1,
                 h_inch: 0.1,
             }),
+            reads_mask: true,
         };
         (doc, id, mask_id, info)
     }
@@ -987,6 +989,7 @@ mod tests {
             filters: vec![],
             stream_len: rgb.len(),
             extent: None,
+            reads_mask: true,
         };
         let img = decode_image(&doc, id).unwrap();
         let mut staged = Staged::default();
@@ -1043,6 +1046,7 @@ mod tests {
             filters: vec![],
             stream_len: len,
             extent: None,
+            reads_mask: true,
         }
     }
 
