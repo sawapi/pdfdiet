@@ -18,6 +18,8 @@
 - Documents where more than 16 references lead to each other in a row are
   refused with "too much work reading references". None of 2,650 test
   documents has that many.
+- The log says so if a document claims to conform to PDF/A: the result does not
+  conform to PDF/A-1, and is not checked for the other parts.
 - The npm package and the macOS build write the same bytes for all 2,650 test
   documents (smallpeg 0.21). One CMYK image came out slightly different.
 - At low quality settings, white paper in recompressed images stays white.
