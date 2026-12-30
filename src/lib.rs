@@ -1095,13 +1095,17 @@ pub(crate) fn mask_pixels(doc: &Document, image: ObjectId) -> Option<(ObjectId, 
         return None;
     };
     // Resolved the way bleeding and the /Matte pass resolve it, through
-    // chains of references.
-    let mask = s.dict.get(b"SMask").or_else(|_| s.dict.get(b"Mask"));
-    let mask = doc.follow(mask.ok()?.as_reference().ok()?).ok()?;
-    match doc.objects.get(&mask) {
-        Some(Object::Stream(m)) => Some((mask, stream_pixels(m))),
-        _ => None,
-    }
+    // chains of references. A soft mask that leads nowhere is none.
+    let leads_to = |key: &[u8]| {
+        let mask = doc
+            .follow(s.dict.get(key).ok()?.as_reference().ok()?)
+            .ok()?;
+        match doc.objects.get(&mask) {
+            Some(Object::Stream(m)) => Some((mask, stream_pixels(m))),
+            _ => None,
+        }
+    };
+    leads_to(b"SMask").or_else(|| leads_to(b"Mask"))
 }
 
 /// An image stream's declared size, or a JPEG's own frame size when larger

@@ -117,7 +117,13 @@ impl<'a> Resources<'a> {
         let mut found: Vec<&Object> = Vec::new();
         for object in self.outer.iter().filter_map(get) {
             budget.search(found.len())?;
-            if !found.contains(&object) {
+            // Values that are no references may be large, and only seem to be
+            // the same after a long comparison: each counts.
+            let is_same = |other: &&Object| match (other, object) {
+                (Object::Reference(a), Object::Reference(b)) => a == b,
+                _ => std::ptr::eq(*other, object),
+            };
+            if !found.iter().any(is_same) {
                 found.push(object);
             }
         }

@@ -224,17 +224,24 @@ mod tests {
             }
             doc.add_object(Stream::new(dict, Vec::new()))
         };
+        // One that is used as it is if there is no soft mask counts, too.
+        let nowhere = doc.new_object_id();
         let (large, small) = (image(&mut doc, 10_000, None), image(&mut doc, 100, None));
         for _ in 0..60 {
             image(&mut doc, 100, Some(large));
         }
+        let stencil = image(&mut doc, 100, Some(nowhere));
+        if let Some(Object::Stream(stream)) = doc.objects.get_mut(&stencil) {
+            stream.dict.set("Mask", large);
+        }
+        assert_eq!(crate::mask_pixels(&doc, stencil).unwrap().0, large);
         // As large as the mask, or with a small one: these always count.
         let mut others = vec![image(&mut doc, 10_000, Some(large))];
         others.extend((0..60).map(|_| image(&mut doc, 100, Some(small))));
         let images = collect_images(&doc);
         let not_read: Vec<_> = images.iter().filter(|i| !i.reads_mask).collect();
         // The first is free, and 40 more.
-        assert_eq!(not_read.len(), 60 - 41);
+        assert_eq!(not_read.len(), 61 - 41);
         assert!(not_read.iter().all(|i| !others.contains(&i.id)));
     }
 }
