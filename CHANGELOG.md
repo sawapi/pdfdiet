@@ -9,6 +9,12 @@
   the same as before; images with sharp colored edges lose a little quality
   and shrink by about 18%. Pale or low-contrast text and fine paper texture
   also lose a little and shrink by 27 to 40%; raise the number if that matters.
+- More small files made to keep pdfdiet busy for minutes are done within
+  seconds. Where images share one very large mask, only the first of them are
+  recompressed; the others are packed without a loss.
+- Documents where more than 16 references lead to each other in a row are
+  refused with "too much work reading references". None of 2,650 test
+  documents has that many.
 - The npm package and the macOS build write the same bytes for all 2,650 test
   documents (smallpeg 0.21). One CMYK image came out slightly different.
 - At low quality settings, white paper in recompressed images stays white.

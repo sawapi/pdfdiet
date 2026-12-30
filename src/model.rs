@@ -372,8 +372,9 @@ pub(crate) struct Document {
     pub(crate) decrypted: bool,
 }
 
-/// References followed in a row to get to an object.
-const MAX_REFERENCES: usize = 128;
+/// References followed in a row to get to an object. Documents with more are
+/// not read, see [`Document::has_long_chain`].
+const MAX_REFERENCES: usize = 16;
 /// Levels of the page tree gone down.
 const MAX_LEVELS: usize = 256;
 
@@ -424,6 +425,40 @@ impl Document {
             }
         }
         Err(Absent)
+    }
+
+    /// Whether something is behind more references than are followed. It would
+    /// count as missing. (What is in a ring leads nowhere.)
+    pub(crate) fn has_long_chain(&self) -> bool {
+        let next = |id: &ObjectId| match self.objects.get(id) {
+            Some(Object::Reference(next)) => Some(*next),
+            _ => None,
+        };
+        // How many references there are from each to the end, 0 in a ring.
+        let mut known: HashMap<ObjectId, usize> = HashMap::new();
+        for id in self.objects.keys() {
+            let mut way = Vec::new();
+            let mut at = *id;
+            let mut length = loop {
+                if let Some(&length) = known.get(&at) {
+                    // Also if this is on the way itself.
+                    break length;
+                }
+                let Some(to) = next(&at) else { break 0 };
+                known.insert(at, 0);
+                way.push(at);
+                at = to;
+            };
+            let is_ring = length == 0 && next(&at).is_some();
+            for id in way.into_iter().rev().filter(|_| !is_ring) {
+                length += 1;
+                if length > MAX_REFERENCES {
+                    return true;
+                }
+                known.insert(id, length);
+            }
+        }
+        false
     }
 
     /// The object `id`, or what it leads to if it is a reference itself.

@@ -271,11 +271,47 @@ fn references_are_followed_as_before() {
     let mut found = 0;
     for n in 1..=203 {
         let there = theirs.get_object((n, 0)).ok().cloned().map(Object::from);
+        // Fewer in a row than before; such documents are not read at all.
+        let is_near = n as usize <= MAX_REFERENCES + 1 || n >= 200;
+        let there = there.filter(|_| is_near);
         assert_eq!(doc.get_object((n, 0)).ok(), there.as_ref(), "{n}");
         assert_eq!(doc.get_object_mut((n, 0)).ok().cloned(), there, "{n}");
         found += usize::from(there.is_some());
     }
     assert_eq!(found, MAX_REFERENCES + 1);
+}
+
+#[test]
+fn long_chains_of_references_are_noticed() {
+    let chain = |count: usize, down: bool| {
+        let mut doc = Document::new();
+        let last = count as u32 + 1;
+        for n in 1..last {
+            let (from, to) = if down { (n + 1, n) } else { (n, n + 1) };
+            doc.objects.insert((from, 0), (to, 0).into());
+        }
+        doc.objects
+            .insert((if down { 1 } else { last }, 0), 7.into());
+        doc
+    };
+    for down in [true, false] {
+        assert!(!chain(0, down).has_long_chain());
+        let most = chain(MAX_REFERENCES, down);
+        assert!(!most.has_long_chain());
+        let far = if down { MAX_REFERENCES as u32 + 1 } else { 1 };
+        assert!(most.get_object((far, 0)).is_ok());
+        assert!(chain(MAX_REFERENCES + 1, down).has_long_chain());
+        assert!(chain(100_000, down).has_long_chain());
+    }
+    // A ring of any size, with a way into it, leads nowhere.
+    let mut ring = chain(1000, false);
+    ring.objects.insert((1001, 0), (500, 0).into());
+    assert!(!ring.has_long_chain());
+    assert!(ring.get_object((1, 0)).is_err());
+    // So does what is missing at its end, but only a short way is known to.
+    let mut gap = chain(MAX_REFERENCES, false);
+    gap.objects.remove(&(MAX_REFERENCES as u32 + 1, 0));
+    assert!(!gap.has_long_chain());
 }
 
 /// The same document for both. Every node of its page tree says what it is.

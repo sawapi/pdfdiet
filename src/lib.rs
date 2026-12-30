@@ -732,6 +732,7 @@ fn process_image(
     let hidden = match mask_use {
         Some(_) if has(b"SMask") || has(b"Mask") => Hidden::Unknown,
         Some(_) => Hidden::Nothing,
+        None if !info.reads_mask => Hidden::Unknown,
         None => fill_hidden(doc, info.id, (info.width, info.height), |hidden| {
             original = two_colors.then(|| img.clone());
             recompress::bleed(
@@ -1084,16 +1085,23 @@ pub(crate) fn work_pixels(doc: &Document, info: &ImageInfo) -> u64 {
     let Some(Object::Stream(s)) = doc.objects.get(&info.id) else {
         return 1;
     };
-    let mask = match s.dict.get(b"SMask").or_else(|_| s.dict.get(b"Mask")) {
-        // Resolved the way bleeding and the /Matte pass resolve it, through
-        // chains of references.
-        Ok(Object::Reference(m)) => match doc.get_object(*m) {
-            Ok(Object::Stream(m)) => stream_pixels(m),
-            _ => 0,
-        },
-        _ => 0,
-    };
+    let mask = mask_pixels(doc, info.id).map_or(0, |(_, pixels)| pixels);
     stream_pixels(s).saturating_add(mask)
+}
+
+/// The mask of an image and its size, see stream_pixels.
+pub(crate) fn mask_pixels(doc: &Document, image: ObjectId) -> Option<(ObjectId, u64)> {
+    let Some(Object::Stream(s)) = doc.objects.get(&image) else {
+        return None;
+    };
+    // Resolved the way bleeding and the /Matte pass resolve it, through
+    // chains of references.
+    let mask = s.dict.get(b"SMask").or_else(|_| s.dict.get(b"Mask"));
+    let mask = doc.follow(mask.ok()?.as_reference().ok()?).ok()?;
+    match doc.objects.get(&mask) {
+        Some(Object::Stream(m)) => Some((mask, stream_pixels(m))),
+        _ => None,
+    }
 }
 
 /// An image stream's declared size, or a JPEG's own frame size when larger
