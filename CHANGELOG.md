@@ -9,6 +9,9 @@
   the same as before; images with sharp colored edges lose a little quality
   and shrink by about 18%. Pale or low-contrast text and fine paper texture
   also lose a little and shrink by 27 to 40%; raise the number if that matters.
+- Pale colored boxes and backgrounds on a part of a scanned page, such as
+  light green, cream or pink ones, keep their color. The page became gray if
+  nothing else on it was colored.
 - The npm package and the macOS build write the same bytes for all 2,650 test
   documents (smallpeg 0.21). One CMYK image came out slightly different.
 - At low quality settings, white paper in recompressed images stays white.
