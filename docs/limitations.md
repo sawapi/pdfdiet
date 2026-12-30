@@ -29,6 +29,12 @@ written, so their bytes differ.
 Documents that are refused outright (encrypted, owner-password protected,
 signed) are listed in [Safety](safety.md#refused-documents).
 
+The result is not made to conform to PDF/A. It never conforms to PDF/A-1,
+which allows neither object streams nor cross-reference streams, and for the
+other parts nothing is checked. The metadata that says so stays in the file, and
+the log has a line about it. Keep the original of a document that has to be
+archived in that form.
+
 A file that is mostly vector graphics and already-compressed text, such
 as a typeset document without pictures, may hardly shrink: there are no
 images to resample, and its streams are already compressed (unless its
