@@ -582,7 +582,7 @@ pub(crate) fn classify_chroma(rgb: &Pixels) -> ChromaClass {
 /// The color in an image with almost no colored pixels.
 enum Seen {
     Nothing,
-    /// All of it has a tint, such as yellowed paper.
+    /// All or a part of it has a tint, such as yellowed paper or a pale box.
     Tint,
     /// Something small is colored: a seal on a contract, a line in red ink.
     Mark,
@@ -594,6 +594,9 @@ enum Seen {
 /// of a pen or a seal by 60 and more.
 fn color_seen(rgb: &Pixels) -> Seen {
     const SIDE: u32 = 8;
+    // Blocks in each direction that are looked at together for a tint: few, as
+    // the rows of a table may be striped.
+    const TILE: usize = 2;
     const MARK: f64 = 12.0;
     // The eye tells smaller differences apart on a large area.
     const TINT: f64 = 8.0;
@@ -602,9 +605,14 @@ fn color_seen(rgb: &Pixels) -> Seen {
         (red.max(blue).max(0) - red.min(blue).min(0)) as f64 / count as f64
     };
     let (w, h) = (rgb.width, rgb.height);
-    let (mut red, mut blue) = (0i64, 0i64);
-    for top in (0..h).step_by(SIDE as usize) {
-        for left in (0..w).step_by(SIDE as usize) {
+    // Red, blue and pixels of each tile in a row of tiles.
+    let mut tiles = vec![(0i64, 0i64, 0i64); w.div_ceil(SIDE).div_ceil(TILE as u32) as usize];
+    let mut tint = false;
+    for (row, top) in (0..h).step_by(SIDE as usize).enumerate() {
+        if row % TILE == 0 {
+            tiles.fill((0, 0, 0));
+        }
+        for (column, left) in (0..w).step_by(SIDE as usize).enumerate() {
             // The last ones overlap others, so that none is small.
             let (x, y) = (
                 left.min(w.saturating_sub(SIDE)),
@@ -622,17 +630,18 @@ fn color_seen(rgb: &Pixels) -> Seen {
             if spread(block_red, block_blue, count) > MARK {
                 return Seen::Mark;
             }
-            red += block_red;
-            blue += block_blue;
+            let tile = &mut tiles[column / TILE];
+            tile.0 += block_red;
+            tile.1 += block_blue;
+            tile.2 += count;
+        }
+        if row % TILE == TILE - 1 || top + SIDE >= h {
+            tint |= tiles
+                .iter()
+                .any(|&(r, b, count)| spread(r, b, count) > TINT);
         }
     }
-    let count = i64::from(w.max(SIDE).div_ceil(SIDE)) * i64::from(h.max(SIDE).div_ceil(SIDE));
-    let size = i64::from(w.min(SIDE)) * i64::from(h.min(SIDE));
-    if spread(red, blue, count * size) > TINT {
-        Seen::Tint
-    } else {
-        Seen::Nothing
-    }
+    if tint { Seen::Tint } else { Seen::Nothing }
 }
 
 /// Encode as JPEG with smallpeg. Pinned to baseline output (progressive
@@ -983,6 +992,39 @@ mod tests {
         // Paper that is not white, by much and by next to nothing.
         assert_eq!(page(1003, 805, [251, 246, 240], 0, &nothing), "smooth");
         assert_eq!(page(1003, 805, [246, 244, 241], 1, &nothing), "gray");
+    }
+
+    #[test]
+    fn a_pale_box_on_white_paper_is_color() {
+        // The box takes up a tenth of the page, which has lines of text.
+        let kind = |color: [u8; 3]| {
+            let image = from_fn(803, 1001, |x, y| match (x, y) {
+                _ if y % 40 < 20 && x % 15 < 3 => [30; 3],
+                (200..600, 300..500) => color,
+                _ => [255; 3],
+            });
+            classify_chroma(&image)
+        };
+        for color in [
+            [244, 255, 244],
+            [255, 251, 245],
+            [255, 245, 245],
+            [243, 249, 255],
+        ] {
+            assert!(matches!(kind(color), ChromaClass::SmoothColor), "{color:?}");
+        }
+        // Every other row of a table, and one of its lines marked.
+        for rows in [2, 10] {
+            let image = from_fn(803, 1001, |_, y| match y / 32 % rows {
+                1 => [243, 255, 243],
+                _ => [255; 3],
+            });
+            let kind = classify_chroma(&image);
+            assert!(matches!(kind, ChromaClass::SmoothColor), "{rows}");
+        }
+        for color in [[244; 3], [255, 252, 250]] {
+            assert!(matches!(kind(color), ChromaClass::Gray), "{color:?}");
+        }
     }
 
     #[test]

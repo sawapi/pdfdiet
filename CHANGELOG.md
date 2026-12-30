@@ -9,6 +9,9 @@
   the same as before; images with sharp colored edges lose a little quality
   and shrink by about 18%. Pale or low-contrast text and fine paper texture
   also lose a little and shrink by 27 to 40%; raise the number if that matters.
+- Pale colors on a part of a scanned page, such as light green, cream or pink
+  boxes and table rows, are kept. The page became gray if nothing else on it
+  was colored.
 - More small files made to keep pdfdiet busy for minutes are done within
   seconds. Where images share one very large mask, only the first of them are
   recompressed; the others are packed without a loss.
