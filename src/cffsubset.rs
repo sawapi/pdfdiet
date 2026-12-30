@@ -16,7 +16,7 @@
 //! Implemented from Adobe Technical Notes #5176 (CFF) and #5177 (Type 2
 //! charstrings) and ISO 32000.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::model::{Dictionary, Document, Object, ObjectId};
 
@@ -34,10 +34,11 @@ pub(crate) fn subset_cff_cid_fonts(doc: &mut Document, log: &mut Vec<String>) ->
 
     let mut users: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
     let (fonts, mut blocked) = known_fonts(doc, &usage);
+    let mut seen = HashSet::new();
     for (fid, font) in fonts {
         match reach_program(doc, font) {
             Some((program, true)) => users.entry(program).or_default().push(fid),
-            _ => blocked.extend(font_programs(doc, font)),
+            _ => blocked.extend(font_programs(doc, font, &mut seen)),
         }
     }
 

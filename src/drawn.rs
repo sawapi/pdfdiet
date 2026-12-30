@@ -232,6 +232,9 @@ impl<'a> Measure<'a> {
         let mut ctm = base;
         let mut stack = Vec::new();
         for Operation { operator, operands } in operations {
+            if matches!(*operator, "Do" | "scn" | "SCN" | "Tf" | "gs") {
+                self.walk.search(resources.len())?;
+            }
             let mut named = |category: &[u8]| match operands.last() {
                 Some(Object::Name(name)) => self.lookup(resources, category, name),
                 _ => None,

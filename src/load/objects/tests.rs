@@ -761,14 +761,22 @@ fn repairs_change_nothing_else() {
 fn lengths_through_many_references_are_followed() {
     let mut pdf = Pdf::new();
     pdf.stream(1, "/Length 10 0 R", b"a\nendstream b");
-    for n in 10..60 {
+    for n in 10..26 {
         pdf.object(n, format!("{} 0 R", n + 1).as_bytes());
     }
-    pdf.object(60, b"13");
+    pdf.object(26, b"13");
     let loaded = crate::load::load(&pdf.finish()).unwrap();
     let stream = loaded.doc.objects[&(1, 0)].as_stream().unwrap();
     assert_eq!(stream.content, b"a\nendstream b");
     assert_eq!(loaded.repaired, []);
+    // With more in a row, a document is not read.
+    let mut pdf = Pdf::new();
+    for n in 10..27 {
+        pdf.object(n, format!("{} 0 R", n + 1).as_bytes());
+    }
+    pdf.object(27, b"13");
+    let err = crate::load::load(&pdf.finish()).unwrap_err().to_string();
+    assert_eq!(err, "too much work reading references");
 }
 
 #[test]

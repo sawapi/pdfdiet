@@ -36,7 +36,7 @@
 //!
 //! Anything else leaves the programs as they are.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::model::{Dictionary, Document, Object, ObjectId, Stream};
 
@@ -395,6 +395,8 @@ fn strip_unused_font_tables_in(
     // Programs used by a Type0 font without ToUnicode keep GSUB and friends.
     let mut keep_substitution: HashMap<ObjectId, ()> = HashMap::new();
     let mut programs: Vec<ObjectId> = Vec::new();
+    // Many fonts may share a long list of descendants.
+    let mut seen: HashSet<*const Object> = HashSet::new();
     let descriptor_program = |d: &Dictionary| match d.get(b"FontFile2") {
         Ok(Object::Reference(p)) => Some(*p),
         _ => None,
@@ -411,10 +413,10 @@ fn strip_unused_font_tables_in(
             && dict.get(b"ToUnicode").is_err()
         {
             let descendants = match dict.get(b"DescendantFonts").and_then(|o| resolve(doc, o)) {
-                Ok(Object::Array(a)) => a.clone(),
-                _ => Vec::new(),
+                Ok(list @ Object::Array(a)) if seen.insert(list) => a.as_slice(),
+                _ => &[],
             };
-            for d in &descendants {
+            for d in descendants {
                 if let Ok(cid) = resolve_dict(doc, d)
                     && let Ok(fd) = cid
                         .get(b"FontDescriptor")
@@ -427,13 +429,17 @@ fn strip_unused_font_tables_in(
         }
     }
     // Descriptors can also sit directly inside CIDFont dictionaries.
+    seen.clear();
     for obj in doc.objects.values() {
         let Object::Dictionary(f) = obj else { continue };
-        let Ok(Object::Array(descendants)) =
+        let Ok(list @ Object::Array(descendants)) =
             f.get(b"DescendantFonts").and_then(|o| resolve(doc, o))
         else {
             continue;
         };
+        if !seen.insert(list) {
+            continue;
+        }
         for d in descendants {
             if let Ok(cid) = resolve_dict(doc, d)
                 && let Ok(Object::Dictionary(fd)) = cid.get(b"FontDescriptor")
@@ -585,6 +591,8 @@ fn program_users(doc: &Document) -> Option<HashMap<ObjectId, (bool, Vec<u8>, boo
     let mut good_descriptors: HashMap<ObjectId, ()> = HashMap::new();
     let mut simple_descriptors: HashMap<ObjectId, ()> = HashMap::new();
     let mut bad_descriptors: HashMap<ObjectId, ()> = HashMap::new();
+    // Many fonts may share a long list of descendants.
+    let mut seen = HashSet::new();
     for obj in doc.objects.values() {
         let Object::Dictionary(font) = obj else {
             continue;
@@ -595,11 +603,14 @@ fn program_users(doc: &Document) -> Option<HashMap<ObjectId, (bool, Vec<u8>, boo
         match font.get(b"Subtype") {
             Ok(Object::Name(n)) if n == b"Type0" => {
                 let qualifies_parent = font.get(b"ToUnicode").is_ok();
-                let Ok(Object::Array(desc)) =
+                let Ok(list @ Object::Array(desc)) =
                     font.get(b"DescendantFonts").and_then(|o| resolve(doc, o))
                 else {
                     continue;
                 };
+                if !seen.insert((list as *const Object, qualifies_parent)) {
+                    continue;
+                }
                 for d in desc {
                     let Ok(cid) = resolve_dict(doc, d) else {
                         continue;

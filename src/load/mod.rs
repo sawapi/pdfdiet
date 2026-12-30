@@ -231,6 +231,9 @@ fn load_objects(
     doc.decrypted = decrypted;
     if repair {
         drop_old_generations(&mut doc);
+        if doc.has_long_chain() {
+            return Err(LoadError::Budget("references"));
+        }
     }
     let missing = if repair { missing(&doc) } else { None };
     Ok(Loaded {

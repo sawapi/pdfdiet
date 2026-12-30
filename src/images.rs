@@ -20,6 +20,8 @@ pub struct ImageInfo {
     pub(crate) filters: Vec<String>,
     pub(crate) stream_len: usize,
     pub(crate) extent: Option<Extent>,
+    /// False if its mask is not to be read, see [`limit_masks`].
+    pub(crate) reads_mask: bool,
 }
 
 impl ImageInfo {
@@ -139,9 +141,36 @@ pub(crate) fn collect_images(doc: &Document) -> Vec<ImageInfo> {
             filters: filter_names(dict),
             stream_len: stream.content.len(),
             extent: extents.get(&id).copied(),
+            reads_mask: true,
         });
     }
+    limit_masks(doc, &mut images);
     images
+}
+
+/// Pixels of masks that may be read again for further images. Only what is
+/// larger than the image counts, so real documents stay far below it.
+const MAX_MASKS_AGAIN: u64 = 4_000_000_000;
+
+/// Many small images may share a large mask, and it is read for each of them.
+/// If that is too much, the images after that count as ones whose mask cannot
+/// be read.
+fn limit_masks(doc: &Document, images: &mut [ImageInfo]) {
+    let mut seen = HashSet::new();
+    let mut left = MAX_MASKS_AGAIN;
+    for image in images {
+        let Some((mask, pixels)) = crate::mask_pixels(doc, image.id) else {
+            continue;
+        };
+        if seen.insert(mask) {
+            continue;
+        }
+        let own = image.width().max(1) as u64 * image.height().max(1) as u64;
+        match left.checked_sub(pixels.saturating_sub(own)) {
+            Some(rest) => left = rest,
+            None => image.reads_mask = false,
+        }
+    }
 }
 
 /// Streams serving as the lookup table of an /Indexed color space anywhere
@@ -176,4 +205,43 @@ pub(crate) fn indexed_lookups(doc: &Document) -> HashSet<ObjectId> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Stream, dictionary};
+
+    #[test]
+    fn a_large_mask_is_not_read_for_ever_more_images() {
+        let mut doc = Document::with_version("1.7");
+        let image = |doc: &mut Document, side: i64, mask: Option<ObjectId>| {
+            let mut dict = dictionary! {
+                "Subtype" => "Image", "Width" => side, "Height" => side
+            };
+            if let Some(mask) = mask {
+                dict.set("SMask", mask);
+            }
+            doc.add_object(Stream::new(dict, Vec::new()))
+        };
+        // One that is used as it is if there is no soft mask counts, too.
+        let nowhere = doc.new_object_id();
+        let (large, small) = (image(&mut doc, 10_000, None), image(&mut doc, 100, None));
+        for _ in 0..60 {
+            image(&mut doc, 100, Some(large));
+        }
+        let stencil = image(&mut doc, 100, Some(nowhere));
+        if let Some(Object::Stream(stream)) = doc.objects.get_mut(&stencil) {
+            stream.dict.set("Mask", large);
+        }
+        assert_eq!(crate::mask_pixels(&doc, stencil).unwrap().0, large);
+        // As large as the mask, or with a small one: these always count.
+        let mut others = vec![image(&mut doc, 10_000, Some(large))];
+        others.extend((0..60).map(|_| image(&mut doc, 100, Some(small))));
+        let images = collect_images(&doc);
+        let not_read: Vec<_> = images.iter().filter(|i| !i.reads_mask).collect();
+        // The first is free, and 40 more.
+        assert_eq!(not_read.len(), 61 - 41);
+        assert!(not_read.iter().all(|i| !others.contains(&i.id)));
+    }
 }
