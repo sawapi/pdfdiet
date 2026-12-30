@@ -302,7 +302,27 @@ pub struct CompressStats {
     pub log: Vec<String>,
 }
 
+impl CompressStats {
+    /// Those of a document that is left as it is, and why.
+    fn unchanged(images_total: usize, why: String) -> Self {
+        CompressStats {
+            images_total,
+            images_recompressed: 0,
+            streams_deduped: 0,
+            fonts_merged: 0,
+            fonts_subset: 0,
+            fonts_converted: 0,
+            stream_bytes_saved: 0,
+            log: vec![why],
+        }
+    }
+}
+
 /// Compress a PDF byte buffer and return the new PDF bytes.
+///
+/// If the result would not be smaller, the input is returned as it is, unless
+/// it was damaged, had a protection that was stripped, or
+/// [`strip_jpeg_metadata`](CompressOptions::strip_jpeg_metadata) is set.
 pub fn compress_bytes(
     input: &[u8],
     opts: &CompressOptions,
@@ -328,9 +348,21 @@ pub fn compress_bytes(
         let line = "rebuilt the cross-reference table: the one in the file is broken";
         repaired.insert(0, line.into());
     }
+    let must_change = doc.decrypted || opts.strip_jpeg_metadata || !repaired.is_empty();
     let mut stats = compress_document(&mut doc, opts)?;
     stats.log.splice(0..0, repaired);
     let out = write::write(&doc).map_err(|write::TooLarge| load_error(load::LoadError::Output))?;
+    if out.len() >= input.len() && !must_change {
+        let line = format!(
+            "kept the file as it is: the result would have {} bytes instead of {}",
+            out.len(),
+            input.len()
+        );
+        return Ok((
+            input.to_vec(),
+            CompressStats::unchanged(stats.images_total, line),
+        ));
+    }
     Ok((out, stats))
 }
 
@@ -1664,6 +1696,45 @@ mod signature_tests {
         let table = out.get_object(a).unwrap().as_stream().unwrap();
         let table = filters::decode(table, usize::MAX).unwrap();
         assert_eq!(table, rgb_copy);
+    }
+
+    #[test]
+    fn a_file_that_would_not_get_smaller_comes_back_as_it_is() {
+        let mut doc = doc_with_catalog(|_, _| {});
+        let pages = doc.new_object_id();
+        let text = Stream::new(Dictionary::new(), b"0 0 9 9 re f ".repeat(200));
+        let content = doc.add_object(text);
+        let page = dictionary! { "Type" => "Page", "Parent" => pages, "Contents" => content };
+        let page = doc.add_object(page);
+        let kids = vec![Object::Reference(page)];
+        let node = dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 1i64 };
+        doc.objects.insert(pages, node.into());
+        let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", root);
+        let file = write::write(&doc).unwrap();
+        let options = CompressOptions::default();
+        let (once, stats) = compress_bytes(&file, &options).unwrap();
+        assert!(once.len() < file.len());
+        assert!(!stats.log.iter().any(|line| line.contains("kept the file")));
+
+        let (twice, stats) = compress_bytes(&once, &options).unwrap();
+        assert!(twice == once);
+        assert!(
+            stats.log[0].starts_with("kept the file as it is"),
+            "{:?}",
+            stats.log
+        );
+        // Damaged: the result is larger, but every viewer can read it.
+        let damaged = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n\
+            2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n\
+            3 0 obj<</Type/Page/Parent 2 0 R>>endobj\n\
+            trailer<</Root 1 0 R>>\nstartxref\n9999\n%%EOF";
+        let (repaired, stats) = compress_bytes(damaged, &options).unwrap();
+        assert!(repaired.len() > damaged.len());
+        assert!(stats.log[0].starts_with("rebuilt"), "{:?}", stats.log);
+        // What was asked for is done in any case.
+        let (_, stats) = compress_bytes(&once, &options.strip_jpeg_metadata(true)).unwrap();
+        assert!(!stats.log.iter().any(|line| line.contains("kept the file")));
     }
 
     #[test]

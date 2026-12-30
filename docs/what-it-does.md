@@ -38,7 +38,10 @@ resolution, photographs get standard chroma subsampling.
   pixels, smaller entropy coding) when that saves bytes.
 
 Whatever the path, the original bytes are kept when the new encoding would
-not be smaller.
+not be smaller. The same goes for the file as a whole: if the result would not
+be smaller, you get your file back as it is, and the log says so. The
+exceptions are files that had to be repaired or decrypted, and
+`--strip-jpeg-metadata`.
 
 **Metadata** (`--strip-jpeg-metadata`, off by default). Removes EXIF (GPS
 position, camera, dates, thumbnails), XMP, IPTC, comments and data after

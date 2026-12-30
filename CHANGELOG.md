@@ -9,6 +9,9 @@
   the same as before; images with sharp colored edges lose a little quality
   and shrink by about 18%. Pale or low-contrast text and fine paper texture
   also lose a little and shrink by 27 to 40%; raise the number if that matters.
+- A document that would not get smaller, such as one compressed before, comes
+  back as it is instead of a few bytes larger. Damaged and protected ones and
+  `--strip-jpeg-metadata` still give the new file.
 - The npm package and the macOS build write the same bytes for all 2,650 test
   documents (smallpeg 0.21). One CMYK image came out slightly different.
 - At low quality settings, white paper in recompressed images stays white.
