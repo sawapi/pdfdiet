@@ -4,6 +4,10 @@
 
 ### All builds
 
+- Recompressed gray and RGB images take less space: about 9% less at equal
+  quality in images from real documents. At the same quality number most look
+  the same as before; images with sharp colored edges lose a little quality
+  and shrink by about 18%.
 - The npm package and the macOS build write the same bytes for all 2,650 test
   documents (smallpeg 0.21). One CMYK image came out slightly different.
 - At low quality settings, white paper in recompressed CMYK images stays
