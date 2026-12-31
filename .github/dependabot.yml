@@ -1,0 +1,15 @@
+# Only the actions of the workflows, which are pinned to commits. Crates and
+# npm packages are updated by hand, as a new version may change what is
+# written; security updates come for them all the same.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    # A release that turns out to be bad is often gone within days.
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
