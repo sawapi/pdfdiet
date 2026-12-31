@@ -22,6 +22,9 @@
   conform to PDF/A-1, and is not checked for the other parts.
 - The npm package and the macOS build write the same bytes for all 2,650 test
   documents (smallpeg 0.21). One CMYK image came out slightly different.
+- Documents with large photos or scans take less memory (smallpeg 0.22): with
+  a 12-megapixel photo about 20% less, and 25 to 35% less in the npm package.
+  The results and the time are the same.
 - At low quality settings, white paper in recompressed images stays white.
   Smooth CMYK images take more space: by 6 to 7% at quality 80 in two test
   documents, and by up to 19% at 50.
