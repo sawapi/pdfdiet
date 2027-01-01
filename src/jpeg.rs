@@ -715,6 +715,57 @@ pub(crate) fn colors_are_sure(jpeg: &[u8]) -> bool {
     }
 }
 
+/// Remove the /DecodeParms of JPEGs with three components that say what every
+/// viewer takes for granted: that these are YCbCr. Some programs by Adobe also
+/// write there how the JPEG was made. To be called after
+/// [`crate::filters::normalize`].
+pub(crate) fn drop_idle_params(doc: &mut Document) {
+    for object in doc.objects.values_mut() {
+        if let Object::Stream(stream) = object
+            && has_idle_params(stream)
+        {
+            stream.dict.remove(b"DecodeParms");
+        }
+    }
+}
+
+fn has_idle_params(stream: &Stream) -> bool {
+    let dict = &stream.dict;
+    let only = |key: &[u8]| match dict.get(key) {
+        Ok(Object::Array(all)) if all.len() == 1 => all.first(),
+        Ok(object) => Some(object),
+        Err(_) => None,
+    };
+    let Some(Object::Dictionary(params)) = only(b"DecodeParms") else {
+        return false;
+    };
+    // All but the first are for the PostScript filter that writes JPEGs.
+    let is_idle = |(key, value): (&Vec<u8>, &Object)| match &key[..] {
+        b"ColorTransform" => matches!(value, Object::Integer(1)),
+        b"Blend" | b"Colors" | b"Columns" | b"HSamples" | b"QFactor" | b"Rows" | b"VSamples" => {
+            true
+        }
+        _ => false,
+    };
+    matches!(dict.get(b"Subtype"), Ok(Object::Name(name)) if name == b"Image")
+        && matches!(only(b"Filter"), Some(Object::Name(name)) if name == b"DCTDecode")
+        && params.iter().all(is_idle)
+        && is_surely_ycc(&stream.content)
+}
+
+/// Whether a JPEG has three components that are YCbCr for all viewers.
+fn is_surely_ycc(jpeg: &[u8]) -> bool {
+    let has = |wanted: &dyn Fn(u8, &[u8]) -> bool| {
+        let segments = header_segments(jpeg).unwrap_or_default();
+        segments.iter().any(|&(marker, data)| wanted(marker, data))
+    };
+    let is_rgb = |marker, data: &[u8]| {
+        marker == 0xEE && data.starts_with(b"Adobe") && data.get(11) == Some(&0)
+    };
+    let has_three = |marker, data: &[u8]| matches!(marker, 0xC0..=0xC2) && data.get(5) == Some(&3);
+    has(&has_three) && !has(&is_rgb) && colors_are_sure(jpeg)
+}
+
 /// The markers before the image data with what is in their segments. None if
 /// one is cut off or shorter than its length, or if there is anything between
 /// them: some viewers look for the next marker then, and some do not.
@@ -834,6 +885,7 @@ mod tests {
     use super::*;
 
     use crate::decode::tests::doc_with_image;
+    use crate::model::dictionary;
 
     fn from_fn(w: u32, h: u32, mut pixel: impl FnMut(u32, u32) -> [u8; 3]) -> Pixels {
         let all = (0..h).flat_map(|y| (0..w).map(move |x| (x, y)));
@@ -918,6 +970,60 @@ mod tests {
         assert!(!colors_are_sure(&header(&[ycc], b"RGB")[..8]));
         assert!(!colors_are_sure(&[0xFF, 0xD8, 0xFF, 0xEE, 0, 1, 0, 0]));
         colors_are_sure(&[]);
+    }
+
+    #[test]
+    fn parameters_that_say_nothing_new_go() {
+        let adobe = |transform: u8| [&b"Adobe\0\x64\0\0\0\0"[..], &[transform]].concat();
+        let (rgb, ycc) = (adobe(0), adobe(1));
+        let (rgb, ycc) = ((0xEE, &rgb[..]), (0xEE, &ycc[..]));
+        let [plain, tagged] = [&[][..], &[ycc]].map(|s| header(s, &[1, 2, 3]));
+        let transform = |value: i64| dictionary! { "ColorTransform" => value };
+        let goes = |filter: Object, params: Object, jpeg: &[u8]| {
+            let set = |dict: &mut Dictionary| {
+                dict.set("Filter", filter);
+                dict.set("DecodeParms", params);
+            };
+            let (mut doc, id) = doc_with_image(set, jpeg);
+            crate::filters::normalize(&mut doc);
+            drop_idle_params(&mut doc);
+            !doc.get_object(id)
+                .unwrap()
+                .as_stream()
+                .unwrap()
+                .dict
+                .has(b"DecodeParms")
+        };
+        let dct = || Object::from("DCTDecode");
+        let written = dictionary! {
+            "Blend" => 1, "ColorTransform" => 1, "Colors" => 3, "Columns" => 42,
+            "HSamples" => vec![2.into(), 1.into(), 1.into(), 2.into()],
+            "QFactor" => 1, "Rows" => 42,
+        };
+        for jpeg in [&plain, &tagged] {
+            assert!(goes(dct(), transform(1).into(), jpeg));
+            assert!(goes(dct(), written.clone().into(), jpeg));
+            let one = Object::Array(vec![transform(1).into()]);
+            assert!(goes(vec![dct()].into(), one, jpeg));
+            // They say something, or may do so.
+            assert!(!goes(dct(), transform(0).into(), jpeg));
+            assert!(!goes(dct(), transform(2).into(), jpeg));
+            let other = dictionary! { "ColorTransform" => 1, "Predictor" => 12 };
+            assert!(!goes(dct(), other.into(), jpeg));
+            let two = vec!["FlateDecode".into(), dct()];
+            assert!(!goes(two.into(), transform(1).into(), jpeg));
+        }
+        // They contradict the JPEG, or it is not clear what it has.
+        for jpeg in [
+            header(&[rgb], b"RGB"),
+            header(&[], b"RGB"),
+            header(&[], &[1]),
+            header(&[], &[1, 2, 3, 4]),
+            header(&[ycc], &[1, 2, 3])[..20].to_vec(),
+            Vec::new(),
+        ] {
+            assert!(!goes(dct(), transform(1).into(), &jpeg), "{jpeg:?}");
+        }
     }
 
     #[test]

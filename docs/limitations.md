@@ -15,6 +15,8 @@ left as they are:
 - Images with a TIFF predictor, a color-key mask, or a non-default
   `/Decode` array. PNG predictors that match the image, a default
   `/Decode` and empty `/DecodeParms` are understood.
+- JPEGs with a `/ColorTransform`, unless it is 1 and the JPEG has the usual
+  three components, where it changes nothing.
 - Images wider or taller than 65,535 pixels or above 100 million pixels,
   and JPEGs whose header disagrees with the PDF's description of them.
 - Font programs that cannot be parsed completely. And if any page's text
