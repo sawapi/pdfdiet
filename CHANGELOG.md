@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### All builds
+
+- JPEGs with a `/ColorTransform` of 1 are recompressed if that only says what
+  is so without it. Some Adobe software writes it. They were left as they are.
+
 ## 0.10.0
 
 ### All builds

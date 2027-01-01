@@ -409,6 +409,7 @@ pub(crate) fn compress_document(
     check_document(doc, opts)?;
     doc.inline_names();
     filters::normalize(doc);
+    jpeg::drop_idle_params(doc);
     let images = collect_images(doc);
     let mut stats = CompressStats {
         images_total: images.len(),
