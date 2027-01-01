@@ -747,7 +747,9 @@ fn has_idle_params(stream: &Stream) -> bool {
         }
         _ => false,
     };
-    matches!(dict.get(b"Subtype"), Ok(Object::Name(name)) if name == b"Image")
+    // Once these are gone, others in the short form would count.
+    !dict.has(b"DP")
+        && matches!(dict.get(b"Subtype"), Ok(Object::Name(name)) if name == b"Image")
         && matches!(only(b"Filter"), Some(Object::Name(name)) if name == b"DCTDecode")
         && params.iter().all(is_idle)
         && is_surely_ycc(&stream.content)
@@ -762,7 +764,9 @@ fn is_surely_ycc(jpeg: &[u8]) -> bool {
     let is_rgb = |marker, data: &[u8]| {
         marker == 0xEE && data.starts_with(b"Adobe") && data.get(11) == Some(&0)
     };
-    let has_three = |marker, data: &[u8]| matches!(marker, 0xC0..=0xC2) && data.get(5) == Some(&3);
+    // As long as it has to be, or looking through the names would take long.
+    let has_three =
+        |marker, data: &[u8]| matches!(marker, 0xC0..=0xC2) && data.len() == 15 && data[5] == 3;
     has(&has_three) && !has(&is_rgb) && colors_are_sure(jpeg)
 }
 
@@ -1013,6 +1017,23 @@ mod tests {
             let two = vec!["FlateDecode".into(), dct()];
             assert!(!goes(two.into(), transform(1).into(), jpeg));
         }
+        // Others that would count then.
+        let set = |dict: &mut Dictionary| {
+            dict.set("Filter", dct());
+            dict.set("DecodeParms", written.clone());
+            dict.set("DP", transform(0));
+        };
+        let (mut doc, id) = doc_with_image(set, &plain);
+        crate::filters::normalize(&mut doc);
+        drop_idle_params(&mut doc);
+        let dict = &doc.get_object(id).unwrap().as_stream().unwrap().dict;
+        assert!(dict.has(b"DecodeParms") || !dict.has(b"DP"));
+        // A frame that is longer than it says.
+        let mut long = header(&[], &[1, 2, 3, 4]);
+        let count = long.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap() + 9;
+        assert_eq!(long[count], 4);
+        long[count] = 3;
+        assert!(!goes(dct(), transform(1).into(), &long));
         // They contradict the JPEG, or it is not clear what it has.
         for jpeg in [
             header(&[rgb], b"RGB"),
