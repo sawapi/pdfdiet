@@ -185,9 +185,8 @@ pub(crate) fn decode_samples(doc: &Document, id: ObjectId) -> Result<Pixels, &'s
             if !matches!(bpc, 1 | 2 | 4 | 8) {
                 return Err("unsupported bit depth");
             }
-            // Inflate no further than the index data the image needs (plus
-            // one PNG-predictor filter byte per row, which inflating strips).
-            let expected = (w as usize * bpc as usize).div_ceil(8) * h as usize + h as usize;
+            // Inflate no further than the index data the image needs.
+            let expected = (w as usize * bpc as usize).div_ceil(8) * h as usize;
             let data = if filters.is_empty() {
                 stream.content.clone()
             } else {
@@ -203,9 +202,8 @@ pub(crate) fn decode_samples(doc: &Document, id: ObjectId) -> Result<Pixels, &'s
             }
             let (w, h) = (w as u32, h as u32);
             let components = colorspace_components(doc, dict).ok_or("unsupported color space")?;
-            // Inflate no further than the sample data the image needs (plus
-            // one PNG-predictor filter byte per row, which inflating strips).
-            let expected = w as usize * h as usize * components as usize + h as usize;
+            // Inflate no further than the sample data the image needs.
+            let expected = w as usize * h as usize * components as usize;
             let data = if filters.is_empty() {
                 stream.content.clone()
             } else {
@@ -363,13 +361,11 @@ pub(crate) fn decode_is_default(doc: &Document, dict: &Dictionary) -> bool {
 /// - null, or dictionaries with no Predictor or Predictor 1: the other
 ///   Flate parameters (Colors, BitsPerComponent, Columns) only matter to a
 ///   predictor, so these change nothing;
-/// - a PNG predictor (10..=15), which it undoes, but only for 8-bit
-///   samples (it assumes at least 8 bits per component) whose Colors and
-///   Columns match the image itself, so the undone rows are exactly the
-///   image's rows. Callers still require the exact sample length.
+/// - a predictor, which it undoes, if that leaves the image's rows, or with
+///   PNG parts of them (see [`crate::filters::predicts_rows`]). Callers still
+///   require the exact sample length.
 ///
-/// TIFF predictor 2 (which it leaves in place) and DCT parameters
-/// (/ColorTransform) always count as not understood. Writers that replace
+/// DCT parameters (/ColorTransform) always count as not understood. Writers that replace
 /// the samples must remove /DecodeParms.
 pub(crate) fn decode_parms_understood(doc: &Document, dict: &Dictionary) -> bool {
     // Left there if it could not be made sense of.
@@ -389,21 +385,23 @@ pub(crate) fn decode_parms_understood(doc: &Document, dict: &Dictionary) -> bool
         }),
         Err(_) => None,
     };
+    let bits = dict_int(dict, b"BitsPerComponent").and_then(|bits| usize::try_from(bits).ok());
+    let width = dict_int(dict, b"Width").and_then(|width| usize::try_from(width).ok());
+    let fits = |params: &Dictionary| {
+        let (Some(colors), Some(bits), Some(width)) = (components, bits, width) else {
+            return false;
+        };
+        let colors = usize::from(colors);
+        let row = width.saturating_mul(colors * bits.min(16)).div_ceil(8);
+        crate::filters::predicts_rows(params, row, colors, bits)
+    };
     let noop = |o: &Object| match resolve(doc, o) {
         Ok(Object::Null) => true,
         Ok(Object::Dictionary(d)) => match d.get(b"Predictor") {
             Err(_) => true,
             Ok(_) => match dict_int(d, b"Predictor") {
                 Some(1) => true,
-                Some(10..=15) => {
-                    dict_int(d, b"BitsPerComponent").unwrap_or(8) == 8
-                        && dict_int(dict, b"BitsPerComponent") == Some(8)
-                        && components.is_some()
-                        && dict_int(d, b"Colors").unwrap_or(1) == components.unwrap_or(0) as i64
-                        && dict_int(d, b"Columns").unwrap_or(1)
-                            == dict_int(dict, b"Width").unwrap_or(-1)
-                }
-                _ => false,
+                _ => fits(d),
             },
         },
         _ => false,
@@ -476,6 +474,7 @@ pub(crate) fn colorspace_name(doc: &Document, dict: &Dictionary) -> String {
 pub(crate) mod tests {
     use super::*;
     use crate::model::StringFormat;
+    use crate::model::dictionary;
 
     /// Build a one-image document in memory (no PDF parsing needed).
     pub(crate) fn doc_with_image(
@@ -581,6 +580,7 @@ pub(crate) mod tests {
             |d| {
                 let mut parms = Dictionary::new();
                 parms.set("Predictor", 12i64);
+                parms.set("Columns", 5i64);
                 d.set("DecodeParms", Object::Dictionary(parms));
             },
             &[0u8; 48],
@@ -613,7 +613,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn png_predictor_is_undone_only_when_it_matches_the_image() {
+    fn predictors_are_undone_only_when_they_leave_the_rows_of_the_image() {
         // 16x4 RGB, PNG "Sub" filter (1) on every row: first pixel
         // (10, 20, 30), then +1 per channel per pixel. Then Flate.
         let (w, h) = (16usize, 4usize);
@@ -657,9 +657,66 @@ pub(crate) mod tests {
             let i = x as u8;
             assert_eq!(img.rgb(x, 3), [10 + i, 20 + i, 30 + i]);
         }
-        // Colors or Columns that disagree with the image: refused.
+        // The same rows, but each byte predicted from the one before it.
         let (doc, id) = make(parms(1, 3 * w as i64));
-        assert!(decode_image(&doc, id).is_err());
+        let img = decode_image(&doc, id).unwrap();
+        assert_eq!(img.rgb(0, 3), [10, 30, 60]);
+        assert_eq!(img.rgb(2, 3), [64, 65, 66]);
+        // Other rows, even of the same length altogether.
+        for (colors, columns) in [(3, w - 1), (1, w - 1), (3, 2 * w), (6, w / 2), (48, 1)] {
+            let (doc, id) = make(parms(colors, columns as i64));
+            assert!(decode_image(&doc, id).is_err(), "{colors} {columns}");
+        }
+    }
+
+    /// Some software halves the bits of a sample and doubles the columns.
+    #[test]
+    fn predictors_may_divide_rows_in_another_way() {
+        // Two rows of two pixels. The bytes two before count, or the one above.
+        let rows = [1, 9, 8, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1];
+        let decoded = |colors: i64, columns: i64, bits: i64, predictor: i64, data: &[u8]| {
+            let set = |d: &mut Dictionary| {
+                d.set("Width", 2i64);
+                d.set("Height", 2i64);
+                d.set("Filter", "FlateDecode");
+                let params = dictionary! {
+                    "Predictor" => predictor, "Colors" => colors,
+                    "Columns" => columns, "BitsPerComponent" => bits,
+                };
+                d.set("DecodeParms", params);
+            };
+            let data = miniz_oxide::deflate::compress_to_vec_zlib(data, 6);
+            let (doc, id) = doc_with_image(set, &data);
+            decode_image(&doc, id).map(|img| img.samples)
+        };
+        let expected = vec![9, 8, 10, 9, 11, 10, 10, 9, 11, 10, 12, 11];
+        assert_eq!(decoded(3, 4, 4, 15, &rows), Ok(expected.clone()));
+        assert_eq!(decoded(2, 3, 8, 15, &rows), Ok(expected));
+        assert!(decoded(3, 3, 4, 15, &rows).is_err());
+        // Each row in two parts, which are rows for the predictor.
+        let halves = [1, 9, 8, 7, 1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 1, 1];
+        let expected = vec![9, 8, 16, 1, 1, 2, 3, 3, 4, 1, 1, 2];
+        assert_eq!(decoded(3, 2, 4, 15, &halves), Ok(expected));
+        // One too few or too many.
+        assert!(decoded(3, 2, 4, 15, &halves[4..]).is_err());
+        assert!(decoded(3, 2, 4, 15, &[&halves[..], &halves[..4]].concat()).is_err());
+        for (colors, columns) in [(0, 6), (-1, 6), (1, 0), (1, -1)] {
+            assert!(decoded(colors, columns, 8, 15, &[0; 24]).is_err());
+        }
+        // A row of six bytes may be in six parts, but not in more than eight.
+        assert!(decoded(1, 1, 8, 15, &[0; 24]).is_ok());
+        let image = dictionary! { "Predictor" => 15, "Colors" => 1, "Columns" => 1 };
+        assert!(crate::filters::predicts_rows(&image, 8, 1, 8));
+        assert!(!crate::filters::predicts_rows(&image, 9, 1, 8));
+        // As in TIFF files.
+        let rows = [9, 8, 7, 1, 1, 1, 5, 5, 5, 255, 0, 1];
+        let expected = vec![9, 8, 7, 10, 9, 8, 5, 5, 5, 4, 5, 6];
+        assert_eq!(decoded(3, 2, 8, 2, &rows), Ok(expected));
+        for (colors, columns, bits) in [(3, 4, 4), (1, 6, 8), (2, 3, 8), (3, 1, 16)] {
+            assert!(decoded(colors, columns, bits, 2, &rows).is_err());
+        }
+        assert!(decoded(3, 2, 8, 2, &rows[1..]).is_err());
+        assert!(decoded(3, 2, 8, 3, &rows).is_err());
     }
 
     #[test]

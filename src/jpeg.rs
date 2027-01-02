@@ -106,7 +106,7 @@ pub(crate) fn recompress_cmyk_jpeg(
         }
         let (w, h) = (w as usize, h as usize);
         if let Some((palette, base)) = indexed {
-            let expected = (w * bpc.unwrap_or(8) as usize).div_ceil(8) * h + h;
+            let expected = (w * bpc.unwrap_or(8) as usize).div_ceil(8) * h;
             let samples = match filters.as_slice() {
                 [] => stream.content.clone(),
                 ["FlateDecode"] => match crate::filters::decode_samples(stream, expected) {
@@ -129,12 +129,10 @@ pub(crate) fn recompress_cmyk_jpeg(
                         None => return CmykOutcome::NotApplicable,
                     },
                     [] => CmykSource::Raw(stream.content.clone()),
-                    ["FlateDecode"] => {
-                        match crate::filters::decode_samples(stream, w * h * 4 + h) {
-                            Ok(d) => CmykSource::Raw(d),
-                            Err(_) => return CmykOutcome::NotApplicable,
-                        }
-                    }
+                    ["FlateDecode"] => match crate::filters::decode_samples(stream, w * h * 4) {
+                        Ok(d) => CmykSource::Raw(d),
+                        Err(_) => return CmykOutcome::NotApplicable,
+                    },
                     _ => return CmykOutcome::NotApplicable,
                 },
                 None,
@@ -715,10 +713,10 @@ pub(crate) fn colors_are_sure(jpeg: &[u8]) -> bool {
     }
 }
 
-/// Remove the /DecodeParms of JPEGs with three components that say what every
-/// viewer takes for granted: that these are YCbCr. Some programs by Adobe also
-/// write there how the JPEG was made. To be called after
-/// [`crate::filters::normalize`].
+/// Remove the /DecodeParms of JPEGs that say nothing, or what every viewer takes
+/// for granted: that three components are YCbCr, or that four are YCCK where the
+/// JPEG says so itself. Some programs also write there how the JPEG was made. To
+/// be called after [`crate::filters::normalize`].
 pub(crate) fn drop_idle_params(doc: &mut Document) {
     for object in doc.objects.values_mut() {
         if let Object::Stream(stream) = object
@@ -731,43 +729,54 @@ pub(crate) fn drop_idle_params(doc: &mut Document) {
 
 fn has_idle_params(stream: &Stream) -> bool {
     let dict = &stream.dict;
-    let only = |key: &[u8]| match dict.get(key) {
-        Ok(Object::Array(all)) if all.len() == 1 => all.first(),
-        Ok(object) => Some(object),
-        Err(_) => None,
+    let all = |key: &[u8]| match dict.get(key) {
+        Ok(Object::Array(all)) => &all[..],
+        Ok(object) => std::slice::from_ref(object),
+        Err(_) => &[],
     };
-    let Some(Object::Dictionary(params)) = only(b"DecodeParms") else {
+    let (filters, params) = (all(b"Filter"), all(b"DecodeParms"));
+    let [before @ .., Object::Dictionary(params)] = params else {
         return false;
     };
-    // All but the first are for the PostScript filter that writes JPEGs.
+    // All but the first are for filters that write JPEGs.
     let is_idle = |(key, value): (&Vec<u8>, &Object)| match &key[..] {
         b"ColorTransform" => matches!(value, Object::Integer(1)),
-        b"Blend" | b"Colors" | b"Columns" | b"HSamples" | b"QFactor" | b"Rows" | b"VSamples" => {
-            true
-        }
+        b"Blend" | b"Colors" | b"Columns" | b"HSamples" | b"QFactor" | b"Quality" | b"Rows"
+        | b"VSamples" => true,
         _ => false,
     };
     // Once these are gone, others in the short form would count.
     !dict.has(b"DP")
         && matches!(dict.get(b"Subtype"), Ok(Object::Name(name)) if name == b"Image")
-        && matches!(only(b"Filter"), Some(Object::Name(name)) if name == b"DCTDecode")
+        && matches!(filters.last(), Some(Object::Name(name)) if name == b"DCTDecode")
+        && filters.len() == before.len() + 1
+        && before.iter().all(|params| matches!(params, Object::Null))
         && params.iter().all(is_idle)
-        && is_surely_ycc(&stream.content)
+        && (!params.has(b"ColorTransform")
+            || filters.len() == 1 && is_surely_transformed(&stream.content))
 }
 
-/// Whether a JPEG has three components that are YCbCr for all viewers.
-fn is_surely_ycc(jpeg: &[u8]) -> bool {
+/// Whether the components of a JPEG are YCbCr for all viewers, or YCCK if there
+/// are four.
+fn is_surely_transformed(jpeg: &[u8]) -> bool {
     let has = |wanted: &dyn Fn(u8, &[u8]) -> bool| {
         let segments = header_segments(jpeg).unwrap_or_default();
         segments.iter().any(|&(marker, data)| wanted(marker, data))
     };
-    let is_rgb = |marker, data: &[u8]| {
-        marker == 0xEE && data.starts_with(b"Adobe") && data.get(11) == Some(&0)
+    let says = |transform: u8| {
+        has(&|marker, data| {
+            marker == 0xEE && data.starts_with(b"Adobe") && data.get(11) == Some(&transform)
+        })
     };
     // As long as it has to be, or looking through the names would take long.
-    let has_three =
-        |marker, data: &[u8]| matches!(marker, 0xC0..=0xC2) && data.len() == 15 && data[5] == 3;
-    has(&has_three) && !has(&is_rgb) && colors_are_sure(jpeg)
+    let has_components = |count: u8| {
+        has(&|marker, data| {
+            matches!(marker, 0xC0..=0xC2)
+                && data.len() == 6 + 3 * usize::from(count)
+                && data[5] == count
+        })
+    };
+    (has_components(3) && !says(0) || has_components(4) && says(2)) && colors_are_sure(jpeg)
 }
 
 /// The markers before the image data with what is in their segments. None if
@@ -1016,6 +1025,45 @@ mod tests {
             assert!(!goes(dct(), other.into(), jpeg));
             let two = vec!["FlateDecode".into(), dct()];
             assert!(!goes(two.into(), transform(1).into(), jpeg));
+        }
+        // How good the JPEG is to be, whatever it is in and has in it.
+        let quality = || dictionary! { "Quality" => 65 };
+        let flate_dct = || Object::from(vec!["FlateDecode".into(), dct()]);
+        let list = |all: &[Object]| Object::from(all.to_vec());
+        let null = Object::Null;
+        assert!(goes(dct(), quality().into(), b"?"));
+        assert!(goes(
+            flate_dct(),
+            list(&[null.clone(), quality().into()]),
+            b"?"
+        ));
+        for (filter, params) in [
+            (flate_dct(), list(&[quality().into(), null.clone()])),
+            (flate_dct(), list(&[transform(1).into(), quality().into()])),
+            (flate_dct(), list(&[null.clone(), transform(1).into()])),
+            (flate_dct(), list(&[quality().into()])),
+            ("FlateDecode".into(), quality().into()),
+            ("JPXDecode".into(), quality().into()),
+            (dct(), list(&[null, quality().into()])),
+        ] {
+            assert!(
+                !goes(filter.clone(), params.clone(), &plain),
+                "{filter:?} {params:?}"
+            );
+        }
+        // With four components it depends on the JPEG, and a 1 there is not
+        // what all viewers take for YCCK.
+        let adobe = [0u8, 1, 2].map(adobe);
+        for (segments, expected) in [
+            (&[][..], false),
+            (&[(0xEE, &adobe[0][..])], false),
+            (&[(0xEE, &adobe[1][..])], false),
+            (&[(0xEE, &adobe[2][..])], true),
+            (&[(0xEE, &adobe[2][..]), (0xEE, &adobe[0][..])], false),
+        ] {
+            let jpeg = header(segments, &[1, 2, 3, 4]);
+            assert_eq!(goes(dct(), transform(1).into(), &jpeg), expected);
+            assert!(!goes(dct(), transform(0).into(), &jpeg));
         }
         // Others that would count then.
         let set = |dict: &mut Dictionary| {

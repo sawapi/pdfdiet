@@ -5,7 +5,13 @@
 ### All builds
 
 - JPEGs with a `/ColorTransform` of 1 are recompressed if that only says what
-  is so without it. Some Adobe software writes it. They were left as they are.
+  is so without it, and so are those with a `/Quality`, which means nothing to
+  viewers. Some software writes these. They were left as they are.
+- Images with a TIFF predictor, or with a PNG predictor whose parameters divide
+  the rows in another way than the image does, are recompressed. They were left
+  as they are.
+- PNG predictors with pixels of 12 bits are undone as viewers do it. Images
+  were not affected.
 - Documents with more than 512 bytes of text after their end are read. Some
   servers append a web page to the files they send. They were refused, and still
   are if there is anything but text, or words that an update of the document
