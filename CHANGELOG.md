@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### All builds
+
+- JPEGs that give their height a second time, after the image data, are
+  recompressed. Some software writes these. They were left as they are.
+- Uncompressed images with a line end counted as part of their data are
+  recompressed. They were left as they are.
+- Uncompressed images are no longer turned into JPEGs that are larger than what
+  lossless compression makes of them, and RGB images of a few pixels no longer
+  get a palette that is larger than what it saves.
+
 ## 0.11.0
 
 ### All builds

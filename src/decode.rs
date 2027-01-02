@@ -166,6 +166,7 @@ pub(crate) fn decode_samples(doc: &Document, id: ObjectId) -> Result<Pixels, &'s
             if !data.ends_with(&[0xFF, 0xD9]) {
                 data.extend([0xFF, 0xD9]);
             }
+            crate::jpeg::drop_repeated_height(&mut data);
             let img = smallpeg::decode_jpeg_with(&data, &jpeg_limits())
                 .map_err(|_| "damaged JPEG, or of a kind that is not read")?;
             // The JPEG's own component layout must agree with the PDF color
@@ -187,12 +188,8 @@ pub(crate) fn decode_samples(doc: &Document, id: ObjectId) -> Result<Pixels, &'s
             }
             // Inflate no further than the index data the image needs.
             let expected = (w as usize * bpc as usize).div_ceil(8) * h as usize;
-            let data = if filters.is_empty() {
-                stream.content.clone()
-            } else {
-                crate::filters::decode_samples(stream, expected)
-                    .map_err(|_| "undecodable or oversized Flate data")?
-            };
+            let data = crate::filters::decode_samples(stream, expected)
+                .map_err(|_| "undecodable or oversized Flate data")?;
             expand_indexed(&data, w as u32, h as u32, bpc, components, &palette)
         }
         ["FlateDecode"] | [] => {
@@ -204,12 +201,8 @@ pub(crate) fn decode_samples(doc: &Document, id: ObjectId) -> Result<Pixels, &'s
             let components = colorspace_components(doc, dict).ok_or("unsupported color space")?;
             // Inflate no further than the sample data the image needs.
             let expected = w as usize * h as usize * components as usize;
-            let data = if filters.is_empty() {
-                stream.content.clone()
-            } else {
-                crate::filters::decode_samples(stream, expected)
-                    .map_err(|_| "undecodable or oversized Flate data")?
-            };
+            let data = crate::filters::decode_samples(stream, expected)
+                .map_err(|_| "undecodable or oversized Flate data")?;
             // Exact length only: excess bytes mean we misunderstand the
             // sample layout, and truncated data would render garbage.
             if data.len() as u64 != w as u64 * h as u64 * components as u64 {
@@ -857,6 +850,52 @@ pub(crate) mod tests {
         // 4x4x3 = 48 expected; give 47.
         let (doc, id) = doc_with_image(|_| {}, &[0u8; 47]);
         assert_eq!(decode_image(&doc, id), Err("sample data length mismatch"));
+    }
+
+    #[test]
+    fn a_line_end_after_uncompressed_samples_is_left_out() {
+        let samples: Vec<u8> = (0..48).collect();
+        let decode = |extra: &[u8]| {
+            let (doc, id) = doc_with_image(|_| {}, &[&samples[..], extra].concat());
+            decode_image(&doc, id).map(|image| image.samples)
+        };
+        for extra in ["", "\n", "\r\n"] {
+            assert_eq!(decode(extra.as_bytes()), Ok(samples.clone()));
+        }
+        for extra in ["\0", " ", "\n\n", "\n\r", "\r\n\n"] {
+            let error = Err("sample data length mismatch");
+            assert_eq!(decode(extra.as_bytes()), error, "{extra:?}");
+        }
+        // One that is part of the image stays.
+        let samples = [b'\n'; 48];
+        let (doc, id) = doc_with_image(|_| {}, &samples);
+        assert_eq!(decode_image(&doc, id).unwrap().samples, samples);
+    }
+
+    #[test]
+    fn a_jpeg_may_repeat_its_height_at_the_end() {
+        let samples: Vec<u8> = (0..24 * 16 * 3).map(|i| (i * 7 % 251) as u8).collect();
+        let jpeg = smallpeg::Encoder::new(90).encode_rgb(&samples, 24, 16);
+        let decode = |height: u8| {
+            let mut jpeg = jpeg.clone();
+            let end = jpeg.len() - 2;
+            jpeg.splice(end..end, [0xFF, 0xDC, 0, 4, 0, height]);
+            let (doc, id) = doc_with_image(
+                |d| {
+                    d.set("Width", 24i64);
+                    d.set("Height", 16i64);
+                    d.set("Filter", Object::Name(b"DCTDecode".to_vec()));
+                },
+                &jpeg,
+            );
+            decode_image(&doc, id).map(|image| image.samples)
+        };
+        let plain = smallpeg::decode_jpeg(&jpeg).unwrap().pixels;
+        assert_eq!(decode(16), Ok(plain));
+        // Another height is not guessed at.
+        let error = "damaged JPEG, or of a kind that is not read";
+        assert_eq!(decode(15), Err(error));
+        assert_eq!(decode(17), Err(error));
     }
 
     #[test]

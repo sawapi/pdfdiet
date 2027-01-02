@@ -682,10 +682,10 @@ fn process_image(
                 out.saved += info.stream_len as i64 - to as i64;
                 out.recompressed += 1;
             }
-            BilevelOutcome::Larger => {
+            BilevelOutcome::Larger { from } => {
                 out.log.push(format!(
                     "keep obj {} {}: G4 >= original {}",
-                    info.id.0, info.id.1, info.stream_len
+                    info.id.0, info.id.1, from
                 ));
             }
             BilevelOutcome::Unsupported => {
@@ -728,7 +728,7 @@ fn process_image(
                 }
                 // Fall through to the lossless attempt below; if that
                 // fails too, the image is reported as kept, not skipped.
-                CmykOutcome::Larger { to } => cmyk_larger = Some(to),
+                CmykOutcome::Larger { to, from } => cmyk_larger = Some((to, from)),
                 CmykOutcome::NotApplicable => {}
             }
             // Even when the pixel pipeline can't handle this image (CMYK,
@@ -742,10 +742,10 @@ fn process_image(
                 ));
                 out.saved += from as i64 - to as i64;
                 out.recompressed += 1;
-            } else if let Some(to) = cmyk_larger {
+            } else if let Some((to, from)) = cmyk_larger {
                 out.log.push(format!(
                     "keep obj {} {}: cmyk re-encode {} >= original {}",
-                    info.id.0, info.id.1, to, info.stream_len
+                    info.id.0, info.id.1, to, from
                 ));
             } else {
                 out.log.push(format!(
@@ -815,10 +815,10 @@ fn process_image(
             out.recompressed += 1;
             return out;
         }
-        TwoColor::Larger { to } => {
+        TwoColor::Larger { to, from } => {
             out.log.push(format!(
                 "keep obj {} {}: 2-color lossless {} >= original {}",
-                info.id.0, info.id.1, to, info.stream_len
+                info.id.0, info.id.1, to, from
             ));
             return out;
         }
@@ -922,7 +922,11 @@ fn process_image(
         return out;
     };
 
-    if jpeg.len() >= info.stream_len {
+    let from = match doc.get_object(info.id) {
+        Ok(Object::Stream(stream)) => filters::written_len(stream, jpeg.len()),
+        _ => return out,
+    };
+    if jpeg.len() >= from {
         // Recompressing lost; if the original is DCT, still try the
         // lossless entropy re-optimization before keeping it as-is.
         if let Some((from, to)) = try_lossless_jpeg_optimize(doc, &mut out.staged, info) {
@@ -938,7 +942,7 @@ fn process_image(
                 info.id.0,
                 info.id.1,
                 jpeg.len(),
-                info.stream_len
+                from
             ));
         }
         return out;
@@ -1765,6 +1769,41 @@ mod signature_tests {
     }
 
     #[test]
+    fn uncompressed_images_are_compared_as_they_are_written() {
+        // Stripes in three grays: a JPEG of them is smaller than the samples,
+        // but larger than what zlib makes of those.
+        let samples: Vec<u8> = (0..64 * 64).map(|i| [0, 90, 255][i % 64 / 3 % 3]).collect();
+        let (mut doc, id) = decode::tests::doc_with_image(
+            |d| {
+                d.set("Width", 64i64);
+                d.set("Height", 64i64);
+                d.set("ColorSpace", "DeviceGray");
+            },
+            &samples,
+        );
+        let image = doc.get_object(id).unwrap().as_stream().unwrap();
+        let mut zlib = image.clone();
+        filters::compress(&mut zlib);
+        let pixels = decode::decode_image(&doc, id).unwrap();
+        let jpeg = jpeg::encode_jpeg(&pixels, 75, false).unwrap();
+        assert!(zlib.content.len() < jpeg.len() && jpeg.len() < samples.len());
+
+        let images = collect_images(&doc);
+        let out = process_image(
+            &doc,
+            &images[0],
+            &CompressOptions::default(),
+            None,
+            None,
+            true,
+        );
+        assert_eq!((out.recompressed, out.saved), (0, 0), "{:?}", out.log);
+        compress_streams(&mut doc);
+        let image = doc.get_object(id).unwrap().as_stream().unwrap();
+        assert_eq!(image.content, zlib.content);
+    }
+
+    #[test]
     fn images_that_differ_in_metadata_only_are_merged() {
         // Too small and too good to be recompressed.
         let samples: Vec<u8> = (0..16 * 16 * 3).map(|i| (i * 7 % 251) as u8).collect();
@@ -2123,10 +2162,12 @@ mod signature_tests {
         // Red lines on blue, of which the finer mask shows a part only.
         let n = 100;
         let red = |y: usize| y % 10 == 5;
+        // Noise, without which zlib makes less of the image than JPEG.
+        let noise = |i: usize| ((i as u32).wrapping_mul(0x9E37_79B1) >> 16) as u8 % 7;
         let samples: Vec<u8> = (0..n * n)
             .flat_map(|i| match red(i / n) {
-                true => [220 + (i % 7) as u8, 20, 20],
-                false => [20, 30, 200 + (i % 7) as u8],
+                true => [220 + noise(i), 20, 20],
+                false => [20, 30, 200 + noise(i)],
             })
             .collect();
         let m = 4 * n;

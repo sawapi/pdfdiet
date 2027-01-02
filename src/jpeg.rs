@@ -34,7 +34,7 @@ pub(crate) enum CmykOutcome {
         flate: bool,
     },
     /// Re-encoding did not beat the stored bytes; nothing was changed.
-    Larger { to: usize },
+    Larger { to: usize, from: usize },
     /// Not a CMYK JPEG this path can handle; nothing was changed.
     NotApplicable,
 }
@@ -108,8 +108,7 @@ pub(crate) fn recompress_cmyk_jpeg(
         if let Some((palette, base)) = indexed {
             let expected = (w * bpc.unwrap_or(8) as usize).div_ceil(8) * h;
             let samples = match filters.as_slice() {
-                [] => stream.content.clone(),
-                ["FlateDecode"] => match crate::filters::decode_samples(stream, expected) {
+                [] | ["FlateDecode"] => match crate::filters::decode_samples(stream, expected) {
                     Ok(d) => d,
                     Err(_) => return CmykOutcome::NotApplicable,
                 },
@@ -128,11 +127,12 @@ pub(crate) fn recompress_cmyk_jpeg(
                         Some(d) => CmykSource::Jpeg(d),
                         None => return CmykOutcome::NotApplicable,
                     },
-                    [] => CmykSource::Raw(stream.content.clone()),
-                    ["FlateDecode"] => match crate::filters::decode_samples(stream, w * h * 4) {
-                        Ok(d) => CmykSource::Raw(d),
-                        Err(_) => return CmykOutcome::NotApplicable,
-                    },
+                    [] | ["FlateDecode"] => {
+                        match crate::filters::decode_samples(stream, w * h * 4) {
+                            Ok(d) => CmykSource::Raw(d),
+                            Err(_) => return CmykOutcome::NotApplicable,
+                        }
+                    }
                     _ => return CmykOutcome::NotApplicable,
                 },
                 None,
@@ -147,10 +147,13 @@ pub(crate) fn recompress_cmyk_jpeg(
         {
             return CmykOutcome::NotApplicable;
         }
-        CmykSource::Jpeg(jpeg) => match smallpeg::decode_cmyk_with(&jpeg, &jpeg_limits()) {
-            Ok(img) => img,
-            Err(_) => return CmykOutcome::NotApplicable,
-        },
+        CmykSource::Jpeg(mut jpeg) => {
+            drop_repeated_height(&mut jpeg);
+            match smallpeg::decode_cmyk_with(&jpeg, &jpeg_limits()) {
+                Ok(img) => img,
+                Err(_) => return CmykOutcome::NotApplicable,
+            }
+        }
         CmykSource::Raw(samples) => {
             // Exact length only, as for RGB: anything else means we
             // misunderstand the sample layout.
@@ -220,8 +223,12 @@ pub(crate) fn recompress_cmyk_jpeg(
             jpeg = flate.content;
         }
     }
-    if jpeg.len() >= info.stream_len {
-        return CmykOutcome::Larger { to: jpeg.len() };
+    let Ok(Object::Stream(stream)) = doc.get_object(info.id) else {
+        return CmykOutcome::NotApplicable;
+    };
+    let (to, from) = (jpeg.len(), crate::filters::written_len(stream, jpeg.len()));
+    if to >= from {
+        return CmykOutcome::Larger { to, from };
     }
     let Some(stream) = staged.stream(doc, info.id) else {
         return CmykOutcome::NotApplicable;
@@ -255,6 +262,21 @@ pub(crate) fn recompress_cmyk_jpeg(
     }
 }
 
+/// Remove a DNL marker, which gives the height of the image after its data,
+/// from the end of a JPEG whose header gives the same height. The decoder
+/// refuses files with that marker; viewers skip it.
+pub(crate) fn drop_repeated_height(jpeg: &mut Vec<u8>) {
+    let Some((data, &[0xFF, 0xDC, 0, 4, high, low, 0xFF, 0xD9])) = jpeg.split_last_chunk() else {
+        return;
+    };
+    let data = data.len();
+    let height = u32::from(u16::from_be_bytes([high, low]));
+    if smallpeg::jpeg_info(jpeg).is_ok_and(|info| info.height == height) {
+        jpeg.truncate(data);
+        jpeg.extend([0xFF, 0xD9]);
+    }
+}
+
 /// Try smallpeg's lossless entropy re-optimization on a DCT-encoded image
 /// stream. The quantized coefficients are byte-for-byte preserved, so pixels
 /// and every PDF-level property (ColorSpace, Decode, SMask) stay valid.
@@ -266,7 +288,7 @@ pub(crate) fn try_lossless_jpeg_optimize(
     info: &ImageInfo,
 ) -> Option<(usize, usize)> {
     let filters: Vec<&str> = info.filters.iter().map(|s| s.as_str()).collect();
-    let (data, stored_len, unwrapped_flate) = {
+    let (mut data, stored_len, unwrapped_flate) = {
         let Ok(Object::Stream(stream)) = doc.get_object(info.id) else {
             return None;
         };
@@ -303,6 +325,7 @@ pub(crate) fn try_lossless_jpeg_optimize(
         return None;
     }
     let was_progressive = jpeg_is_progressive(&data)?;
+    drop_repeated_height(&mut data);
     let optimized = smallpeg::optimize_jpeg_baseline_with(&data, &jpeg_limits()).ok()?;
     if !huffman_symbols_baseline(&optimized) {
         return None;

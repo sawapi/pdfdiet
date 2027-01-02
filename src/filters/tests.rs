@@ -737,3 +737,29 @@ fn samples_decode_as_other_data() {
     let (a, b) = (decode_samples(&stream, 60_000), decode(&stream, 60_000));
     assert!(a.ok() == b.ok());
 }
+
+#[test]
+fn the_written_length_is_that_of_the_compressed_stream() {
+    let noise = |i: u32| (i.wrapping_mul(0x9E37_79B1) >> 24) as u8;
+    for levels in [1, 3, 200, 255] {
+        for len in [0, 1, 30, 5000, 200_000] {
+            let data = (0..len).map(|i| noise(i) % levels).collect();
+            let plain = Stream::new(Dictionary::new(), data);
+            let mut written = plain.clone();
+            compress(&mut written);
+            let (before, after) = (plain.content.len(), written.content.len());
+            for limit in [after, after + 1, before, usize::MAX] {
+                let expected = if before <= limit { before } else { after };
+                assert_eq!(
+                    written_len(&plain, limit),
+                    expected,
+                    "{levels} {len} {limit}"
+                );
+            }
+            if after > 0 {
+                assert_eq!(written_len(&plain, after - 1), before);
+            }
+            assert_eq!(written_len(&written, 0), after);
+        }
+    }
+}
