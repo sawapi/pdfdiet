@@ -22,7 +22,7 @@ use std::collections::HashSet;
 use crate::model::{Dictionary, Object, Stream, Xref, XrefEntry};
 
 use super::parse::{ParseError, Parser, is_whitespace};
-use super::rebuild::{blanks, header_at};
+use super::rebuild::{blanks, has_header, header_at};
 use super::{Limits, LoadError, inflate};
 
 /// Rows of every cross-reference section of one document, read or skipped.
@@ -229,14 +229,20 @@ fn last(buf: &[u8], pattern: &[u8], from: usize) -> Option<usize> {
 }
 
 /// The offset after `startxref`, which must sit within 25 bytes before the
-/// last `%%EOF` of the last 512 bytes.
+/// last `%%EOF` of the last 512 bytes, or when `lenient` the last in the file if
+/// what comes after it [`is_text`].
 ///
 /// When `lenient`, there may be any [`spaces`] before and after the offset. And
 /// one that comes after that `%%EOF` counts instead: the end
 /// of the file is gone, and what ends in `%%EOF` is only an older revision. If
 /// there is just something else of an update there, no offset is right.
 fn xref_start(buf: &[u8], lenient: bool) -> Result<usize, LoadError> {
+    let far = |lenient: bool| {
+        let eof = lenient.then(|| last(buf, b"%%EOF", 0)).flatten();
+        eof.filter(|&eof| is_text(&buf[eof + 5..]))
+    };
     let eof = last(buf, b"%%EOF", buf.len() - buf.len().min(512))
+        .or_else(|| far(lenient))
         .filter(|&eof| eof > 25)
         .ok_or(LoadError::Start)?;
     if lenient {
@@ -269,6 +275,33 @@ fn xref_start(buf: &[u8], lenient: bool) -> Result<usize, LoadError> {
         return Err(LoadError::Start);
     }
     Ok(value)
+}
+
+/// Whether `tail` is only text, such as the web page that a server sent along
+/// with a document, and has none of the words that an update would leave. Bytes
+/// of 255 are what erased memory has.
+fn is_text(tail: &[u8]) -> bool {
+    let has = |word: &[u8]| tail.windows(word.len()).any(|w| w == word);
+    let is_trailer = |at: usize| tail[blanks(tail, at + 7)..].starts_with(b"<<");
+    // Of a cross-reference table: `0000000009 00000 n`.
+    let is_row = |w: &[u8]| {
+        let is_number = |part: &[u8]| part.iter().all(u8::is_ascii_digit);
+        matches!(w[17], b'n' | b'f')
+            && w[10] == b' '
+            && w[16] == b' '
+            && is_number(&w[..10])
+            && is_number(&w[11..16])
+    };
+    let mut words = tail.windows(7).enumerate();
+    tail.iter()
+        .all(|c| !matches!(c, ..b' ' | 127 | 255) || matches!(c, b'\t' | b'\n' | b'\r' | 12))
+        && !has(b"%PDF-")
+        && !has(b"startxref")
+        && !has(b"endobj")
+        && !has(b"endstream")
+        && !words.any(|(at, w)| w == b"trailer" && is_trailer(at))
+        && !tail.windows(18).any(is_row)
+        && !has_header(tail)
 }
 
 /// Whether a document goes on at `p`, after an `%%EOF`: with an update, or

@@ -1027,10 +1027,51 @@ fn the_offset_may_have_any_space_around_it() {
         "startxref\n@\n\0\0\0%%EOF",
         "startxref\n\0\0@\n%%EOF",
         &format!("startxref\n@\n%%EOF\n{zeros}"),
-        &format!("startxref\n@\n%%EOF\n{}", "x".repeat(600)),
     ] {
         assert!(listed(&with(tail)).is_err(), "{tail:?}");
     }
+}
+
+/// Servers append web pages to documents, longer than where the end is looked
+/// for otherwise.
+#[test]
+fn any_amount_of_text_may_follow_but_no_trace_of_an_update() {
+    let pdf = tables(&["3 1\n0000000009 00000 n \n"]);
+    let (xref, all) = listed(&pdf).unwrap();
+    let page = "<!DOCTYPE html>\r\n<p>\u{e9} 1 object, trailer, xref</p>\t\n".repeat(99);
+    let with = |text: &str| {
+        let [before, after] = [&page, &page].map(|page| page.as_bytes());
+        listed(&[&pdf, before, text.as_bytes(), after].concat())
+    };
+    for text in ["", "5 objects", "obj", "trailer: 1", "% 1 0 ob"] {
+        assert_eq!(with(text), Ok((xref, all.clone())), "{text:?}");
+    }
+    for trace in [
+        "%PDF-1.4",
+        "1 0 obj",
+        "1 0\nobj<<",
+        "endobj",
+        "endstream",
+        "startxref",
+        "trailer<<",
+        "trailer \n<<",
+        "\0",
+        "\u{1}",
+        "\u{1b}",
+        "\u{7f}",
+        "0000000009 00000 n",
+    ] {
+        assert!(with(trace).is_err(), "{trace:?}");
+    }
+    assert!(listed(&[&pdf, page.as_bytes(), &[0xFF]].concat()).is_err());
+    // Spaces are no more than that, but an update may start after them.
+    let spaces = " ".repeat(600);
+    let after = |tail: &str| listed(&[&pdf, format!("{spaces}{tail}").as_bytes()].concat());
+    assert_eq!(after(""), Ok((xref, all)));
+    assert!(after("xref\n0 1").is_err());
+    // As it was for the tests that compare with that.
+    let long = [&pdf, page.as_bytes()].concat();
+    assert!(read(&long, &mut Parser::new(&long, PLENTY)).is_err());
 }
 
 #[test]

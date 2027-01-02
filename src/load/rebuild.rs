@@ -368,6 +368,12 @@ fn headers(buf: &[u8]) -> Result<HashMap<ObjectId, usize>, LoadError> {
     Ok(headers)
 }
 
+/// Whether there is the header of an object anywhere in `buf`.
+pub(super) fn has_header(buf: &[u8]) -> bool {
+    let mut words = buf.windows(3).enumerate();
+    words.any(|(at, w)| w == b"obj" && header_before(buf, at).is_some())
+}
+
 /// Where the `N G` before `at` starts.
 fn header_before(buf: &[u8], at: usize) -> Option<usize> {
     let back = |mut p: usize, of: fn(u8) -> bool| {
