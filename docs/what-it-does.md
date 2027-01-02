@@ -37,8 +37,9 @@ resolution, photographs get standard chroma subsampling.
 - **JPEGs that are not downsampled** are still re-coded losslessly (same
   pixels, smaller entropy coding) when that saves bytes.
 
-Whatever the path, the original bytes are kept when the new encoding would
-not be smaller.
+Whatever the path, the original is kept when the new encoding would not be
+smaller. An uncompressed original counts with the size it has after lossless
+compression, which it gets when the file is written.
 
 **Metadata** (`--strip-jpeg-metadata`, off by default). Removes EXIF (GPS
 position, camera, dates, thumbnails), XMP, IPTC, comments and data after

@@ -9,6 +9,7 @@ use crate::pixels::Pixels;
 
 use crate::ccitt;
 use crate::decode::{colorspace_components, decode_samples, indexed_palette};
+use crate::filters::{NAME, written_len};
 use crate::images::{ImageInfo, target_size};
 use crate::jpeg::{ChromaClass, classify_chroma, encode_jpeg};
 use crate::limits::MAX_INFLATE;
@@ -121,10 +122,9 @@ fn matte_pair(
     let Some(mask_id) = matte_pair_mask(doc, info.id, mask_refs) else {
         return out;
     };
-    let Some(mask_len) = (match doc.get_object(mask_id) {
-        Ok(Object::Stream(s)) => Some(s.content.len()),
-        _ => None,
-    }) else {
+    let (Ok(Object::Stream(parent_stream)), Ok(Object::Stream(mask_stream))) =
+        (doc.get_object(info.id), doc.get_object(mask_id))
+    else {
         return out;
     };
     let (Ok(parent), Ok(mask)) = (decode_samples(doc, info.id), decode_samples(doc, mask_id))
@@ -153,13 +153,34 @@ fn matte_pair(
     ) else {
         return out;
     };
+    // What each half has to beat. (Of a resized pair, the halves together.)
+    let size =
+        |stream, samples: &[u8], (data, filter): &(Vec<u8>, Option<&[u8]>)| match is_written_form(
+            stream, samples, *filter,
+        ) {
+            true => stream.content.len(),
+            false => written_len(stream, data.len()),
+        };
+    let (parent_len, mask_len) = match resized {
+        true => {
+            let after = new_parent.0.len() + new_mask.0.len();
+            (
+                written_len(parent_stream, after),
+                written_len(mask_stream, after),
+            )
+        }
+        false => (
+            size(parent_stream, &parent.samples, &new_parent),
+            size(mask_stream, &mask.samples, &new_mask),
+        ),
+    };
     let halves = [
-        (info.id, info.stream_len, new_parent),
-        (mask_id, mask_len, new_mask),
+        (info.id, parent_stream, parent_len, new_parent),
+        (mask_id, mask_stream, mask_len, new_mask),
     ];
     let keep: Vec<bool> = if resized {
-        let before = info.stream_len + mask_len;
-        let after = halves[0].2.0.len() + halves[1].2.0.len();
+        let after = halves[0].3.0.len() + halves[1].3.0.len();
+        let before = parent_len + mask_len;
         if after >= before {
             out.log.push(format!(
                 "keep obj {} {} and its /Matte mask {} {}: downsampled pair {} >= original {}",
@@ -173,10 +194,10 @@ fn matte_pair(
     } else {
         halves
             .iter()
-            .map(|(_, from, (data, _))| data.len() < *from)
+            .map(|(_, _, from, (data, _))| data.len() < *from)
             .collect()
     };
-    for ((id, from, (data, filter)), write) in halves.into_iter().zip(keep) {
+    for ((id, stream, from, (data, filter)), write) in halves.into_iter().zip(keep) {
         if !write {
             out.log.push(format!(
                 "keep obj {} {}: /Matte pair half, re-encode {} >= original {}",
@@ -188,6 +209,7 @@ fn matte_pair(
             out.done.push((id, MatteHalf::Kept));
             continue;
         }
+        let from = stream.content.len();
         let Some(stream) = out.staged.stream(doc, id) else {
             continue;
         };
@@ -335,9 +357,11 @@ pub(crate) enum TwoColor {
         to: usize,
     },
     /// Two colors, but the lossless encoding did not beat the stored bytes;
-    /// left exactly as it is (lossy recompression would only blur it).
+    /// left exactly as it is (lossy recompression would only blur it). Both
+    /// sizes include what the dictionary has for the encoding.
     Larger {
         to: usize,
+        from: usize,
     },
     MoreColors,
 }
@@ -389,15 +413,15 @@ pub(crate) fn recompress_two_color(
     if is_soft_mask && !plain_gray {
         return TwoColor::MoreColors;
     }
-    let base = {
-        let Ok(Object::Stream(s)) = doc.get_object(info.id) else {
-            return TwoColor::MoreColors;
-        };
+    let Ok(Object::Stream(s)) = doc.get_object(info.id) else {
+        return TwoColor::MoreColors;
+    };
+    let (base, had_palette) = {
         match indexed_palette(doc, &s.dict) {
-            Ok(Some((comps, _, base))) if comps as usize == c => base,
+            Ok(Some((comps, _, base))) if comps as usize == c => (base, true),
             Ok(None) if colorspace_components(doc, &s.dict) == Some(c as u8) => {
                 match s.dict.get(b"ColorSpace") {
-                    Ok(cs) => cs.clone(),
+                    Ok(cs) => (cs.clone(), false),
                     Err(_) => return TwoColor::MoreColors,
                 }
             }
@@ -423,8 +447,21 @@ pub(crate) fn recompress_two_color(
         (indices, cs)
     };
     let (data, filter) = flate_or_raw(samples);
-    if data.len() >= info.stream_len {
-        return TwoColor::Larger { to: data.len() };
+    // For an image of a few pixels, what the dictionary gets and loses counts:
+    // a palette can take more than it saves.
+    let palette = match plain_gray || had_palette {
+        true => 0,
+        false => "[/Indexed  1<>]".len() + 2 * 2 * c,
+    };
+    let to = data.len() + palette + if filter.is_some() { NAME } else { 0 };
+    let from = match plain_gray && is_written_form(s, raw, filter) {
+        true => s.content.len(),
+        false => written_len(s, to),
+    };
+    let is_compressed = s.dict.has(b"Filter") || from < s.content.len();
+    let from = from + if is_compressed { NAME } else { 0 };
+    if to >= from {
+        return TwoColor::Larger { to, from };
     }
     let Some(stream) = staged.stream(doc, info.id) else {
         return TwoColor::MoreColors;
@@ -447,6 +484,15 @@ pub(crate) fn recompress_two_color(
     stream.set_content(data);
     stream.allows_compression = false;
     TwoColor::Recompressed { to }
+}
+
+/// Whether `samples`, compressed with `filter`, are what the file gets anyway
+/// for a stream that has them without a filter. Then there is nothing to
+/// compare, and using them saves compressing them again.
+fn is_written_form(stream: &Stream, samples: &[u8], filter: Option<&[u8]>) -> bool {
+    filter == Some(b"FlateDecode")
+        && !stream.dict.has(b"Filter")
+        && stream.content.starts_with(samples)
 }
 
 /// Flate-compress samples (or leave them unfiltered when Flate does not
@@ -671,7 +717,7 @@ pub(crate) enum BilevelOutcome {
     /// Replaced with a smaller CCITT G4 stream (new stream size).
     Recompressed { to: usize },
     /// G4 did not shrink it; the original stream is kept.
-    Larger,
+    Larger { from: usize },
     /// A variant this pass does not handle; left untouched.
     Unsupported,
 }
@@ -736,10 +782,13 @@ pub(crate) fn recompress_bilevel(
 
     // Stop as soon as the encoding is no smaller than the original.
     let Some(g4) = ccitt::encode_g4_within(&data, w, h, info.stream_len) else {
-        return BilevelOutcome::Larger;
+        return BilevelOutcome::Larger {
+            from: info.stream_len,
+        };
     };
-    if g4.len() >= info.stream_len {
-        return BilevelOutcome::Larger;
+    let from = written_len(stream, g4.len());
+    if g4.len() >= from {
+        return BilevelOutcome::Larger { from };
     }
 
     let Some(stream) = staged.stream(doc, info.id) else {
@@ -815,6 +864,11 @@ mod tests {
     use crate::decode::{decode_image, expand_indices};
     use crate::dict_int;
     use crate::drawn::Extent;
+
+    /// Without some of it, zlib makes less of an image than anything else.
+    fn noise(i: usize) -> usize {
+        ((i as u32).wrapping_mul(0x9E37_79B1) >> 24) as usize
+    }
 
     /// A 64x64 RGB parent (visually gray) whose soft mask has /Matte, drawn
     /// 0.1 inch wide (640 dpi), plus its ImageInfo.
@@ -911,13 +965,22 @@ mod tests {
     #[test]
     fn matte_pair_half_that_does_not_shrink_keeps_the_other() {
         // Drawn at its own size, so each half is replaced only if it shrinks:
-        // the parent (claimed to be stored in one byte) stays, the mask is
-        // still re-encoded.
+        // the parent (which is compressed already) stays, the mask is still
+        // re-encoded.
         let (mut doc, id, mask_id, mut info) = matte_pair_doc();
         info.extent = None;
-        info.stream_len = 1;
-        let mask_before = match doc.get_object(mask_id) {
-            Ok(Object::Stream(s)) => s.content.len(),
+        if let Ok(Object::Stream(s)) = doc.get_object_mut(id) {
+            crate::filters::compress(s);
+            assert!(s.dict.has(b"Filter"));
+        }
+        let alpha: Vec<u8> = (0..64 * 64)
+            .map(|i| (i % 64 * 3 + noise(i) % 8) as u8)
+            .collect();
+        let mask_before = match doc.get_object_mut(mask_id) {
+            Ok(Object::Stream(s)) => {
+                s.set_content(alpha);
+                written_len(s, s.content.len() - 1)
+            }
             _ => panic!(),
         };
         let mut stats = empty_stats();
@@ -961,11 +1024,11 @@ mod tests {
 
     #[test]
     fn two_color_images_become_exact_one_bit_palettes() {
-        // 16x16 red/white checker as raw RGB.
-        let n = 16usize;
+        // 64x64 pixels in red and white as raw RGB.
+        let n = 64usize;
         let rgb: Vec<u8> = (0..n * n)
             .flat_map(|i| {
-                if (i % n / 4 + i / n / 4).is_multiple_of(2) {
+                if noise(i).is_multiple_of(2) {
                     [255, 0, 0]
                 } else {
                     [255, 255, 255]
@@ -1033,6 +1096,26 @@ mod tests {
             ),
             TwoColor::MoreColors
         ));
+    }
+
+    #[test]
+    fn a_palette_has_to_pay_for_itself() {
+        // Two colors without an order, n x n pixels.
+        let result = |n: usize| {
+            let color = |i| [[10, 20, 30], [40, 50, 60]][noise(i) % 2];
+            let samples: Vec<u8> = (0..n * n).flat_map(color).collect();
+            let size = |d: &mut Dictionary| {
+                d.set("Width", n as i64);
+                d.set("Height", n as i64);
+            };
+            let (doc, id) = doc_with_image(size, &samples);
+            let img = decode_image(&doc, id).unwrap();
+            let info = info_for(id, n, samples.len());
+            recompress_two_color(&doc, &mut Staged::default(), &info, &img, false)
+        };
+        // 4 indices for 12 samples, but a palette of 27 bytes.
+        assert!(matches!(result(2), TwoColor::Larger { to: 31, from: 12 }));
+        assert!(matches!(result(64), TwoColor::Recompressed { .. }));
     }
 
     fn info_for(id: ObjectId, n: usize, len: usize) -> ImageInfo {

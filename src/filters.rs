@@ -11,6 +11,10 @@ use std::fmt;
 use crate::model::{Dictionary, Document, Object, Stream};
 use crate::resolve;
 use miniz_oxide::deflate::compress_to_vec_zlib;
+use miniz_oxide::deflate::core::{
+    CompressorOxide, TDEFLFlush, TDEFLStatus, compress as deflate,
+    create_comp_flags_from_zip_params,
+};
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
 
@@ -343,9 +347,20 @@ fn predicted(data: Vec<u8>, params: Option<&Dictionary>, limit: usize) -> Result
 /// the rows of a PNG predictor. The space for them is
 /// taken at once: a buffer that grows leaves one of every size behind, and
 /// macOS keeps gigabytes of those.
+///
+/// Data without a filter comes as it is, whatever its length, except that a
+/// line end after the image is left out: some software counts the one before
+/// `endstream` as data.
 pub(crate) fn decode_samples(stream: &Stream, len: usize) -> Result<Vec<u8>, Error> {
     let filters = names(&stream.dict)?;
     let data = &stream.content;
+    if filters.is_empty() {
+        let image = match data.get(len..) {
+            Some(b"\n" | b"\r\n") => &data[..len],
+            _ => data,
+        };
+        return Ok(image.to_vec());
+    }
     let params = params(&stream.dict, filters.len())?;
     let rows = match params.last().copied().flatten().map(Predictor::new) {
         Some(Ok(Some(predictor))) if predictor.png => len.div_ceil(predictor.row),
@@ -372,10 +387,48 @@ fn within(len: usize, limit: usize) -> Result<(), Error> {
     Ok(())
 }
 
+/// What [`compress`] adds to a dictionary.
+pub(crate) const NAME: usize = "/Filter/FlateDecode".len();
+
+/// How long the content of a stream will be in the file: [`compress`] makes
+/// that of one without a filter smaller. This looks only for a size of up to
+/// `limit`, and stops there, as a large image can take many seconds. If there
+/// is none, it gives the present length.
+pub(crate) fn written_len(stream: &Stream, limit: usize) -> usize {
+    let len = stream.content.len();
+    if len <= limit || stream.dict.has(b"Filter") || has_params(&stream.dict) {
+        return len;
+    }
+    match zlib_len(&stream.content, limit) {
+        Some(zlib) if zlib + NAME < len => zlib,
+        _ => len,
+    }
+}
+
+/// The length of what [`compress`] makes of `data`, if it is at most `limit`.
+fn zlib_len(mut data: &[u8], limit: usize) -> Option<usize> {
+    let flags = create_comp_flags_from_zip_params(9, 1, 0);
+    let mut compressor = CompressorOxide::new(flags);
+    let mut out = vec![0; limit.min(1 << 16)];
+    let mut len = 0;
+    while len < limit {
+        let room = out.len().min(limit - len);
+        let (status, read, written) =
+            deflate(&mut compressor, data, &mut out[..room], TDEFLFlush::Finish);
+        data = &data[read..];
+        len += written;
+        match status {
+            TDEFLStatus::Done => return Some(len),
+            TDEFLStatus::Okay if read + written > 0 => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Compress the content of a stream that has no filter, if it gets smaller
 /// even with the filter's name.
 pub(crate) fn compress(stream: &mut Stream) {
-    const NAME: usize = "/Filter/FlateDecode".len();
     // Parameters that are there already would count for the new filter.
     if stream.dict.has(b"Filter") || has_params(&stream.dict) {
         return;
