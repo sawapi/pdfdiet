@@ -12,12 +12,13 @@ left as they are:
   them.
 - Bit depths other than 8 bits per component, except 1-bit (bilevel)
   images and palettes of 1, 2, 4 or 8 bits.
-- Images with a TIFF predictor, a color-key mask, or a non-default
-  `/Decode` array. PNG predictors that match the image, a default
-  `/Decode` and empty `/DecodeParms` are understood.
+- Images with a color-key mask or a non-default `/Decode` array, and those
+  with a predictor that does not fit the image, or with any if they have 1 bit
+  per pixel.
 - JPEGs with a `/ColorTransform`, unless it certainly changes nothing: it is
   1, the JPEG has the usual three components and nothing in it says
-  otherwise, and it is not inside another filter.
+  otherwise, or four and it says the same itself, and it is not inside
+  another filter.
 - Images wider or taller than 65,535 pixels or above 100 million pixels,
   and JPEGs whose header disagrees with the PDF's description of them.
 - Font programs that cannot be parsed completely. And if any page's text

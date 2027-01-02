@@ -477,9 +477,11 @@ fn differences_between_pixels_are_undone() {
 #[test]
 fn png_rows_of_small_samples_are_whole_bytes() {
     // 10 samples of 1 bit are 2 bytes, 3 of 4 bits too.
-    for (columns, colors, bits) in [(10, 1, 1), (3, 1, 4), (1, 3, 4), (3, 2, 2)] {
+    for (columns, colors, bits, pixel) in [(10, 1, 1, 1), (3, 1, 4, 1), (1, 3, 4, 2), (3, 2, 2, 1)]
+    {
         let rows: Vec<Vec<u8>> = (0..20).map(|i| vec![i, 200 - i * 3]).collect();
-        let data = encoded(&rows, 1, &[4, 3, 2, 1, 0]);
+        // Pixels of 12 bits are two bytes apart, as macOS and pdf.js have it.
+        let data = encoded(&rows, pixel, &[4, 3, 2, 1, 0]);
         let stream = stream(data, columns, colors, bits, 12);
         assert_eq!(decode(&stream, 1 << 20).unwrap(), rows.concat());
     }

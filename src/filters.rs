@@ -339,19 +339,25 @@ fn predicted(data: Vec<u8>, params: Option<&Dictionary>, limit: usize) -> Result
     }
 }
 
-/// [`decode`] for an image that is `len` bytes long. The space for them is
+/// [`decode`] for an image that is `len` bytes long, without what comes before
+/// the rows of a PNG predictor. The space for them is
 /// taken at once: a buffer that grows leaves one of every size behind, and
 /// macOS keeps gigabytes of those.
 pub(crate) fn decode_samples(stream: &Stream, len: usize) -> Result<Vec<u8>, Error> {
     let filters = names(&stream.dict)?;
     let data = &stream.content;
+    let params = params(&stream.dict, filters.len())?;
+    let rows = match params.last().copied().flatten().map(Predictor::new) {
+        Some(Ok(Some(predictor))) if predictor.png => len.div_ceil(predictor.row),
+        _ => 0,
+    };
+    let len = len.saturating_add(rows);
     // No data gets longer than this.
     let is_possible = data.len().saturating_mul(1032) >= len;
     if !is_possible || filters.len() != 1 || full_name(filters[0]) != b"FlateDecode" {
         return decode(stream, len);
     }
-    let params = params(&stream.dict, 1)?[0];
-    predicted(inflate(data, len, usize::MAX), params, len)
+    predicted(inflate(data, len, usize::MAX), params[0], len)
 }
 
 /// Whether the codes of LZW data get longer as late as they can.
@@ -543,6 +549,35 @@ pub(crate) fn predictor_row(params: Option<&Dictionary>) -> Option<usize> {
     }
 }
 
+/// Whether `params` name a predictor that leaves rows of `row` bytes, as an image
+/// with `colors` samples of `bits` has them. Those of PNG may divide the rows in
+/// another way, and even be parts of them: that only tells which bytes the others
+/// were predicted from.
+pub(crate) fn predicts_rows(params: &Dictionary, row: usize, colors: usize, bits: usize) -> bool {
+    // Of each row, which takes a byte each to say how it was predicted.
+    const MAX_PARTS: usize = 8;
+    // Viewers make different things of what cannot be.
+    let is_odd = |key: &[u8]| matches!(params.get(key), Ok(Object::Integer(..1)));
+    if is_odd(b"Colors") || is_odd(b"Columns") {
+        return false;
+    }
+    match Predictor::new(params) {
+        // Not all viewers know more colors.
+        Ok(Some(predictor)) if predictor.png => {
+            predictor.colors <= 4
+                && row.is_multiple_of(predictor.row)
+                && row / predictor.row <= MAX_PARTS
+        }
+        Ok(Some(predictor)) => {
+            predictor.row == row
+                && predictor.colors == colors
+                && predictor.bits == bits
+                && bits == 8
+        }
+        _ => false,
+    }
+}
+
 /// How samples were predicted from those before them.
 struct Predictor {
     /// As in PNG files: each row starts with a byte that says how the others
@@ -630,8 +665,9 @@ impl Predictor {
 
     fn undo_png(&self, data: &[u8]) -> Result<Vec<u8>, Error> {
         // Bytes from a sample to the same one of the pixel to its left, or
-        // to the byte before if there are several in one.
-        let pixel = (self.colors.saturating_mul(self.bits) / 8).max(1);
+        // to the byte before if there are several in one. Rounded up: three
+        // samples of 4 bits are two bytes apart.
+        let pixel = self.colors.saturating_mul(self.bits).div_ceil(8);
         let mut out: Vec<u8> = Vec::with_capacity(data.len());
         let mut first = Vec::new();
         let mut rest = data;
